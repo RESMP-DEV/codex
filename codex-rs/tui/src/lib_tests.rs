@@ -83,6 +83,12 @@ async fn provider_setup_wizards_require_eligible_onboarding() -> color_eyre::Res
         auth_token: None,
     };
     let enabled = "[features]\nbedrock_setup_wizard = true\ngcp_setup_wizard = true\ngateway_setup_wizard = true\n";
+    let wizards = [
+        Feature::BedrockSetupWizard,
+        Feature::GcpSetupWizard,
+        Feature::GatewaySetupWizard,
+    ];
+    let defaults = wizards.map(Feature::default_enabled);
 
     for (label, config_toml, login_status, target, expected) in [
         (
@@ -90,7 +96,7 @@ async fn provider_setup_wizards_require_eligible_onboarding() -> color_eyre::Res
             "",
             LoginStatus::NotAuthenticated,
             AppServerTarget::Embedded,
-            [true, false, false],
+            defaults,
         ),
         (
             "explicitly disabled",
@@ -101,14 +107,14 @@ async fn provider_setup_wizards_require_eligible_onboarding() -> color_eyre::Res
         ),
         (
             "only GCP enabled",
-            "[features]\nbedrock_setup_wizard = false\ngcp_setup_wizard = true\n",
+            "[features]\nbedrock_setup_wizard = false\ngcp_setup_wizard = true\ngateway_setup_wizard = false\n",
             LoginStatus::NotAuthenticated,
             AppServerTarget::Embedded,
             [false, true, false],
         ),
         (
             "only custom gateway enabled",
-            "[features]\nbedrock_setup_wizard = false\ngateway_setup_wizard = true\n",
+            "[features]\nbedrock_setup_wizard = false\ngcp_setup_wizard = false\ngateway_setup_wizard = true\n",
             LoginStatus::NotAuthenticated,
             AppServerTarget::Embedded,
             [false, false, true],
@@ -125,7 +131,7 @@ async fn provider_setup_wizards_require_eligible_onboarding() -> color_eyre::Res
             "model_provider = \"openai\"\n",
             LoginStatus::NotAuthenticated,
             AppServerTarget::Embedded,
-            [true, false, false],
+            defaults,
         ),
         (
             "explicit OpenAI provider with wizards enabled",
@@ -189,14 +195,7 @@ gateway_setup_wizard = true
         let codex_home = TempDir::new()?;
         std::fs::write(codex_home.path().join("config.toml"), config_toml)?;
         let config = build_config(&codex_home).await?;
-        for (feature, expected) in [
-            Feature::BedrockSetupWizard,
-            Feature::GcpSetupWizard,
-            Feature::GatewaySetupWizard,
-        ]
-        .into_iter()
-        .zip(expected)
-        {
+        for (feature, expected) in wizards.into_iter().zip(expected) {
             assert_eq!(
                 should_show_provider_setup_wizard(
                     login_status,
@@ -535,7 +534,8 @@ async fn startup_resume_and_fork_use_configured_or_explicit_cwd() -> color_eyre:
         let fallback_cwd = match resolve_startup_resume_or_fork_cwd(
             backend_id,
             &mut tui,
-            &config,
+            config.cwd.as_path(),
+            &crate::test_support::client_settings(&config),
             /*app_server*/ None,
             &session_selection,
             cwd_override,
@@ -575,11 +575,12 @@ async fn startup_resume_and_fork_use_configured_or_explicit_cwd() -> color_eyre:
             Arc::new(EnvironmentManager::default_for_tests()),
         )
         .await?;
+        let local_settings = crate::test_support::client_settings(&final_config);
         let started = match action {
             CwdPromptAction::Resume => {
                 app_server
                     .resume_thread(
-                        &crate::local_settings::LocalSettings::from(&final_config),
+                        &local_settings,
                         final_config,
                         thread_id,
                         app_server_session::ResumeModelSettings::RestoreFromThread,
@@ -588,11 +589,7 @@ async fn startup_resume_and_fork_use_configured_or_explicit_cwd() -> color_eyre:
             }
             CwdPromptAction::Fork => {
                 app_server
-                    .fork_thread(
-                        &crate::local_settings::LocalSettings::from(&final_config),
-                        final_config,
-                        thread_id,
-                    )
+                    .fork_thread(&local_settings, final_config, thread_id)
                     .await?
             }
         };
@@ -625,7 +622,8 @@ async fn startup_remote_current_cwd_without_override_is_rejected() -> color_eyre
     let error = resolve_startup_resume_or_fork_cwd(
         backend_id,
         &mut tui,
-        &config,
+        config.cwd.as_path(),
+        &crate::test_support::client_settings(&config),
         /*app_server*/ None,
         &resume_picker::SessionSelection::Resume(resume_picker::SessionTarget {
             backend_id,
@@ -648,7 +646,8 @@ async fn startup_remote_current_cwd_without_override_is_rejected() -> color_eyre
     let explicit = resolve_startup_resume_or_fork_cwd(
         backend_id,
         &mut tui,
-        &config,
+        config.cwd.as_path(),
+        &crate::test_support::client_settings(&config),
         /*app_server*/ None,
         &resume_picker::SessionSelection::Resume(resume_picker::SessionTarget {
             backend_id,
@@ -686,7 +685,8 @@ async fn startup_session_cwd_without_metadata_is_rejected() -> color_eyre::Resul
     let error = resolve_startup_resume_or_fork_cwd(
         backend_id,
         &mut tui,
-        &config,
+        config.cwd.as_path(),
+        &crate::test_support::client_settings(&config),
         /*app_server*/ None,
         &resume_picker::SessionSelection::Resume(resume_picker::SessionTarget {
             backend_id,
@@ -1417,9 +1417,9 @@ async fn embedded_app_server_supports_thread_start_rpc() -> color_eyre::Result<(
 #[tokio::test]
 async fn resume_picker_loads_complete_paginated_and_legacy_transcripts() -> color_eyre::Result<()> {
     let temp_dir = TempDir::new()?;
-    let mut config = build_config(&temp_dir).await?;
-    config.terminal_resize_reflow.max_rows =
-        crate::legacy_core::config::TerminalResizeReflowMaxRows::Limit(2);
+    let config = build_config(&temp_dir).await?;
+    let mut local_settings = crate::test_support::client_settings(&config);
+    local_settings.tui.terminal_resize_reflow_max_rows = Some(2);
     let mut app_server = AppServerSession::new(
         crate::backend_id::BackendId::new(),
         AppServerClient::InProcess(start_test_embedded_app_server(config.clone()).await?),
@@ -1492,7 +1492,7 @@ async fn resume_picker_loads_complete_paginated_and_legacy_transcripts() -> colo
         let thread_id = ThreadId::from_string(&thread_id)?;
         let started = app_server
             .resume_thread(
-                &crate::local_settings::LocalSettings::from(&config),
+                &local_settings,
                 config.clone(),
                 thread_id,
                 app_server_session::ResumeModelSettings::RestoreFromThread,

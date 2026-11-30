@@ -320,12 +320,9 @@ async fn handle_inner(
         request.turn_extension_init = None;
     }
     if request.request.start.service_tier.is_some()
-        && crate::agent::host::host_child_uses_shared_service_tier(session)
+        && let Some(reason) = crate::agent::host::service_tier_override_rejection(session)
     {
-        return Err(CodexErr::InvalidRequest(
-            "per-turn service tier overrides are unavailable for a child using the shared service tier"
-                .into(),
-        ));
+        return Err(CodexErr::InvalidRequest(reason.into()));
     }
     if let SubmittedTurnInput::ResponseItem(item)
     | SubmittedTurnInput::AnnotatedResponseItem(AnnotatedResponseItem { item, .. }) =
@@ -712,7 +709,7 @@ async fn start_if_idle(
     };
 
     if session.input_queue.has_trigger_turn_mailbox_items().await {
-        session.clear_reserved_idle_turn(&turn_state).await;
+        session.clear_taskless_turn(&turn_state).await;
         session.maybe_start_turn_for_pending_work().await;
         return Ok(TurnInputSubmission::NotSubmitted {
             reason: NotSubmittedReason::PendingTriggerTurn,
@@ -731,7 +728,7 @@ async fn start_if_idle(
     {
         Ok(settings) => settings,
         Err(error) => {
-            session.clear_reserved_idle_turn(&turn_state).await;
+            session.clear_taskless_turn(&turn_state).await;
             return Err(error);
         }
     };
@@ -742,13 +739,13 @@ async fn start_if_idle(
     {
         Ok(Some(turn_context)) => turn_context,
         Ok(None) => {
-            session.clear_reserved_idle_turn(&turn_state).await;
+            session.clear_taskless_turn(&turn_state).await;
             return Ok(TurnInputSubmission::NotSubmitted {
                 reason: NotSubmittedReason::PlanMode,
             });
         }
         Err(error) => {
-            session.clear_reserved_idle_turn(&turn_state).await;
+            session.clear_taskless_turn(&turn_state).await;
             return Err(error);
         }
     };
@@ -1040,13 +1037,19 @@ impl Session {
             && TurnStartKind::Automatic.permits_mode(config.step_settings.collaboration_mode.mode)
     }
 
-    async fn clear_reserved_idle_turn(&self, turn_state: &Arc<tokio::sync::Mutex<TurnState>>) {
+    pub(crate) async fn clear_taskless_turn(
+        &self,
+        turn_state: &Arc<tokio::sync::Mutex<TurnState>>,
+    ) -> bool {
         let mut active_turn_guard = self.active_turn.lock().await;
         if let Some(active_turn) = active_turn_guard.as_ref()
             && active_turn.task.is_none()
             && Arc::ptr_eq(&active_turn.turn_state, turn_state)
         {
             *active_turn_guard = None;
+            true
+        } else {
+            false
         }
     }
 

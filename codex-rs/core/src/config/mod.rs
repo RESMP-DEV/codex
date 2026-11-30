@@ -1856,9 +1856,17 @@ impl Config {
             && reviewer_provider_id == OPENAI_PROVIDER_ID
     }
 
-    pub(crate) fn multi_agent_version_override(&self) -> Option<MultiAgentVersion> {
+    pub(crate) fn multi_agent_version_override(
+        &self,
+        selected: Option<MultiAgentVersion>,
+    ) -> Option<MultiAgentVersion> {
         if self.features.enabled(Feature::MultiAgentV2) {
-            Some(MultiAgentVersion::V2)
+            // This feature enables the shared runtime. Honor a more specific tool version.
+            Some(
+                selected
+                    .filter(|version| version.uses_v2_runtime())
+                    .unwrap_or(MultiAgentVersion::V2),
+            )
         } else if !self.agents_enabled {
             Some(MultiAgentVersion::Disabled)
         } else {
@@ -1867,20 +1875,21 @@ impl Config {
     }
 
     pub(crate) fn multi_agent_version_from_features(&self) -> MultiAgentVersion {
-        self.multi_agent_version_override().unwrap_or_else(|| {
-            if self.features.enabled(Feature::Collab) {
-                MultiAgentVersion::V1
-            } else {
-                MultiAgentVersion::Disabled
-            }
-        })
+        self.multi_agent_version_override(/*selected*/ None)
+            .unwrap_or_else(|| {
+                if self.features.enabled(Feature::Collab) {
+                    MultiAgentVersion::V1
+                } else {
+                    MultiAgentVersion::Disabled
+                }
+            })
     }
 
     pub(crate) fn multi_agent_version_for_model(
         &self,
         model_multi_agent_version: Option<MultiAgentVersion>,
     ) -> MultiAgentVersion {
-        self.multi_agent_version_override()
+        self.multi_agent_version_override(model_multi_agent_version)
             .or(model_multi_agent_version)
             .unwrap_or_else(|| self.multi_agent_version_from_features())
     }
@@ -1890,7 +1899,7 @@ impl Config {
         multi_agent_version: MultiAgentVersion,
     ) -> Option<usize> {
         match multi_agent_version {
-            MultiAgentVersion::V2 => Some(
+            MultiAgentVersion::V2 | MultiAgentVersion::V3 => Some(
                 self.multi_agent_v2
                     .max_concurrent_threads_per_session
                     .saturating_sub(1),
@@ -2563,10 +2572,14 @@ pub async fn load_global_mcp_servers(
 
     ensure_no_inline_bearer_tokens(servers_value)?;
 
-    servers_value
+    let mut servers: BTreeMap<String, McpServerConfig> = servers_value
         .clone()
         .try_into()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    for (name, server) in &mut servers {
+        codex_config::resolve_http_headers_helper_env(&config_layer_stack, name, server);
+    }
+    Ok(servers)
 }
 
 /// We briefly allowed plain text bearer_token fields in MCP server configs.
@@ -4645,7 +4658,11 @@ impl Config {
         let web_search_mode_was_explicit =
             cfg.web_search == Some(constrained_web_search_mode.value());
 
-        let mcp_servers = constrain_mcp_servers(cfg.mcp_servers.clone(), mcp_servers.as_ref())
+        let mut configured_servers = cfg.mcp_servers.clone();
+        for (name, server) in &mut configured_servers {
+            codex_config::resolve_http_headers_helper_env(&config_layer_stack, name, server);
+        }
+        let mcp_servers = constrain_mcp_servers(configured_servers, mcp_servers.as_ref())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e}")))?;
 
         let network_permission_profile = constrained_permission_profile.get().clone();

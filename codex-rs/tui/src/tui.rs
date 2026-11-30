@@ -67,11 +67,13 @@ mod alternate_screen;
 mod event_stream;
 mod frame_rate_limiter;
 mod frame_requester;
-mod history_tail;
 mod input_boundary;
 #[cfg(unix)]
 mod job_control;
 mod link_pointer;
+#[cfg(all(test, windows))]
+#[path = "tui/windows_console_tests.rs"]
+mod windows_console_tests;
 pub(crate) use link_pointer::PointerShape;
 #[cfg(test)]
 #[path = "tui/inline_image_history_tests.rs"]
@@ -778,6 +780,14 @@ where
 }
 
 impl Tui {
+    #[cfg(test)]
+    pub(crate) fn pending_history_lines_for_test(&self) -> Vec<HyperlinkLine> {
+        self.pending_history_lines
+            .iter()
+            .flat_map(|batch| batch.lines.iter().cloned())
+            .collect()
+    }
+
     pub(crate) fn is_alt_screen_enabled(&self) -> bool {
         self.alt_screen_enabled
     }

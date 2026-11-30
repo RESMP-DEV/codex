@@ -20,11 +20,10 @@ use crate::config::Config;
 use crate::session::multi_agents::resolve_usage_hints;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
-use codex_prompts::ResolvedModelMessages;
+use codex_prompts::ResolvedMultiAgentMessages;
 use codex_protocol::AgentPath;
 use codex_protocol::error::CodexErr;
 use codex_protocol::openai_models::ReasoningEffort;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_tool_call_id::ToolCallId;
@@ -188,7 +187,7 @@ pub(crate) async fn prepare(
         agent_role: prepared.role_name,
     });
     let multi_agent_v2_usage_hints = if matches!(fork_mode, Some(SpawnAgentForkMode::FullHistory))
-        && turn.multi_agent_version == MultiAgentVersion::V2
+        && turn.multi_agent_version.uses_v2_runtime()
     {
         let child_model_info = match config.model.as_deref() {
             Some(model) if model != turn.model_info().slug => Some(
@@ -200,10 +199,10 @@ pub(crate) async fn prepare(
             ),
             _ => None,
         };
-        let child_multi_agent_messages = ResolvedModelMessages::from_model(
-            child_model_info.as_ref().unwrap_or(turn.model_info()),
-        )
-        .multi_agent();
+        let child_multi_agent_messages = ResolvedMultiAgentMessages::for_roles(
+            turn.multi_agent_version,
+            Some(child_model_info.as_ref().unwrap_or(turn.model_info())),
+        );
         Some(resolve_usage_hints(
             &config.multi_agent_v2,
             child_multi_agent_messages,

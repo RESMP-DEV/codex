@@ -273,12 +273,11 @@ impl LocalAgentControl {
     ) -> CodexResult<String> {
         let terminal_result = context.kind == AgentCommunicationKind::Result;
         let publish = || {
-            MessageDelivery::publish(
-                context.sender_thread_id,
-                context.source_tool_call_id.clone(),
+            Some(MessageDelivery::publish(
+                &context,
                 state.extensions.message_lifecycle_contributors(),
                 terminal_result.then_some(&self.runtime.unconfirmed_results),
-            )
+            ))
         };
         let log_content = crate::agent_communication::send_log_content(&communication);
         let (thread, guard) = {
@@ -521,9 +520,9 @@ impl LocalAgentControl {
             };
             let child_thread = state.get_thread(child_thread_id).await.ok();
             let child_uses_multi_agent_v2 = match child_thread.as_ref() {
-                Some(child_thread) => {
-                    child_thread.multi_agent_version() == Some(MultiAgentVersion::V2)
-                }
+                Some(child_thread) => child_thread
+                    .multi_agent_version()
+                    .is_some_and(MultiAgentVersion::uses_v2_runtime),
                 None => true,
             };
             if child_agent_path.is_some() && child_uses_multi_agent_v2 {
@@ -575,7 +574,7 @@ impl LocalAgentControl {
             {
                 MultiAgentVersion::Disabled => None,
                 MultiAgentVersion::V1 => Some(ContentItemNamespace::MultiAgentV1),
-                MultiAgentVersion::V2 => Some(
+                MultiAgentVersion::V2 | MultiAgentVersion::V3 => Some(
                     config
                         .multi_agent_v2
                         .tool_namespace

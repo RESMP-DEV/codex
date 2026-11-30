@@ -13,6 +13,10 @@ use crate::keymap::keymap_action_ids;
 mod select_mode;
 
 impl App {
+    pub(super) fn overlay_owns_input(&self) -> bool {
+        self.overlay.is_some()
+    }
+
     pub(super) fn should_recover_vim_insert_escape(
         &self,
         tui: &tui::Tui,
@@ -39,7 +43,7 @@ impl App {
         // bindings and either stroke of a chord win; inactive bindings do not consume input.
         cfg!(unix)
             && !self.enhanced_keys_supported
-            && self.overlay.is_none()
+            && !self.overlay_owns_input()
             && !self.transcript_view.is_search_editing()
             && insert_escape
             && matches!(key_event.code, KeyCode::Char(_))
@@ -170,7 +174,7 @@ impl App {
         let was_pending = self.key_chord_matcher.is_pending();
         if !was_pending
             && self.workspace_center_owns_input()
-            && self.agents_overview_binding_matches(key_event)
+            && self.keymap.agents_binding_matches(key_event)
         {
             return Some(key_event);
         }
@@ -309,15 +313,6 @@ impl App {
         } else {
             contexts
         }
-    }
-
-    pub(super) fn agents_overview_binding_matches(&self, key: KeyEvent) -> bool {
-        keymap_action_ids()
-            .filter(|id| id.context == crate::keymap::KeymapContext::Agents)
-            .any(|id| {
-                bindings_for_action(&self.keymap, id.context.config_name(), id.action)
-                    .is_some_and(|bindings| bindings.is_pressed(key))
-            })
     }
 
     pub(super) fn active_keymap_contexts(&self) -> crate::keymap::KeymapContextSet {
@@ -811,7 +806,7 @@ impl App {
             let action = self
                 .chat_widget
                 .handle_restricted_key(key_event, RestrictedInputMode::DraftHandoff);
-            self.handle_clipboard_key_action(tui, action);
+            self.handle_widget_key_action(tui, action);
             return;
         }
 
@@ -839,7 +834,7 @@ impl App {
                 let action = self
                     .chat_widget
                     .handle_key_event_with_activation_key(key_event, activation_key);
-                self.handle_clipboard_key_action(tui, action);
+                self.handle_widget_key_action(tui, action);
             }
             return;
         }
@@ -876,7 +871,7 @@ impl App {
                 let action = self
                     .chat_widget
                     .handle_key_event_with_activation_key(key_event, activation_key);
-                self.handle_clipboard_key_action(tui, action);
+                self.handle_widget_key_action(tui, action);
             }
             _ => {
                 self.chat_widget

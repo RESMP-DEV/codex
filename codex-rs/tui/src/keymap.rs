@@ -1865,6 +1865,15 @@ impl RuntimeKeymap {
         Ok(resolved)
     }
 
+    pub(crate) fn agents_binding_matches(&self, key: KeyEvent) -> bool {
+        keymap_action_ids()
+            .filter(|id| id.context == KeymapContext::Agents)
+            .any(|id| {
+                bindings_for_action(self, id.context.config_name(), id.action)
+                    .is_some_and(|bindings| bindings.is_pressed(key))
+            })
+    }
+
     /// Resolve the visible primary shortcut from configured declaration order.
     pub(crate) fn primary_hint(
         &self,
@@ -2206,7 +2215,7 @@ impl RuntimeKeymap {
                 next_group: default_bindings![shift(KeyCode::Down), shift(KeyCode::Char('j'))],
                 previous_group: default_bindings![shift(KeyCode::Up), shift(KeyCode::Char('k'))],
                 resume: default_bindings![plain(KeyCode::Char('o'))],
-                search: default_bindings![plain(KeyCode::F(3)), plain(KeyCode::Char('/'))],
+                search: default_bindings![plain(KeyCode::Char('/')), plain(KeyCode::F(3))],
                 new_task: default_bindings![plain(KeyCode::Char('n'))],
                 new_worktree: default_bindings![plain(KeyCode::Char('w'))],
                 fork: default_bindings![plain(KeyCode::Char('f'))],

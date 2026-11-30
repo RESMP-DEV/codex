@@ -17,6 +17,9 @@ use codex_guardian_reviewer::SessionDisposition;
 use codex_protocol::user_input::UserInput;
 use tokio::sync::Mutex;
 
+#[path = "shadow.rs"]
+pub(super) mod shadow;
+
 pub(super) async fn root_history_version(
     parent: &Session,
     reviewer: &dyn AttachedReviewer,
@@ -155,7 +158,7 @@ impl AttachedApproval {
                 action,
                 permissions.as_ref(),
                 config.spawn_config.guardian_context_budgeting(),
-                approval.context.frame_native_agent_actions(),
+                approval.context.native_agent_history_enabled(),
             )
             .map_err(|err| GuardianReviewSessionOutcome::PromptBuildFailed(err.into()))?;
             let request = review_turn(
@@ -218,6 +221,11 @@ impl AttachedApproval {
                         return Err(GuardianReviewSessionOutcome::Aborted);
                     }
                 }
+            }
+            if let GuardianReviewSessionOutcome::Completed(Ok(Some(response))) = &turn.outcome
+                && response.assessment().is_ok()
+            {
+                analytics.verdict_validated_at = Some(std::time::Instant::now());
             }
             Ok((turn.outcome, turn.disposition))
         }

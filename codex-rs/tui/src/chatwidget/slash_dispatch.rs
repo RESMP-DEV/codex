@@ -42,6 +42,40 @@ const RAW_USAGE: &str = "Usage: /raw [on|off]";
 const USAGE_CHATGPT_LOGIN_REQUIRED: &str = "Sign in with ChatGPT to use /usage.";
 
 impl ChatWidget {
+    pub(crate) fn show_archive_confirmation(
+        &mut self,
+        side_thread_id: Option<ThreadId>,
+        warning: String,
+    ) {
+        self.bottom_pane.show_selection_view(SelectionViewParams {
+            title: Some("Archive this session?".to_string()),
+            subtitle: Some(warning),
+            footer_hint: Some(standard_popup_hint_line()),
+            items: vec![
+                SelectionItem {
+                    name: "No, don't archive".to_string(),
+                    description: Some("Return to the current session".to_string()),
+                    dismiss_on_select: true,
+                    ..Default::default()
+                },
+                SelectionItem {
+                    name: "Yes, archive".to_string(),
+                    description: Some("Archive this session now".to_string()),
+                    actions: vec![Box::new(move |tx| {
+                        tx.send(match side_thread_id {
+                            Some(thread_id) => AppEvent::ArchiveSideThread(thread_id),
+                            None => AppEvent::ArchiveCurrentThread,
+                        });
+                    })],
+                    dismiss_on_select: true,
+                    ..Default::default()
+                },
+            ],
+            ..SelectionViewParams::confirmation()
+        });
+        self.request_redraw();
+    }
+
     /// Dispatch a bare slash command and record its staged local-history entry.
     ///
     /// The composer stages history before returning `InputResult::Command`; this wrapper commits
@@ -56,7 +90,6 @@ impl ChatWidget {
     }
 
     pub(super) fn handle_service_tier_command_dispatch(&mut self, command: ServiceTierCommand) {
-        self.transcript.last_status_copy_targets = None;
         if self.active_side_conversation {
             self.add_error_message(format!(
                 "'/{}' is unavailable in side conversations. {SIDE_SLASH_COMMAND_UNAVAILABLE_HINT}",
@@ -219,9 +252,6 @@ impl ChatWidget {
         cmd: SlashCommand,
         source: SlashCommandDispatchSource,
     ) {
-        if cmd != SlashCommand::Copy {
-            self.transcript.last_status_copy_targets = None;
-        }
         if !self.ensure_slash_command_allowed_in_side_conversation(cmd) {
             return;
         }
@@ -289,37 +319,18 @@ impl ChatWidget {
                 self.show_session_checkout_picker(ManagedWorktreeMode::New, /*name*/ None);
             }
             SlashCommand::Archive => {
-                self.bottom_pane.show_selection_view(SelectionViewParams {
-                    title: Some("Archive this session?".to_string()),
-                    subtitle: Some(
-                        if self.bottom_pane.is_task_running() {
-                            "This will stop the current turn and archive the session."
-                        } else {
-                            "Are you sure? This will archive the current session"
-                        }
-                        .to_string(),
-                    ),
-                    footer_hint: Some(standard_popup_hint_line()),
-                    items: vec![
-                        SelectionItem {
-                            name: "No, don't archive".to_string(),
-                            description: Some("Return to the current session".to_string()),
-                            dismiss_on_select: true,
-                            ..Default::default()
-                        },
-                        SelectionItem {
-                            name: "Yes, archive".to_string(),
-                            description: Some("Archive this session now".to_string()),
-                            actions: vec![Box::new(|tx| {
-                                tx.send(AppEvent::ArchiveCurrentThread);
-                            })],
-                            dismiss_on_select: true,
-                            ..Default::default()
-                        },
-                    ],
-                    ..SelectionViewParams::confirmation()
-                });
-                self.request_redraw();
+                if self.active_side_conversation {
+                    if let Some(target) = self.thread_id {
+                        self.app_event_tx.send(AppEvent::RequestSideArchive(target));
+                    }
+                    return;
+                }
+                let warning = if self.bottom_pane.is_task_running() {
+                    "This will stop the current turn and archive the session."
+                } else {
+                    "Are you sure? This will archive the current session"
+                };
+                self.show_archive_confirmation(/*side_thread_id*/ None, warning.to_string());
             }
             SlashCommand::Delete => {
                 self.bottom_pane.show_selection_view(SelectionViewParams {
@@ -567,18 +578,12 @@ impl ChatWidget {
             )),
             SlashCommand::Warnings => self.app_event_tx.send(AppEvent::OpenWarnings),
             SlashCommand::Status => {
-                if self.should_prefetch_rate_limits() {
-                    let request_id = self.next_status_refresh_request_id;
-                    self.next_status_refresh_request_id =
-                        self.next_status_refresh_request_id.wrapping_add(1);
-                    self.add_status_output(/*refreshing_rate_limits*/ true, Some(request_id));
+                let quota_request = self.should_prefetch_rate_limits().then(uuid::Uuid::new_v4);
+                self.show_status(quota_request);
+                if let Some(request_id) = quota_request {
                     self.app_event_tx.send(AppEvent::RefreshRateLimits {
                         origin: RateLimitRefreshOrigin::StatusCommand { request_id },
                     });
-                } else {
-                    self.add_status_output(
-                        /*refreshing_rate_limits*/ false, /*request_id*/ None,
-                    );
                 }
             }
             SlashCommand::Cd => {
@@ -701,9 +706,6 @@ impl ChatWidget {
         args: String,
         text_elements: Vec<TextElement>,
     ) {
-        if cmd != SlashCommand::Copy {
-            self.transcript.last_status_copy_targets = None;
-        }
         if !self.ensure_slash_command_allowed_in_side_conversation(cmd) {
             return;
         }
@@ -818,9 +820,6 @@ impl ChatWidget {
         cmd: SlashCommand,
         prepared: PreparedSlashCommandArgs,
     ) {
-        if cmd != SlashCommand::Copy {
-            self.transcript.last_status_copy_targets = None;
-        }
         let PreparedSlashCommandArgs {
             args,
             text_elements,
@@ -1348,7 +1347,10 @@ impl ChatWidget {
     }
 
     fn queued_command_drain_result(&self, cmd: SlashCommand) -> QueueDrain {
-        if self.is_user_turn_pending_or_running() || !self.bottom_pane.no_modal_or_popup_active() {
+        if self.is_user_turn_pending_or_running()
+            || (!self.bottom_pane.no_modal_or_popup_active()
+                && self.bottom_pane.active_view_id() != Some(crate::bottom_pane::STATUS_VIEW_ID))
+        {
             return QueueDrain::Stop;
         }
         match cmd {

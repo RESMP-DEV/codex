@@ -4,9 +4,11 @@ use super::RealtimeRecord;
 use super::TurnInput as PendingTurnInput;
 use super::session::Session;
 use super::turn_context::TurnContext;
+use crate::agent::host::AgentRuntimeServices;
 use codex_features::Feature;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::AgentPath;
+use codex_protocol::SessionId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::AgentMessageInputContent;
@@ -71,10 +73,19 @@ impl Session {
     ) -> std::io::Result<()> {
         self.try_ensure_rollout_materialized(PersistContext::ThreadPreparation)
             .await?;
-        if let Some(recorded_through) = recorded_mail.filter(|sequence| *sequence > 0)
-            && self.multi_agent_version() == Some(MultiAgentVersion::V2)
-            && !self.get_config().await.multi_agent_v2.disable_native_tools
-        {
+        if let Some(recorded_through) = recorded_mail.filter(|sequence| *sequence > 0) {
+            let eligible = if self.get_config().await.multi_agent_v2.disable_native_tools {
+                // Hosted children share the root's session ID without native lineage.
+                matches!(&self.agent_runtime, AgentRuntimeServices::Host(_))
+                    && self.session_id() == SessionId::from(self.thread_id())
+                    && self.has_outstanding_durable_sleep()
+            } else {
+                self.multi_agent_version()
+                    .is_some_and(MultiAgentVersion::uses_v2_runtime)
+            };
+            if !eligible {
+                return Ok(());
+            }
             {
                 let mut state = self.state.lock().await;
                 if state
@@ -189,7 +200,7 @@ impl Session {
     }
 
     /// Applies client developer-message retention before queueing or recording items.
-    /// Returns the recorded history sequence, or zero for input queued into an active turn.
+    /// Returns the recorded history sequence, or zero for queued input.
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state updates must remain atomic"
@@ -199,12 +210,20 @@ impl Session {
         items: Vec<impl Into<ResponseItemEnvelope>>,
         turn_context: &TurnContext,
     ) -> u64 {
-        let items = items
+        let mut items = items
             .into_iter()
             .map(Into::into)
             .map(|item| self.annotate_client_response_item(item))
             .collect::<Vec<_>>();
         let mut active = self.active_turn.lock().await;
+        if turn_context.config.multi_agent_v2.disable_native_tools
+            && self
+                .input_queue
+                .try_enqueue_after_followup(&mut items)
+                .await
+        {
+            return 0;
+        }
         if let Some(active_turn) = active.as_mut().filter(|turn| turn.finishing.is_none()) {
             self.input_queue
                 .extend_pending_input_and_notify_for_turn_state(

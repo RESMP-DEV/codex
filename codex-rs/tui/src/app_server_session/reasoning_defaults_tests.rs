@@ -111,7 +111,7 @@ stream_max_retries = 0
                 app_server.thread_params_mode = mode;
                 app_server
                     .resume_thread(
-                        &crate::local_settings::LocalSettings::from(&config),
+                        &crate::test_support::client_settings(&config),
                         config.clone(),
                         started.session.thread_id,
                         ResumeModelSettings::RestoreFromThread,
@@ -242,6 +242,10 @@ supports_websockets = true
         .build()
         .await?;
     let template = thread_start_params_from_config(
+        crate::app_server_session::LaunchOverrides::for_session(
+            &config,
+            ThreadParamsMode::Embedded,
+        ),
         &config,
         ThreadParamsMode::Embedded,
         /*remote_cwd_override*/ None,

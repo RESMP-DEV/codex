@@ -85,6 +85,60 @@ fn focus_gained_with_unanswered_palette_queries_preserves_immediate_input() -> R
     Ok(())
 }
 
+/// Switching away from a settled composer should leave both terminal modes quiet.
+#[test]
+fn idle_focus_loss_does_not_write_to_the_terminal() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let quiet_period = Duration::from_secs(/*secs*/ 1);
+
+    for fullscreen in [false, true] {
+        let codex_home = tempfile::tempdir()?;
+        write_test_config(codex_home.path(), workspace.path())?;
+        let mut args = vec![
+            "--no-daemon",
+            "-c",
+            "tui.animations=false",
+            "-c",
+            "check_for_update_on_startup=false",
+            "-c",
+            "openai_base_url=\"http://127.0.0.1:9/v1\"",
+        ];
+        if !fullscreen {
+            args.push("--no-alt-screen");
+        }
+        let mut terminal = PtyCodex::start(workspace.path(), codex_home, &args)?;
+        terminal.wait_for_startup()?;
+        terminal.wait_for_screen("GPT-5.6-Terra")?;
+        assert_eq!(terminal.parser.screen().alternate_screen(), fullscreen);
+
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        let before_focus_loss = loop {
+            let output_len = terminal.output.len();
+            terminal.read_output(quiet_period)?;
+            terminal.ensure_running()?;
+            if terminal.output.len() == output_len {
+                break output_len;
+            }
+            ensure!(Instant::now() < deadline, "startup output did not settle");
+        };
+
+        terminal.write_input(b"\x1b[O")?;
+        terminal.read_output(quiet_period)?;
+        terminal.ensure_running()?;
+        assert_eq!(
+            &terminal.output[before_focus_loss..],
+            b"",
+            "idle focus loss wrote terminal output with fullscreen={fullscreen}"
+        );
+
+        let focus_started = Instant::now();
+        terminal.write_input(format!("\x1b[I{FOCUS_PROBE_INPUT}").as_bytes())?;
+        terminal.wait_for_focus_input(FOCUS_PROBE_INPUT, focus_started, before_focus_loss)?;
+    }
+
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interactive_startup_honors_codex_home_symlink_opt_out() -> Result<()> {
@@ -644,6 +698,38 @@ pub(super) fn write_test_config(codex_home: &Path, repo_root: &Path) -> Result<(
         r#"{"OPENAI_API_KEY":"focus-palette-test","tokens":null,"last_refresh":null}"#,
     )
     .context("write focus-test API-key authentication")
+}
+
+#[test]
+fn ctrl_c_exits_startup_directory_trust() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    std::fs::create_dir(workspace.path().join(".git"))?;
+    std::fs::write(workspace.path().join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    let home = tempfile::tempdir()?;
+    write_test_config(home.path(), home.path())?;
+    let config = home.path().join("config.toml");
+    let mut terminal = PtyCodex::start(workspace.path(), home, &["--no-alt-screen"])?;
+    terminal.wait_for_screen("Trust and continue")?;
+    let before = std::fs::read_to_string(&config)?;
+    // Wait for the protected prompt to accept fresh input before sending a single Ctrl+C.
+    while !terminal.screen_contains("› 2.") {
+        terminal.ensure_running()?;
+        terminal.write_input(b"\x1b[B")?;
+        terminal.read_output(Duration::from_millis(/*millis*/ 50))?;
+    }
+    terminal.write_input(b"\x03")?;
+    loop {
+        terminal.read_output(Duration::from_millis(/*millis*/ 50))?;
+        terminal.answer_startup_queries()?;
+        ensure!(!terminal.screen_contains("Agent command center"));
+        if let Some(status) = terminal.child.try_wait()? {
+            ensure!(status.success(), "Codex exited with {status}");
+            terminal.read_output(Duration::ZERO)?;
+            ensure!(!terminal.screen_contains("Folder access"));
+            assert_eq!(std::fs::read_to_string(config)?, before);
+            return Ok(());
+        }
+    }
 }
 
 #[test]

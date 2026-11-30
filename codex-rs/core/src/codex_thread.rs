@@ -1291,7 +1291,8 @@ impl CodexThread {
                     self.selected_model_info().await.as_ref(),
                     &config,
                 ),
-            } == MultiAgentVersion::V2
+            }
+            .uses_v2_runtime()
         {
             // Keep capacity eviction out between individual submissions. Each
             // submission retains its own pin through dispatch after this batch returns.
@@ -1313,8 +1314,8 @@ impl CodexThread {
         self.inject_response_items_with_retention(items).await
     }
 
-    /// Inject Responses items with persisted retention policies. Ordinary native-root
-    /// agent mail can wake through the mailbox scheduler after the durable checkpoint.
+    /// Inject Responses items with persisted retention policies. After the durable checkpoint,
+    /// plaintext mail can wake native roots and hosted roots parked in durable sleep.
     pub async fn inject_response_items_with_retention(
         &self,
         items: Vec<impl Into<InjectedResponseItem>>,
@@ -1650,8 +1651,14 @@ impl CodexThread {
         (Arc::new(mcp_config), runtime_context)
     }
 
+    /// Returns the selected version, or V2 when configuration enables its runtime
+    /// and the first turn has yet to select a tool version.
     pub fn multi_agent_version(&self) -> Option<MultiAgentVersion> {
-        self.session.multi_agent_version()
+        self.session.multi_agent_version().or_else(|| {
+            self.session
+                .enabled(Feature::MultiAgentV2)
+                .then_some(MultiAgentVersion::V2)
+        })
     }
 
     /// Shares an immutable view of the live parent model context and retained host facts.

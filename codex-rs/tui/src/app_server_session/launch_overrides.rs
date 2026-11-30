@@ -28,6 +28,7 @@ pub(crate) fn launch_value<'a>(layers: &'a ConfigLayerStack, key: &str) -> Optio
 }
 
 pub(crate) struct LaunchOverrides {
+    pub(super) service_tier: Option<Option<String>>,
     pub(super) model: Option<String>,
     pub(super) effort: Option<serde_json::Value>,
     overrides: HashMap<String, serde_json::Value>,
@@ -38,6 +39,7 @@ impl LaunchOverrides {
         layers: &ConfigLayerStack,
         features: &Features,
         thread_params_mode: ThreadParamsMode,
+        bypass_hook_trust: bool,
     ) -> Self {
         let mut session_config = toml::Value::Table(toml::Table::new());
         for layer in layers.layers_low_to_high() {
@@ -95,7 +97,11 @@ impl LaunchOverrides {
                 .or_insert_with(|| serde_json::json!({}))["concurrent_reasoning_summaries"] =
                 serde_json::json!(effective["features"]["concurrent_reasoning_summaries"]);
         }
+        if bypass_hook_trust {
+            overrides.insert("bypass_hook_trust".into(), true.into());
+        }
         Self {
+            service_tier: None,
             model: None,
             effort: None,
             overrides,
@@ -110,23 +116,45 @@ impl LaunchOverrides {
         (!self.overrides.is_empty()).then_some(self.overrides)
     }
 
+    pub(super) fn for_launch(
+        layers: &ConfigLayerStack,
+        features: &Features,
+        mode: ThreadParamsMode,
+        bypass_hook_trust: bool,
+        choices: &super::StartupLaunchChoices,
+    ) -> Self {
+        Self {
+            model: choices.model.clone(),
+            effort: choices.effort.clone(),
+            service_tier: choices.service_tier.clone(),
+            ..Self::capture(layers, features, mode, bypass_hook_trust)
+        }
+    }
+
     // Lifecycle adapter for directory-specific launch layers and deliberate session settings.
     // Fresh starts and cold resumes select model and effort independently before serialization.
     pub(crate) fn for_session(
         config: &crate::legacy_core::config::Config,
         mode: ThreadParamsMode,
     ) -> Self {
-        let mut launch = Self::capture(&config.config_layer_stack, config.features.get(), mode);
+        let mut launch = Self::capture(
+            &config.config_layer_stack,
+            config.features.get(),
+            mode,
+            config.bypass_hook_trust,
+        );
+        launch.service_tier = config.service_tier.clone().map(Some);
         launch.model = config.model.clone();
         launch.effort = config
             .model_reasoning_effort
             .as_ref()
             .map(|effort| serde_json::json!(effort));
-        if config.bypass_hook_trust {
-            launch
-                .overrides
-                .insert("bypass_hook_trust".into(), true.into());
-        }
         launch
     }
+}
+
+pub(crate) fn launch_tier(layers: &ConfigLayerStack) -> Option<String> {
+    launch_value(layers, "service_tier")?
+        .as_str()
+        .map(crate::service_tier_resolution::normalize_tier)
 }

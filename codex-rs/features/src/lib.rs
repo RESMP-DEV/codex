@@ -176,6 +176,8 @@ pub enum Feature {
     CodeModeInterrupt,
     /// Removed compatibility flag for Code Mode tool description ordering.
     CodeModeToolDescriptionFirst,
+    /// Expose a separate TypeScript signature for each tool in ALL_TOOLS.
+    CodeModeAllToolsSchema,
     /// Restrict model-visible tools to code mode entrypoints (`exec`, `wait`).
     CodeModeOnly,
     /// Keep eligible MCP/app and dynamic tools deferred in exec, only in Code Mode Only.
@@ -328,7 +330,7 @@ pub enum Feature {
     ToolSearchAlwaysDeferMcpTools,
     /// Describe deferred tool namespaces in the model-visible world state.
     DeferredToolWorldState,
-    /// Publish retained command sessions through incremental world state.
+    /// Removed compatibility flag. World state always tracks retained command sessions.
     CommandSessionsWorldState,
     /// Track top-level tool definitions in world state and emit incremental context updates.
     IncrementalTools,
@@ -1486,6 +1488,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::CodeModeAllToolsSchema,
+        key: "code_mode_all_tools_schema",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::InstantInterrupt,
         key: "instant_interrupt",
         stage: Stage::UnderDevelopment,
@@ -1964,7 +1972,7 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::CommandSessionsWorldState,
         key: "command_sessions_world_state",
-        stage: Stage::UnderDevelopment,
+        stage: Stage::Removed,
         default_enabled: false,
     },
     FeatureSpec {

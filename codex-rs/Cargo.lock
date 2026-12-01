@@ -2936,6 +2936,7 @@ version = "0.0.0"
 dependencies = [
  "codex-protocol",
  "glob",
+ "insta",
  "pretty_assertions",
  "prost",
  "protoc-bin-vendored",
@@ -3166,6 +3167,7 @@ dependencies = [
  "codex-thread-store",
  "codex-tool-call-id",
  "codex-tools",
+ "codex-turn-milestones",
  "codex-user-input",
  "codex-utils-absolute-path",
  "codex-utils-audio",
@@ -5572,6 +5574,14 @@ dependencies = [
  "wiremock",
  "wl-clipboard-rs",
  "zbus",
+]
+
+[[package]]
+name = "codex-turn-milestones"
+version = "0.0.0"
+dependencies = [
+ "codex-protocol",
+ "pretty_assertions",
 ]
 
 [[package]]

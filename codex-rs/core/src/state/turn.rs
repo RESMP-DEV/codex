@@ -82,6 +82,20 @@ impl Default for ActiveTurn {
     }
 }
 
+impl ActiveTurn {
+    pub(crate) async fn take_pending_approval(
+        &self,
+        approval_id: &str,
+        expected_turn_id: Option<&str>,
+    ) -> Option<PendingApproval> {
+        self.turn_state
+            .lock()
+            .await
+            .remove_pending_approval(approval_id, expected_turn_id)
+            .filter(|pending| !pending.sender.is_closed())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TaskKind {
     Regular,
@@ -99,6 +113,8 @@ pub(crate) struct RunningTask {
     pub(crate) handle: AbortOnDropHandle<()>,
     pub(crate) turn_context: Arc<TurnContext>,
     pub(crate) _agent_execution_guard: Option<AgentExecutionGuard>,
+    // Drops after the execution permit on abort. The finalizer holds it until the turn clears.
+    pub(crate) slot_released: Option<tokio_util::sync::DropGuard>,
     /// Follows the task into whichever finalizer claims its terminal event.
     pub(crate) outcome_handoff: Option<TaskTrackerToken>,
     pub(crate) _diagnostics_guard: GaugeGuard,
@@ -238,7 +254,7 @@ impl TurnState {
             .map(|entry| entry.approval)
     }
 
-    pub(crate) fn remove_pending_approval(
+    fn remove_pending_approval(
         &mut self,
         key: &str,
         expected_turn_id: Option<&str>,

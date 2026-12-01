@@ -45,6 +45,7 @@ use crate::state::ActiveTurn;
 use crate::state::RunningTask;
 use crate::state::TaskKind;
 use crate::turn_diff_tracker::TurnDiffTracker;
+use crate::turn_milestones::TurnMilestoneWatches;
 use codex_analytics::IncompleteReason;
 use codex_analytics::TurnProfileFact;
 use codex_analytics::TurnTokenUsageFact;
@@ -410,6 +411,13 @@ impl Session {
         .await;
         self.bind_realtime_handoffs_to_turn(&input, &turn_context.sub_id)
             .await;
+        if task_kind == TaskKind::Regular
+            && let Some(watches) = turn_context.extension_data.get::<TurnMilestoneWatches>()
+        {
+            turn_context
+                .turn_timing_state
+                .bind_milestone_watches(&watches);
+        }
         let host_admission = self.host_turn_admission();
         let (agent_execution_guard, task_input) = match &host_admission {
             Some(_) => {
@@ -546,6 +554,7 @@ impl Session {
             cancellation_token,
             turn_context: Arc::clone(&turn_context),
             _agent_execution_guard: agent_execution_guard,
+            slot_released: self.track_worker_slot(),
             outcome_handoff,
             _diagnostics_guard: ACTIVE_TURNS.track(),
             _timer: timer,
@@ -819,7 +828,14 @@ impl Session {
             && !self.work_budget().is_exhausted();
         let finishing = CancellationToken::new();
         let finish_recording = finishing.clone().drop_guard();
-        let (turn_state, unadmitted_task, initial_input, outcome_handoff, sampling_interrupted) = {
+        let (
+            turn_state,
+            unadmitted_task,
+            initial_input,
+            outcome_handoff,
+            slot_released,
+            sampling_interrupted,
+        ) = {
             let mut active = self.active_turn.lock().await;
             let active_turn = active.as_mut()?;
             if !Arc::ptr_eq(&active_turn.task.as_ref()?.turn_context, &turn_context) {
@@ -847,6 +863,7 @@ impl Session {
                     .then_some(task.task),
                 initial_input,
                 task.outcome_handoff,
+                task.slot_released,
                 sampling_interrupted,
             )
         };
@@ -1102,6 +1119,7 @@ impl Session {
         }
 
         let cleared_active_turn = self.clear_taskless_turn(&turn_state).await;
+        drop(slot_released);
         if saved_guardian_completion {
             // The parent can request another review as soon as it receives this event.
             self.send_event(turn_context.as_ref(), event).await;

@@ -321,3 +321,55 @@ fn parse_dotted_version_requires_simple_numeric_components() {
     assert_eq!(parse_dotted_version(Some("3.6beta")), None);
     assert_eq!(parse_dotted_version(/*version*/ None), None);
 }
+
+#[test]
+fn pet_image_support_accepts_iterm2_beta_versions() {
+    for version in ["3.7.10beta1", "3.6.0beta1"] {
+        assert_eq!(
+            pet_image_support_for_terminal(&terminal_info_with_version_for_test(
+                TerminalName::Iterm2,
+                /*multiplexer*/ None,
+                Some("iTerm.app"),
+                Some(version),
+                /*term*/ None,
+            )),
+            PetImageSupport::Supported(ImageProtocol::KittyLocalFile),
+            "iTerm2 {version} is a beta of a supported release"
+        );
+    }
+}
+
+#[test]
+fn pet_image_support_beta_gate_still_rejects_older_versions() {
+    for version in [Some("3.5.9beta2"), Some("3.5"), /*version*/ None] {
+        assert_eq!(
+            pet_image_support_for_terminal(&terminal_info_with_version_for_test(
+                TerminalName::Iterm2,
+                /*multiplexer*/ None,
+                Some("iTerm.app"),
+                version,
+                /*term*/ None,
+            )),
+            PetImageSupport::Unsupported(PetImageUnsupportedReason::UpgradeRequired),
+            "iTerm2 {version:?} does not reach the minimum supported version"
+        );
+    }
+}
+
+#[test]
+fn version_prefix_is_at_least_ignores_prerelease_suffixes() {
+    for (version, expected) in [
+        (Some("3.7.10beta1"), true),
+        (Some("3.6.0beta1"), true),
+        (Some("3.6"), true),
+        (Some("3.5.9beta2"), false),
+        (Some("3.5"), false),
+        (None, false),
+    ] {
+        assert_eq!(
+            version_prefix_is_at_least(version, ITERM2_KITTY_MIN_VERSION),
+            expected,
+            "version {version:?} should compare as {expected}"
+        );
+    }
+}

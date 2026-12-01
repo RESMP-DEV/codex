@@ -172,7 +172,7 @@ fn pet_image_support_for_terminal(info: &TerminalInfo) -> PetImageSupport {
 
 fn supports_iterm2_kitty_graphics(info: &TerminalInfo) -> bool {
     is_iterm2_terminal(info)
-        && version_is_at_least(
+        && version_prefix_is_at_least(
             info.version.as_deref(),
             /*minimum*/ ITERM2_KITTY_MIN_VERSION,
         )
@@ -208,6 +208,42 @@ fn terminal_field_contains(value: Option<&str>, needle: &str) -> bool {
 
 fn version_is_at_least(version: Option<&str>, minimum: (u64, u64, u64)) -> bool {
     parse_dotted_version(version).is_some_and(|version| version >= minimum)
+}
+
+/// Compares a version that may carry a prerelease suffix, such as the
+/// `3.7.10beta1` an iTerm2 beta reports, against `minimum`.
+///
+/// `parse_dotted_version` stays strict on purpose, so a version it parses is
+/// still compared exactly, through [`version_is_at_least`]. Only a version that
+/// strict parser rejects falls through to reading the leading digits of each
+/// dotted component: `3.7.10beta1` counts as `3.7.10` while `3.5.9beta2` stays
+/// below the minimum, and a fourth component still fails as it does there.
+fn version_prefix_is_at_least(version: Option<&str>, minimum: (u64, u64, u64)) -> bool {
+    if version_is_at_least(version, minimum) {
+        return true;
+    }
+
+    let Some(version) = version else {
+        return false;
+    };
+
+    let mut parts = version.split('.');
+    let mut components = [0u64; 3];
+    for component in &mut components {
+        // Read the leading digits of this component only, so "10beta1" is 10.
+        // A missing component defaults to 0, as it does in `parse_dotted_version`.
+        let component_text = parts.next().unwrap_or("0");
+        let digits = component_text
+            .split_once(|character: char| !character.is_ascii_digit())
+            .map_or(component_text, |(digits, _suffix)| digits);
+        let Ok(value) = digits.parse() else {
+            return false;
+        };
+        *component = value;
+    }
+
+    let [major, minor, patch] = components;
+    parts.next().is_none() && (major, minor, patch) >= minimum
 }
 
 fn parse_dotted_version(version: Option<&str>) -> Option<(u64, u64, u64)> {

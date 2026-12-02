@@ -826,6 +826,7 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
         (None, "shadowed", "server-model", "high"),
         (None, "shadowed_overview", "server-model", "high"),
         (None, "saved", "server-model", "high"),
+        (None, "other_provider", "server-model", "high"),
         (Some("medium"), "model", "cli-model", "high"),
         (Some("medium"), "effort", "server-model", "low"),
         (None, "profile_model", "profile-model", "high"),
@@ -847,13 +848,20 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
         let (mut app, mut events, _ops) = make_test_app_with_channels().await;
         let server_home = tempdir()?;
         let client_home = tempdir()?;
+        let reviewer_settings = if explicit == "other_provider" {
+            "model_provider = 'ollama'"
+        } else {
+            "approvals_reviewer = 'user'"
+        };
         std::fs::write(
             server_home.path().join("work.config.toml"),
-            "model = \"server-model\"\nmodel_reasoning_effort = \"high\"\ndeveloper_instructions = 'server instructions'\n",
+            format!(
+                "{reviewer_settings}\nmodel = \"server-model\"\nmodel_reasoning_effort = \"high\"\ndeveloper_instructions = 'server instructions'\n"
+            ),
         )?;
         std::fs::write(
             client_home.path().join("config.toml"),
-            "model = \"stale-client-model\"\nmodel_reasoning_effort = \"low\"\nmodel_reasoning_summary = \"detailed\"\nfeatures.concurrent_reasoning_summaries = true\nfeatures.terminal_visualization_instructions = true\ndeveloper_instructions = 'client instructions'\n",
+            "default_permissions = ':workspace'\nmodel = \"stale-client-model\"\nmodel_reasoning_effort = \"low\"\nmodel_reasoning_summary = \"detailed\"\nfeatures.concurrent_reasoning_summaries = true\nfeatures.terminal_visualization_instructions = true\ndeveloper_instructions = 'client instructions'\n",
         )?;
         if let Some(effort) = managed_effort {
             let effort = if effort.is_empty() {
@@ -889,7 +897,7 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
                 user_config_path: Some(server_home.path().join("work.config.toml").abs()),
                 user_config_profile: Some("work".parse()?),
                 system_requirements_path: Some(server_home.path().join("requirements.toml")),
-                ..LoaderOverrides::default()
+                ..LoaderOverrides::without_managed_config_for_tests()
             },
         )
         .await?;
@@ -989,7 +997,10 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
             ),
         );
         assert_eq!(
-            recorded_params(&requests, "config/read"),
+            recorded_params(&requests, "config/read")
+                .into_iter()
+                .filter(|params| params["includeLayers"] == true)
+                .collect::<Vec<_>>(),
             vec![serde_json::json!({"cwd": if overview {
                     client_home.path().display().to_string()
                 } else {
@@ -999,6 +1010,25 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
         if explicit.starts_with("shadowed") {
             assert!(starts[0]["config"].get("model_reasoning_effort").is_none());
         }
+        assert!(starts[0]["approvalsReviewer"].is_null(), "{explicit}");
+        if explicit == "other_provider" {
+            let session = app
+                .primary_session_configured
+                .as_ref()
+                .expect("started thread");
+            assert_eq!(
+                (
+                    session.model_provider_id.as_str(),
+                    session.approvals_reviewer
+                ),
+                ("ollama", ApprovalsReviewer::User)
+            );
+        }
+        assert_eq!(
+            app.chat_widget.config_ref().approvals_reviewer,
+            ApprovalsReviewer::User,
+            "{explicit}"
+        );
         if explicit == "saved" {
             assert_eq!(
                 starts[0]["developerInstructions"],
@@ -1046,11 +1076,13 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
             (
                 expected_model,
                 Some(expected_effort.to_owned()),
-                serde_json::json!(if explicit.starts_with("profile_summary") {
-                    "detailed"
+                if explicit == "other_provider" {
+                    serde_json::Value::Null
+                } else if explicit.starts_with("profile_summary") {
+                    serde_json::json!("detailed")
                 } else {
-                    "auto"
-                })
+                    serde_json::json!("auto")
+                }
             ),
             "{explicit}"
         );
@@ -1521,6 +1553,89 @@ async fn backend_handoff_errors_are_snapshotted() -> Result<()> {
 
     backends.shutdown().await?;
     destination_proxy.await??;
+    Ok(())
+}
+
+async fn mismatched_thread_server(config: &Config, id: ThreadId) -> Result<RecordingAppServer> {
+    start_recording_app_server_with_history(
+        config,
+        HistoryCapabilities::MismatchedThreadId(id),
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+        crate::app_server_session::ThreadParamsMode::Embedded,
+        LoaderOverrides::without_managed_config_for_tests(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn start_accepts_a_shared_id_but_resume_requires_the_requested_id() -> Result<()> {
+    let (mut app, _events, _) = make_test_app_with_channels().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let source = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let owner = source.backend_id();
+    let current = ThreadId::new();
+    app.app_server_backend_id = Some(owner);
+    let cwd = app.config.cwd.to_path_buf();
+    let session = test_thread_session(current, cwd.clone());
+    app.enqueue_primary_thread_session(session, Vec::new())
+        .await?;
+    let draft = "private draft";
+    app.chat_widget.insert_str(draft);
+    let (destination, requests, proxy) = mismatched_thread_server(&app.config, current).await?;
+    let backend_id = destination.backend_id();
+    let mut backends = BackendSessions::from_initial(source, vec![destination]);
+    backends.settings.insert(backend_id, app.backend_settings());
+    let policy = RuntimeApprovalPolicyOverride::Explicit(AskForApproval::OnRequest);
+    app.runtime_approval_policy_override = Some(policy);
+    let slot = backends.slot(backend_id).unwrap();
+    let server = backends.session_at_mut(slot);
+    let started = server.start_thread(&app.config).await?;
+    assert_eq!(started.session.thread_id, current);
+    let loaded = server.thread_loaded_list(Default::default()).await?;
+    let thread_id = ThreadId::from_string(&loaded.data[0])?;
+    assert_ne!(thread_id, current);
+    server.thread_inject_items(thread_id, vec![serde_json::from_str(
+        r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"history"}]}"#,
+    )?]).await?;
+    app.resume_backend_session(
+        &mut tui,
+        &mut backends,
+        SessionTarget {
+            backend_id,
+            thread_id,
+            path: None,
+            cwd: None,
+            history_mode: None,
+        },
+    )
+    .await?;
+    assert_eq!(recorded_params(&requests, "thread/resume").len(), 1);
+    assert!(recorded_params(&requests, "turn/start").is_empty());
+    assert_eq!(backends.displayed_owner(), owner);
+    assert_eq!(app.active_thread_id, Some(current));
+    assert_eq!(app.runtime_approval_policy_override, Some(policy));
+    assert_eq!(app.chat_widget.composer_text_with_pending(), draft);
+    // A loaded thread can need a settings write to confirm --approve-for-me.
+    let mut config = app.rebuild_config_for_cwd(cwd).await?;
+    config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+    let model = app.resume_model_settings(&config);
+    let mut attachment = backends.session_at_mut(slot).attachment_view(thread_id);
+    let error = attachment
+        .resume_thread_with_permission_overrides(
+            &app.local_settings,
+            config,
+            thread_id,
+            model,
+            crate::resume_permissions::ResumePermissions::PRESET,
+        )
+        .await
+        .unwrap_err();
+    assert!(attachment.take_attachment_metadata(thread_id).subscribed);
+    assert!(recorded_params(&requests, "thread/settings/update").is_empty());
+    assert!(error.to_string().contains("different thread"), "{error}");
+    backends.shutdown().await?;
+    proxy.await??;
     Ok(())
 }
 

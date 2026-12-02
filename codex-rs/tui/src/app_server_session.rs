@@ -41,6 +41,7 @@ pub(crate) use history::thread_items_page_params;
 pub(crate) use side_chat_history::SideChat;
 pub(crate) use side_chat_history::side_chat_prompt_preview;
 pub(crate) use startup_launch::StartupLaunchChoices;
+pub(crate) use thread_list::discovery_originators;
 
 use crate::app_event::PermissionProfileSelection;
 use crate::app_event_sender::AppEventSender;
@@ -1325,12 +1326,17 @@ impl AppServerSession {
                 local_settings,
             );
         }
-        let mut params = thread_start_params_from_config(
+        let mut params = thread_start_params_with_reviewer(
             launch,
             config,
             self.thread_params_mode(),
             remote_cwd_override.or(self.remote_cwd_override.as_deref()),
             session_start_source,
+            choices.as_ref().map_or(
+                startup_launch::StartupApprovalsReviewer::Config,
+                |choices| choices.approvals_reviewer,
+            ),
+            &startup_launch::StartupApprovalPolicy::ResolvedConfig,
         );
         // Visualization text alone would replace any instructions the server couldn't report.
         if defaults_unavailable && config.developer_instructions.is_none() {
@@ -1728,22 +1734,18 @@ impl AppServerSession {
                     .collect(),
                 None => LegacyAppPathString::from_abs_paths(&config.workspace_roots),
             });
-            if permission_mode == ForkPermissionMode::InheritSaved && selected_profile.is_none() {
-                params.approvals_reviewer = None;
-                if let Some(overrides) = params.config.as_mut() {
-                    overrides.remove("approvals_reviewer");
-                }
-            }
         }
-        if self.thread_params_mode() == ThreadParamsMode::Remote
-            && permission_mode == ForkPermissionMode::InheritSaved
-            && selected_profile.is_none()
-        {
-            params.approval_policy = None;
+        if permission_mode == ForkPermissionMode::InheritSaved && selected_profile.is_none() {
             params.approvals_reviewer = None;
-            params.sandbox = None;
-            params.permissions = None;
-            remove_permission_config_overrides(&mut params.config);
+            if let Some(overrides) = params.config.as_mut() {
+                overrides.remove("approvals_reviewer");
+            }
+            if self.thread_params_mode() == ThreadParamsMode::Remote {
+                params.approval_policy = None;
+                params.sandbox = None;
+                params.permissions = None;
+                remove_permission_config_overrides(&mut params.config);
+            }
         } else if let Some(selected_profile) = selected_profile {
             params.runtime_workspace_roots = None;
             params.permissions = Some(selected_profile.profile_id.clone());
@@ -1904,6 +1906,15 @@ impl AppServerSession {
             .wrap_err("failed to list loaded threads from app server")
     }
 
+    fn validate_thread_response(thread: &Thread, requested: ThreadId) -> Result<()> {
+        let id = ThreadId::from_string(&thread.id)?;
+        color_eyre::eyre::ensure!(
+            requested == id,
+            "server returned a different thread than requested"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn thread_read(
         &mut self,
         thread_id: ThreadId,
@@ -1922,6 +1933,7 @@ impl AppServerSession {
             .await;
         let mut response: ThreadReadResponse = match response {
             Ok(response) => {
+                Self::validate_thread_response(&response.thread, thread_id)?;
                 // Freeze the metadata revision observed before history hydration.
                 if !include_turns {
                     self.remember_read_state(thread_id, response.read_state);
@@ -1947,6 +1959,7 @@ impl AppServerSession {
             }
             Err(err) => return Err(err).wrap_err("thread/read failed during TUI session lookup"),
         };
+        Self::validate_thread_response(&response.thread, thread_id)?;
         self.hydrate_initial_thread_history(
             &mut response.thread,
             /*turn_cursor*/ None,

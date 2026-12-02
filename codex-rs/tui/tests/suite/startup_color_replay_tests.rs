@@ -32,6 +32,49 @@ fn startup_color_reply_started_after_probe_preserves_input() -> Result<()> {
 
 #[test]
 fn startup_color_reply_consumed_inside_paste_does_not_delay_escape() -> Result<()> {
+    let mut attempt = 0;
+    let (mut terminal, query_observed_at) = loop {
+        attempt += 1;
+        let (mut terminal, query_observed_at) = prepare_consumed_color_paste()?;
+        terminal.ensure_running()?;
+        // A stale preparation must not hide a reply that has already leaked into the draft.
+        ensure!(!terminal.screen_contains(";rgb:"), "color reply leaked");
+        let query_age = query_observed_at.elapsed();
+        if query_age < Duration::from_millis(/*millis*/ 1500) {
+            break (terminal, query_observed_at);
+        }
+        eprintln!(
+            "consumed-paste preparation {attempt}/3 reached search at {query_age:?}; no Escape sent"
+        );
+        ensure!(
+            attempt < 3,
+            "could not prepare consumed-paste Escape inside the startup reply budget"
+        );
+    };
+    ensure!(
+        query_observed_at.elapsed() < Duration::from_millis(/*millis*/ 1500),
+        "search setup missed the startup color grace window"
+    );
+    terminal.write_input(b"\x1b")?;
+    let escape_deadline = Instant::now() + Duration::from_millis(/*millis*/ 250);
+    while terminal.screen_contains("reverse-i-search:") {
+        terminal.ensure_running()?;
+        terminal.read_output(Duration::from_millis(/*millis*/ 5))?;
+        ensure!(
+            Instant::now() < escape_deadline,
+            "consumed color replies delayed Escape: {}",
+            terminal.screen_contents(),
+        );
+    }
+    ensure!(
+        terminal.screen_contains("paste-kept"),
+        "paste draft was lost"
+    );
+    ensure!(!terminal.screen_contains(";rgb:"), "color reply leaked");
+    Ok(())
+}
+
+fn prepare_consumed_color_paste() -> Result<(PtyCodex, Instant)> {
     let repo_root = codex_utils_cargo_bin::repo_root()?;
     let codex = codex_utils_cargo_bin::cargo_bin("codex-tui")
         .or_else(|_| codex_utils_cargo_bin::cargo_bin("codex"))?;
@@ -70,29 +113,17 @@ fn startup_color_reply_consumed_inside_paste_does_not_delay_escape() -> Result<(
     terminal.keyboard_answered = true;
     terminal.wait_for_screen("paste-kept")?;
     terminal.wait_for_screen("GPT-5.6-Terra")?;
+    // Retire the live-palette mode probe without supplying another RGB reply or
+    // handoff marker: neither outstanding startup color slot may be masked here.
+    while !contains_bytes(&terminal.output, b"\x1b[?2031$p") {
+        terminal.ensure_running()?;
+        ensure!(Instant::now() < deadline, "missing live-palette mode query");
+        terminal.read_output(Duration::from_millis(/*millis*/ 5))?;
+    }
+    terminal.write_input(b"\x1b[?2031;0$y")?;
     terminal.write_input(b"\x12")?;
     terminal.wait_for_screen("reverse-i-search:")?;
-    ensure!(
-        query_observed_at.elapsed() < Duration::from_millis(/*millis*/ 1500),
-        "search setup missed the startup color grace window"
-    );
-    terminal.write_input(b"\x1b")?;
-    let escape_deadline = Instant::now() + Duration::from_millis(/*millis*/ 250);
-    while terminal.screen_contains("reverse-i-search:") {
-        terminal.ensure_running()?;
-        terminal.read_output(Duration::from_millis(/*millis*/ 5))?;
-        ensure!(
-            Instant::now() < escape_deadline,
-            "consumed color replies delayed Escape: {}",
-            terminal.screen_contents(),
-        );
-    }
-    ensure!(
-        terminal.screen_contains("paste-kept"),
-        "paste draft was lost"
-    );
-    ensure!(!terminal.screen_contains(";rgb:"), "color reply leaked");
-    Ok(())
+    Ok((terminal, query_observed_at))
 }
 
 fn check_split_color_reply(continuation: Continuation) -> Result<()> {
@@ -220,6 +251,7 @@ fn check_split_color_reply(continuation: Continuation) -> Result<()> {
         );
         terminal.ensure_running()?;
         // Intentionally invoke the editor now to verify its sentinel and the entire draft.
+        terminal.answer_handoff_queries = true;
         terminal.write_input(b"\x07")?;
         let editor_deadline = Instant::now() + STARTUP_TIMEOUT;
         let draft = editor.with_extension("sh.draft");

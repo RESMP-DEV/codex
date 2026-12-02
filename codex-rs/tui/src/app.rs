@@ -217,12 +217,14 @@ pub(crate) mod app_server_requests;
 mod app_server_thread_ownership;
 mod backend_banner_fallback;
 mod backend_events;
+mod backend_preferences;
 mod backend_registry;
 pub(crate) mod backend_selection;
 pub(crate) mod backend_sessions;
 mod background_requests;
 mod cloud_environments;
 mod cloud_switch_wait;
+mod dynamic_tool_tasks;
 #[cfg(test)]
 pub(crate) use cloud_switch_wait::wait_for_cloud_switch;
 mod composer_hints;
@@ -495,8 +497,11 @@ impl AutoReviewMode {
 /// perceived typing speed for non-backlogged output.
 const COMMIT_ANIMATION_TICK: Duration = tui::TARGET_FRAME_INTERVAL;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AppExitInfo {
+    /// Keep Windows console Ctrl+C handled until the exit summary is printed.
+    #[cfg(windows)]
+    pub shutdown_ctrl_c: Option<Arc<tokio::signal::windows::CtrlC>>,
     pub token_usage: TokenUsage,
     pub thread_id: Option<ThreadId>,
     pub resume_hint: Option<ResumableThread>,
@@ -509,13 +514,8 @@ pub struct AppExitInfo {
 impl AppExitInfo {
     pub fn fatal(message: impl Into<String>) -> Self {
         Self {
-            token_usage: TokenUsage::default(),
-            thread_id: None,
-            resume_hint: None,
-            archive_warnings: Vec::new(),
-            disconnect_info: None,
-            update_action: None,
             exit_reason: ExitReason::Fatal(message.into()),
+            ..Default::default()
         }
     }
 }
@@ -535,8 +535,9 @@ pub(crate) enum AppRunControl {
     Exit(ExitReason),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum ExitReason {
+    #[default]
     UserRequested,
     TurnInterrupted,
     Fatal(String),
@@ -578,6 +579,7 @@ pub(crate) struct App {
     pub(crate) session_telemetry: SessionTelemetry,
     terminal_size_tags: crate::terminal_size_telemetry::LaunchTags,
     pub(crate) app_event_tx: AppEventSender,
+    backend_event_generations: HashMap<crate::backend_id::BackendId, uuid::Uuid>,
     backend_registry: backend_registry::BackendRegistry,
     pub(crate) chat_widget: ChatWidget,
     workspace_command_runner: Option<WorkspaceCommandRunner>,
@@ -685,7 +687,7 @@ pub(crate) struct App {
         ),
     >,
     /// Track title generation across thread switches and deduplicate automatic requests.
-    /// Each pending Cloud title holds a receiver until its name has been saved.
+    /// Each pending Cloud title or dynamic-tool reply holds a receiver until its write finishes.
     cloud_title_shutdown: tokio::sync::watch::Sender<()>,
     pending_thread_titles: HashMap<(ThreadId, ThreadTitleDestination), CancellationToken>,
     thread_event_listener_tasks: HashMap<ThreadId, JoinHandle<()>>,
@@ -713,7 +715,13 @@ pub(crate) struct App {
     pending_app_server_requests: PendingAppServerRequests,
     dynamic_tool_status_updates:
         tokio::sync::broadcast::Sender<codex_app_server_protocol::ThreadStatusChangedNotification>,
-    dynamic_tool_tasks: HashMap<codex_app_server_protocol::RequestId, (String, JoinHandle<()>)>,
+    dynamic_tool_tasks: HashMap<
+        (
+            crate::backend_id::BackendId,
+            codex_app_server_protocol::RequestId,
+        ),
+        dynamic_tool_tasks::DynamicToolTask,
+    >,
     pending_startup_thread_start: bool,
     pending_server_version_notice: Option<crate::status::remote_connection::ServerVersionNotice>,
     /// Opens the session picker after event dispatch returns, with a fresh stack.
@@ -895,8 +903,11 @@ impl App {
         &mut self,
         tui: &mut tui::Tui,
         app_server: &mut AppServerSession,
-        event: TuiEvent,
+        mut event: TuiEvent,
     ) -> Result<AppRunControl> {
+        if let TuiEvent::Key(key) = &mut event {
+            *key = self.resolve_key_layout(tui, *key);
+        }
         if matches!(event, TuiEvent::Draw) && tui::mouse_capture_disabled() {
             self.sidebar_press = None;
             self.chat_widget.end_composer_drag();
@@ -1055,11 +1066,7 @@ impl App {
         {
             return Ok(AppRunControl::Continue);
         }
-        if matches!(&event, TuiEvent::Key(_))
-            && self.handle_composer_copy_event(tui, &event, |tui, text| {
-                tui.copy_transcript_selection(text, crate::clipboard_copy::CopyFormat::PlainText)
-            })
-        {
+        if matches!(&event, TuiEvent::Key(_)) && self.copy_composer_selection(tui, &event) {
             return Ok(AppRunControl::Continue);
         }
         if matches!(&event, TuiEvent::Resize(_) | TuiEvent::Resume) {
@@ -1586,7 +1593,8 @@ impl App {
             !self.app_server_target.uses_remote_workspace()
                 && crate::projectless::has_only_local_environments(&self.environment_manager)
         });
-        self.chat_widget.prepare_composer_images(protocol);
+        self.chat_widget
+            .prepare_composer_images(protocol, &tui.frame_requester());
         protocol
     }
 

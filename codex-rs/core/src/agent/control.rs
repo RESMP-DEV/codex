@@ -276,7 +276,8 @@ impl LocalAgentControl {
             Some(MessageDelivery::publish(
                 &context,
                 state.extensions.message_lifecycle_contributors(),
-                terminal_result.then_some(&self.runtime.unconfirmed_results),
+                (terminal_result || context.kind == AgentCommunicationKind::ParentMessage)
+                    .then_some(&self.runtime.unconfirmed_results),
             ))
         };
         let log_content = crate::agent_communication::send_log_content(&communication);
@@ -356,12 +357,12 @@ impl LocalAgentControl {
         .await
     }
 
-    async fn handle_thread_request_result(
+    async fn handle_thread_request_result<T>(
         &self,
         agent_id: ThreadId,
         state: &Arc<ThreadManagerState>,
-        result: CodexResult<String>,
-    ) -> CodexResult<String> {
+        result: CodexResult<T>,
+    ) -> CodexResult<T> {
         if result
             .as_ref()
             .is_err_and(|err| matches!(err.details(), CodexErrorDetails::InternalAgentDied))

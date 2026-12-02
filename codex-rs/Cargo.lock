@@ -3117,6 +3117,7 @@ dependencies = [
  "codex-core-plugins",
  "codex-diagnostics",
  "codex-direct-tool-timing",
+ "codex-environment-id",
  "codex-exec-server",
  "codex-exec-server-test-support",
  "codex-execpolicy",
@@ -3368,6 +3369,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-environment-id"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "codex-protocol",
+ "codex-state",
+ "codex-utils-absolute-path",
+ "codex-utils-model-facing-id",
+ "pretty_assertions",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "codex-exec"
 version = "0.0.0"
 dependencies = [
@@ -3464,7 +3479,10 @@ dependencies = [
  "ctor 0.6.3",
  "dirs",
  "futures",
+ "h2",
  "http 1.4.0",
+ "hyper",
+ "hyper-util",
  "libc",
  "notify",
  "opentelemetry",
@@ -4074,6 +4092,7 @@ dependencies = [
  "opentelemetry_sdk",
  "pretty_assertions",
  "rcgen",
+ "ref-cast",
  "reqwest 0.12.28",
  "rustls",
  "rustls-native-certs",
@@ -4300,6 +4319,8 @@ dependencies = [
  "http 1.4.0",
  "insta",
  "lru",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "pretty_assertions",
  "regex-lite",
  "rmcp",
@@ -4311,6 +4332,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "url",
  "uuid",
  "wiremock",
@@ -4574,6 +4597,7 @@ dependencies = [
  "codex-protocol",
  "codex-utils-cached-str",
  "codex-utils-output-truncation",
+ "opentelemetry_sdk",
  "pretty_assertions",
  "serde",
  "serde_json",
@@ -4714,6 +4738,7 @@ dependencies = [
 name = "codex-otel"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "bytes",
  "chrono",
  "codex-api",
@@ -4739,6 +4764,7 @@ dependencies = [
  "pretty_assertions",
  "rcgen",
  "reqwest 0.12.28",
+ "rustls",
  "seccompiler",
  "serde",
  "serde_json",
@@ -4952,6 +4978,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "codex-api",
+ "codex-http-client",
  "http 1.4.0",
  "pretty_assertions",
  "serde_json",
@@ -5501,6 +5528,7 @@ dependencies = [
  "codex-utils-path",
  "codex-utils-path-uri",
  "codex-utils-plugins",
+ "codex-utils-process",
  "codex-utils-sandbox-summary",
  "codex-utils-sleep-inhibitor",
  "codex-utils-string",
@@ -6594,7 +6622,7 @@ checksum = "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28"
 [[package]]
 name = "crossterm"
 version = "0.29.0"
-source = "git+https://github.com/openai-oss-forks/crossterm?rev=37ca4a27a9424ec5dbe6451f48c339d7b45f8d63#37ca4a27a9424ec5dbe6451f48c339d7b45f8d63"
+source = "git+https://github.com/openai-oss-forks/crossterm?rev=dba8a0c326f197ff20ad2653cbecd736eb8374d0#dba8a0c326f197ff20ad2653cbecd736eb8374d0"
 dependencies = [
  "bitflags 2.13.1",
  "crossterm_winapi",

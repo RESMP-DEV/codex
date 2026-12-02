@@ -30,6 +30,7 @@ pub use feature_configs::GuardianV2ReviewScopeConfigToml;
 pub use feature_configs::GuardianV2TranscriptConfigToml;
 pub use feature_configs::GuardianV2TranscriptSource;
 pub use feature_configs::GuardianV3ConfigToml;
+pub use feature_configs::GuardianV3HousekeeperBatchLimit;
 pub use feature_configs::GuardianV3HousekeeperConfigToml;
 pub use feature_configs::GuardianV3ReviewerConfigToml;
 pub use feature_configs::MultiAgentV2ConfigToml;
@@ -234,6 +235,8 @@ pub enum Feature {
     CwdRelativeTurnDiffs,
     /// Enable runtime metrics snapshots via a manual reader.
     RuntimeMetrics,
+    /// Record the causes consumed by successful MCP runtime refreshes.
+    McpRefreshReasonTelemetry,
     /// Capture internal direct-tool dependency paths for turn attribution.
     CriticalPathTiming,
     /// Enable startup memory extraction and file-backed memory consolidation.
@@ -1568,6 +1571,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::RuntimeMetrics,
         key: "runtime_metrics",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::McpRefreshReasonTelemetry,
+        key: "mcp_refresh_reason_telemetry",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },

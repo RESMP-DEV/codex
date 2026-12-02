@@ -14,6 +14,7 @@
 //! search, or blocking view. The app reads clipboard text asynchronously and delivers a normal
 //! paste only while the same thread, draft, and cursor remain eligible. Intervening input or focus
 //! loss cancels the pending paste; a late clipboard result cannot overwrite newer input.
+//! Pending WSL image pastes track disjoint edits, preserve selection and guard submission.
 //! The live voice strip renders after effort ignition, followed by the Astra sparkle when eligible.
 //! Owned transcripts keep persistent status below the composer and hints on a separate final row.
 //! Shortcut help opens a grouped action list above the composer and can switch to a keyboard.
@@ -37,7 +38,8 @@
 //! By default, `@` lists plugins, filesystem entries, and skills. Skills are hidden when their
 //! owning plugin is listed. `$` lists individual skills and apps, but not plugins.
 //! Disabling `mentions_v2` restores file-only `@` search and adds plugins back to `$`.
-//! Confirmed `$` picker selections inform future ordering within each match tier.
+//! Confirmed `$` selections and dispatched slash commands rank future matches within each
+//! tier using separate rolling usage windows.
 //! A cached plugin skill keeps its ranking when its installed version changes.
 //!
 //! Ordinary prompt undo records the complete draft before each edit. Contiguous typing shares a
@@ -389,11 +391,11 @@ use super::footer::render_footer_line;
 use super::footer::reset_mode_after_activity;
 use super::footer::side_conversation_context_line;
 use super::footer::toggle_shortcut_mode;
-use super::mention_usage::MentionUsage;
 use super::mentions_v2::MentionV2Popup;
 use super::mentions_v2::MentionV2Selection;
 use super::paste_burst::CharDecision;
 use super::paste_burst::PasteBurst;
+use super::picker_usage::PickerUsage;
 use super::prompt_args::parse_slash_name;
 use super::prompt_args::slash_args_elements;
 use super::skill_popup::MentionItem;
@@ -428,6 +430,7 @@ pub(super) mod composer_layout;
 mod draft_state;
 mod footer_state;
 mod history_search;
+mod image_paste;
 mod inline_input;
 mod mouse;
 pub(crate) use mouse::ClipboardPasteTarget;
@@ -657,7 +660,7 @@ impl ChatComposerConfig {
 pub(crate) struct ChatComposer {
     draft: DraftState,
     popups: PopupState,
-    pub(super) mention_usage: MentionUsage,
+    pub(super) picker_usage: PickerUsage,
     app_event_tx: AppEventSender,
     history: ChatComposerHistory,
     pub(super) command_center_enabled: bool,
@@ -694,6 +697,7 @@ pub(crate) struct ChatComposer {
     token_activity_command_enabled: bool,
     service_tier_commands_enabled: bool,
     service_tier_commands: Vec<ServiceTierCommand>,
+    model_speeds: crate::slash_command_settings::ModelSpeeds,
     mentions_v2_enabled: bool,
     goal_command_enabled: bool,
     voice_command_enabled: bool,
@@ -803,7 +807,7 @@ impl ChatComposer {
         let mut this = Self {
             draft: DraftState::new(),
             popups: PopupState::default(),
-            mention_usage: MentionUsage::default(),
+            picker_usage: PickerUsage::default(),
             app_event_tx,
             history: ChatComposerHistory::new(),
             command_center_enabled: false,
@@ -815,6 +819,7 @@ impl ChatComposer {
                 mode: FooterMode::ComposerEmpty,
                 hint_override: None,
                 flash: None,
+                image_submit_blocked: false,
                 context_window_percent: None,
                 context_window_used_tokens: None,
                 context_window_hidden: false,
@@ -885,6 +890,7 @@ impl ChatComposer {
             token_activity_command_enabled: false,
             service_tier_commands_enabled: false,
             service_tier_commands: Vec::new(),
+            model_speeds: HashMap::new(),
             mentions_v2_enabled: false,
             goal_command_enabled: false,
             voice_command_enabled: false,
@@ -1095,8 +1101,15 @@ impl ChatComposer {
         });
     }
 
-    pub fn set_service_tier_commands(&mut self, commands: Vec<ServiceTierCommand>) {
-        self.update_slash_command_catalog(|composer| composer.service_tier_commands = commands);
+    pub fn set_service_tier_commands(
+        &mut self,
+        commands: Vec<ServiceTierCommand>,
+        speeds: crate::slash_command_settings::ModelSpeeds,
+    ) {
+        self.update_slash_command_catalog(|composer| {
+            composer.service_tier_commands = commands;
+            composer.model_speeds = speeds;
+        });
     }
 
     pub fn set_goal_command_enabled(&mut self, enabled: bool) {
@@ -1951,11 +1964,15 @@ impl ChatComposer {
 
     /// Insert an attachment placeholder and track it for the next submission.
     pub fn attach_image(&mut self, path: PathBuf) {
+        self.attach_image_at(path, self.draft.textarea.edit_target());
+    }
+
+    fn attach_image_at(&mut self, path: PathBuf, target: super::textarea::EditTarget) {
         self.dismiss_sparkle();
         let started_edit = self.begin_direct_edit();
         let elements_before = self.draft.textarea.element_payloads();
         self.attachments
-            .attach_image(&mut self.draft.textarea, path);
+            .attach_image(&mut self.draft.textarea, path, target);
         self.reconcile_deleted_elements(elements_before);
         if started_edit {
             self.finish_edit();
@@ -2410,7 +2427,7 @@ impl ChatComposer {
             {
                 self.insert_selected_mention(target.range, &insert_text, path.as_deref());
                 if let Some(path) = path {
-                    self.mention_usage.record(&path);
+                    self.picker_usage.mentions.record(&path);
                 }
             }
             self.popups.active = ActivePopup::None;
@@ -3342,6 +3359,9 @@ impl ChatComposer {
             return (InputResult::None, true);
         }
 
+        if self.guard_pending_image() {
+            return (InputResult::None, true);
+        }
         if let Some(result) = self.handle_parent_owned_submission() {
             return result;
         }
@@ -4013,6 +4033,11 @@ impl ChatComposer {
         if self.config.shell_commands_enabled
             && !self.draft.is_bash_mode
             && self.draft.textarea.text().starts_with('!')
+            && self
+                .draft
+                .textarea
+                .pending_image_target()
+                .is_none_or(|target| target.start() != 0)
         {
             self.draft.textarea.absorb_prompt_prefix(/*prefix_len*/ 1);
             self.draft.is_bash_mode = true;
@@ -4064,6 +4089,7 @@ impl ChatComposer {
         if key_event.kind == KeyEventKind::Press
             && self.footer.hint_override.is_none()
             && self.toggle_shortcuts_keys.is_pressed(*key_event)
+            && self.draft.textarea.pending_image_target().is_none()
             && self.is_empty()
             && !self.is_in_paste_burst()
         {
@@ -4250,9 +4276,11 @@ impl ChatComposer {
                 if is_editing_slash_command_name
                     && let Some(command_filter_text) = command_filter_text.as_deref()
                 {
-                    let command_popup = self
-                        .slash_input()
-                        .command_popup(command_filter_text, disconnected);
+                    let command_popup = self.slash_input().command_popup(
+                        command_filter_text,
+                        disconnected,
+                        &self.picker_usage.commands,
+                    );
                     self.popups.active = ActivePopup::Command(command_popup);
                 }
             }
@@ -4332,7 +4360,8 @@ impl ChatComposer {
                 popup.set_mentions(mentions);
             }
             _ => {
-                let mut popup = SkillPopup::new(mentions).with_frequencies(&self.mention_usage);
+                let mut popup =
+                    SkillPopup::new(mentions).with_frequencies(&self.picker_usage.mentions);
                 popup.set_query(&query);
                 self.popups.active = ActivePopup::Skill(popup);
             }
@@ -7291,7 +7320,7 @@ mod tests {
             "skill_popup_prefers_confirmed_selections_within_match_tier",
             /*enhanced_keys_supported*/ false,
             |composer| {
-                composer.mention_usage = MentionUsage::load(
+                composer.picker_usage = PickerUsage::load(
                     home.path(),
                     codex_config::types::HistoryPersistence::SaveAll,
                 );
@@ -9592,11 +9621,14 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
         composer.set_service_tier_commands_enabled(/*enabled*/ true);
-        composer.set_service_tier_commands(vec![ServiceTierCommand {
-            id: "priority".to_string(),
-            name: "fast".to_string(),
-            description: "Fastest inference with increased plan usage".to_string(),
-        }]);
+        composer.set_service_tier_commands(
+            vec![ServiceTierCommand {
+                id: "priority".to_string(),
+                name: "fast".to_string(),
+                description: "Fastest inference with increased plan usage".to_string(),
+            }],
+            Default::default(),
+        );
         type_chars_humanlike(&mut composer, &['/', 'f', 'a', 's', 't']);
 
         let (result, _needs_redraw) =

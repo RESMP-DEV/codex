@@ -172,7 +172,12 @@ impl<'a> SlashInput<'a> {
         has_slash_command_prefix(name, self.command_flags, self.service_tier_commands)
     }
 
-    pub(super) fn command_popup(&self, filter_text: &str, disconnected: bool) -> CommandPopup {
+    pub(super) fn command_popup(
+        &self,
+        filter_text: &str,
+        disconnected: bool,
+        usage: &crate::bottom_pane::picker_usage::SelectionHistory,
+    ) -> CommandPopup {
         let mut command_popup = CommandPopup::new(
             CommandPopupFlags {
                 disconnected,
@@ -189,7 +194,8 @@ impl<'a> SlashInput<'a> {
                 side_conversation_active: self.command_flags.side_conversation_active,
             },
             self.service_tier_commands.to_vec(),
-        );
+        )
+        .with_frequencies(usage.frequencies());
         command_popup.on_composer_text_change(filter_text.to_string());
         command_popup
     }
@@ -384,6 +390,9 @@ impl ChatComposer {
                 ..
             } => {
                 if let Some(sel) = popup.selected_item() {
+                    if self.guard_pending_image() {
+                        return (InputResult::None, true);
+                    }
                     if self.blocks_direct_input && mode == SlashPopupInputMode::Normal {
                         let command_is_allowed = match &sel {
                             CommandItem::Builtin(cmd) => {

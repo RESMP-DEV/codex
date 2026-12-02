@@ -1,8 +1,11 @@
+use super::mcp_refresh::McpRefreshInvalidationGuard;
 use super::mcp_refresh::McpRefreshPermit;
+use super::mcp_runtime::McpDesiredState;
 use super::*;
 use crate::McpRefreshReason;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::environment_selection::combine_selected_capability_roots;
+use crate::mcp::McpRuntimeProjection;
 use crate::mcp_tool_call::McpToolApprovalContext;
 use crate::mcp_tool_call::capture_environment_permissions;
 use anyhow::Context;
@@ -179,7 +182,11 @@ impl Session {
                 )
                 .await;
         let mcp_config = self
-            .project_selected_environment_mcp_servers(config, environments, mcp_projection)
+            .project_selected_environment_mcp_servers(
+                config,
+                environments,
+                std::future::ready(mcp_projection).boxed(),
+            )
             .await
             .config;
         let runtime_context = self.mcp_runtime_context(environments, &host_fallback_cwd);
@@ -278,73 +285,89 @@ impl Session {
                     );
                 }
             }
-            let Some(mut refresh_invalidation) = self.mcp_refresh.claim(self.thread_id) else {
+            let Some(refresh_invalidation) = self.mcp_refresh.claim(self.thread_id) else {
                 return;
             };
             let auth = self.services.auth_manager.auth().await;
             // Keep current MCP authority even when reusing the step's executor inventory.
             let environments = self.services.turn_environments.snapshot().await;
-            let environment_selections = environments.all_selections();
             let desired = self.latest_mcp_desired_state(auth, environments).await;
             let selected_capability_roots = self
                 .resolve_selected_capability_roots_for_step(&desired.environments)
                 .await;
             let ready_selected_capability_roots =
                 Self::ready_selected_capability_roots(&selected_capability_roots);
-            let discovered_v2;
-            let executor_capability_discovery_v2 = match captured_executor_discovery_v2 {
-                Some(captured) => Some(captured),
-                None => {
-                    (discovered_v2, _) = self
-                        .executor_capability_discovery_for_step_v2(
-                            &desired.config,
-                            &desired.environments,
-                            /*skill_turn*/ None,
-                        )
-                        .await;
-                    discovered_v2.as_deref()
-                }
-            };
-            let (executor_capability_discovery, _) = self
-                .executor_capability_discovery_for_step(
-                    &desired.config,
+            let projection_future = self
+                .host_mcp_projection(
+                    &desired,
                     &selected_capability_roots,
-                    &desired.environments,
-                    executor_capability_discovery_v2,
-                    /*skill_turn*/ None,
-                )
-                .await;
-            let mcp_projection = self
-                .services
-                .mcp_manager
-                .runtime_config_for_step(
-                    &desired.config,
-                    &self.services.mcp_thread_init,
-                    &self.services.thread_extension_data,
-                    McpThreadIdentity {
-                        auth_changed: !self
-                            .services
-                            .mcp_runtime
-                            .current_auth_matches(desired.auth.as_ref()),
-                        session_source: &desired.session_source,
-                        originator: &desired.originator,
-                        disabled_plugin_ids: &desired.disabled_plugin_ids,
-                        environments: McpEnvironmentScope::Selected(&environment_selections),
-                    },
                     &ready_selected_capability_roots,
-                    executor_capability_discovery.as_deref(),
-                    executor_capability_discovery_v2,
+                    captured_executor_discovery_v2,
                 )
-                .await;
+                .boxed();
             self.publish_mcp_runtime(
                 &desired,
-                mcp_projection,
+                projection_future,
                 &ready_selected_capability_roots,
                 Some(self.mcp_elicitation_reviewer()),
             )
             .await;
-            refresh_invalidation.published = true;
+            self.finish_mcp_refresh(refresh_invalidation);
         }
+    }
+
+    async fn host_mcp_projection(
+        &self,
+        desired: &McpDesiredState,
+        selected_capability_roots: &[ResolvedSelectedCapabilityRoot],
+        ready_selected_capability_roots: &[SelectedCapabilityRoot],
+        captured_executor_discovery_v2: Option<&[ExecutorCapabilityDiscoveryV2Snapshot]>,
+    ) -> McpRuntimeProjection {
+        let environment_selections = desired.environments.all_selections();
+        let discovered_v2;
+        let executor_capability_discovery_v2 = match captured_executor_discovery_v2 {
+            Some(captured) => Some(captured),
+            None => {
+                (discovered_v2, _) = self
+                    .executor_capability_discovery_for_step_v2(
+                        &desired.config,
+                        &desired.environments,
+                        /*skill_turn*/ None,
+                    )
+                    .await;
+                discovered_v2.as_deref()
+            }
+        };
+        let (executor_capability_discovery, _) = self
+            .executor_capability_discovery_for_step(
+                &desired.config,
+                selected_capability_roots,
+                &desired.environments,
+                executor_capability_discovery_v2,
+                /*skill_turn*/ None,
+            )
+            .await;
+        self.services
+            .mcp_manager
+            .runtime_config_for_step(
+                &desired.config,
+                &self.services.mcp_thread_init,
+                &self.services.thread_extension_data,
+                McpThreadIdentity {
+                    auth_changed: !self
+                        .services
+                        .mcp_runtime
+                        .current_auth_matches(desired.auth.as_ref()),
+                    session_source: &desired.session_source,
+                    originator: &desired.originator,
+                    disabled_plugin_ids: &desired.disabled_plugin_ids,
+                    environments: McpEnvironmentScope::Selected(&environment_selections),
+                },
+                ready_selected_capability_roots,
+                executor_capability_discovery.as_deref(),
+                executor_capability_discovery_v2,
+            )
+            .await
     }
 
     /// Refreshes Apps tools on the published thread runtime and returns that client's snapshot.
@@ -406,61 +429,30 @@ impl Session {
             .await
             .map_err(|_| anyhow::anyhow!("MCP runtime refresh semaphore closed"))?;
         // This is forced work even when there was no pending invalidation.
-        let mut refresh_invalidation = self
+        let refresh_invalidation = self
             .mcp_refresh
             .claim_forced(self.thread_id, McpRefreshReason::HardRefreshCodexAppsTools);
         let auth = self.services.auth_manager.auth().await;
         let environments = self.services.turn_environments.snapshot().await;
-        let environment_selections = environments.all_selections();
         let desired = self.latest_mcp_desired_state(auth, environments).await;
         let selected_capability_roots = self
             .resolve_selected_capability_roots_for_step(&desired.environments)
             .await;
         let ready_selected_capability_roots =
             Self::ready_selected_capability_roots(&selected_capability_roots);
-        let (executor_capability_discovery_v2, _) = self
-            .executor_capability_discovery_for_step_v2(
-                &desired.config,
-                &desired.environments,
-                /*skill_turn*/ None,
-            )
-            .await;
-        let (executor_capability_discovery, _) = self
-            .executor_capability_discovery_for_step(
-                &desired.config,
-                &selected_capability_roots,
-                &desired.environments,
-                executor_capability_discovery_v2.as_deref(),
-                /*skill_turn*/ None,
-            )
-            .await;
         let mcp_projection = self
-            .services
-            .mcp_manager
-            .runtime_config_for_step(
-                &desired.config,
-                &self.services.mcp_thread_init,
-                &self.services.thread_extension_data,
-                McpThreadIdentity {
-                    auth_changed: !self
-                        .services
-                        .mcp_runtime
-                        .current_auth_matches(desired.auth.as_ref()),
-                    session_source: &desired.session_source,
-                    originator: &desired.originator,
-                    disabled_plugin_ids: &desired.disabled_plugin_ids,
-                    environments: McpEnvironmentScope::Selected(&environment_selections),
-                },
+            .host_mcp_projection(
+                &desired,
+                &selected_capability_roots,
                 &ready_selected_capability_roots,
-                executor_capability_discovery.as_deref(),
-                executor_capability_discovery_v2.as_deref(),
+                /*captured_executor_discovery_v2*/ None,
             )
             .await;
         let mcp_projection = self
             .project_selected_environment_mcp_servers(
                 &desired.config,
                 &desired.environments,
-                mcp_projection,
+                std::future::ready(mcp_projection).boxed(),
             )
             .await;
         let selected_plugins = mcp_projection.selected_plugins.clone();
@@ -482,13 +474,24 @@ impl Session {
             .scope(self.services.mcp_runtime.replace_fresh(input))
             .await;
         self.services.thread_extension_data.insert(selected_plugins);
-        refresh_invalidation.published = refreshed.is_ok();
+        if refreshed.is_ok() {
+            self.finish_mcp_refresh(refresh_invalidation);
+        }
         refreshed
     }
 
     pub(super) fn mark_mcp_runtime_dirty(&self, reason: McpRefreshReason) {
         self.mcp_refresh.invalidate(reason);
         self.services.mcp_runtime.invalidate_apps_tool_refresh();
+    }
+
+    fn finish_mcp_refresh(&self, mut refresh: McpRefreshInvalidationGuard<'_>) {
+        refresh.mark_published();
+        if self.enabled(Feature::McpRefreshReasonTelemetry) {
+            self.services
+                .analytics_events_client
+                .track_mcp_runtime_refresh(refresh.analytics_event(self.thread_id));
+        }
     }
 
     #[tracing::instrument(
@@ -917,7 +920,7 @@ impl Session {
             state.session_configuration.original_config_do_not_use = Arc::new(config);
         }
         // Claim after config mutation, before capturing the state this forced refresh handles.
-        let mut refresh_invalidation = self
+        let refresh_invalidation = self
             .mcp_refresh
             .claim_forced(self.thread_id, McpRefreshReason::SkillMcpDependenciesAdded);
         let auth = self.services.auth_manager.auth().await;
@@ -944,54 +947,23 @@ impl Session {
                 &captured_environments,
             )
             .await;
-        let environment_selections = environments.all_selections();
         let desired = self.latest_mcp_desired_state(auth, environments).await;
-        let (executor_capability_discovery_v2, _) = self
-            .executor_capability_discovery_for_step_v2(
-                &desired.config,
-                &desired.environments,
-                /*skill_turn*/ None,
-            )
-            .await;
-        let (executor_capability_discovery, _) = self
-            .executor_capability_discovery_for_step(
-                &desired.config,
-                &selected_capability_roots,
-                &desired.environments,
-                executor_capability_discovery_v2.as_deref(),
-                /*skill_turn*/ None,
-            )
-            .await;
         let mcp_projection = self
-            .services
-            .mcp_manager
-            .runtime_config_for_step(
-                &desired.config,
-                &self.services.mcp_thread_init,
-                &self.services.thread_extension_data,
-                McpThreadIdentity {
-                    auth_changed: !self
-                        .services
-                        .mcp_runtime
-                        .current_auth_matches(desired.auth.as_ref()),
-                    session_source: &desired.session_source,
-                    originator: &desired.originator,
-                    disabled_plugin_ids: &desired.disabled_plugin_ids,
-                    environments: McpEnvironmentScope::Selected(&environment_selections),
-                },
+            .host_mcp_projection(
+                &desired,
+                &selected_capability_roots,
                 &ready_selected_capability_roots,
-                executor_capability_discovery.as_deref(),
-                executor_capability_discovery_v2.as_deref(),
+                /*captured_executor_discovery_v2*/ None,
             )
             .await;
         self.publish_mcp_runtime(
             &desired,
-            mcp_projection,
+            std::future::ready(mcp_projection).boxed(),
             &ready_selected_capability_roots,
             elicitation_reviewer,
         )
         .await;
-        refresh_invalidation.published = true;
+        self.finish_mcp_refresh(refresh_invalidation);
     }
 
     pub(crate) fn ready_selected_capability_roots(

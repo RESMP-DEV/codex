@@ -13,6 +13,7 @@ use super::thread_attachment::PreparedAttachment;
 use super::thread_attachment::Selection;
 use super::thread_attachment::SelectionMode;
 use super::*;
+use crate::app_server_session::CloudThreadStart;
 use crate::app_server_session::SessionAccount;
 use crate::app_server_session::SideChatStorage;
 use crate::app_server_session::is_server_shutting_down_error;
@@ -57,6 +58,10 @@ pub(super) struct PreparedFreshSession {
     pub(super) started: AppServerStartedThread,
     pub(super) config: Config,
     pub(super) local_settings: crate::local_settings::LocalSettings,
+    pub(super) saved_cloud_environment: Option<(
+        crate::backend_id::BackendId,
+        codex_app_server_client::SavedEnvironment,
+    )>,
 }
 
 /// Reports whether a loaded-thread backfill completed and which descendants already had their
@@ -414,14 +419,20 @@ impl App {
         }
 
         use crate::app_server_session::ResumeModelSettings;
-        let side = self.side_threads.get(&thread_id);
-        let resume_settings = if side.is_some_and(|side| side.storage == SideChatStorage::Attached)
+        let saved_side = self
+            .side_threads
+            .get(&thread_id)
+            .is_some_and(|side| side.storage == SideChatStorage::Attached);
+        let resume_settings = if saved_side
             && self
                 .agent_navigation
                 .get(&thread_id)
                 .is_some_and(|entry| entry.is_closed)
         {
             ResumeModelSettings::PreserveSideConversation
+        } else if saved_side || self.primary_thread_id == Some(thread_id) {
+            // Offscreen conversations reattach on selection after a daemon restart.
+            ResumeModelSettings::Reconnect
         } else {
             ResumeModelSettings::PreserveExistingThread
         };
@@ -624,6 +635,7 @@ impl App {
         chat_widget.inherit_view_transition_key_guard(&mut self.chat_widget);
         chat_widget.fork_in_progress = self.chat_widget.fork_in_progress;
         self.pending_right_click_paste = None;
+        self.chat_widget.cancel_image_paste();
         self.config_notification_test_pending = None;
         if !self.chat_widget.realtime_conversation_is_running() {
             self.retain_realtime_replay_state_before_replace();
@@ -679,8 +691,8 @@ impl App {
             chat_widget.inherit_security_setup(&mut self.chat_widget);
         }
         chat_widget
-            .mention_usage_mut()
-            .inherit(self.chat_widget.mention_usage_mut());
+            .picker_usage_mut()
+            .inherit(self.chat_widget.picker_usage_mut());
         for (thread_id, entry) in self.agent_navigation.ordered_threads() {
             chat_widget.set_collab_agent_metadata(
                 thread_id,
@@ -1331,6 +1343,7 @@ impl App {
                     && model == self.chat_widget.current_model()
                     && self.chat_widget.has_chatgpt_account()
                     && self.chat_widget.config_ref().model_provider_id == OPENAI_PROVIDER_ID
+                    && !self.model_catalog.models().is_empty()
                     && !self
                         .model_catalog
                         .models()
@@ -1535,18 +1548,24 @@ impl App {
                 .map_err(|err| {
                     color_eyre::eyre::eyre!("Failed to read new session defaults: {err}")
                 })?;
+        let saved_cloud_environment = self
+            .preferred_cloud_environment(&local_settings, app_server)
+            .await
+            .map(|environment| (app_server.backend_id(), environment));
+        let cloud_start = match &saved_cloud_environment {
+            Some((_, environment)) => CloudThreadStart::Saved(environment.id.clone()),
+            None => CloudThreadStart::Project(self.backend_preference_context.local_cwd.as_deref()),
+        };
         let started = crate::boxed_future!(app_server.start_thread_with_environment(
             crate::session_start::SessionStartConfig {
                 local_settings: &local_settings,
                 config: &config
             },
-            Some(choices),
+            crate::app_server_session::ThreadStartChoices::Launch(&choices),
             session_start_source,
             /*remote_cwd_override*/ None,
             /*selected_profile*/ None,
-            crate::app_server_session::CloudThreadStart::Project(
-                self.backend_preference_context.local_cwd.as_deref()
-            ),
+            cloud_start,
         ))
         .await
         .map_err(|err| {
@@ -1556,6 +1575,7 @@ impl App {
             started,
             config,
             local_settings,
+            saved_cloud_environment,
         })
     }
 
@@ -1635,6 +1655,7 @@ impl App {
             mut started,
             config,
             local_settings,
+            saved_cloud_environment,
         } = prepared;
         if let Err(error) = self
             .backend_registry
@@ -1710,6 +1731,11 @@ impl App {
                 "Failed to attach to fresh app-server thread: {err}"
             ));
         } else {
+            if let Some(environment) = saved_cloud_environment {
+                self.agents_overview
+                    .draft_cloud_environments
+                    .insert(thread_id, environment);
+            }
             if let Some(err) = name_error {
                 self.chat_widget.add_error_message(err);
             }

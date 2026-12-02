@@ -1222,6 +1222,9 @@
             "mcp_oauth_refresh_coordination": {
               "type": "boolean"
             },
+            "mcp_refresh_reason_telemetry": {
+              "type": "boolean"
+            },
             "mcp_shared_repl_cwd": {
               "type": "boolean"
             },
@@ -2572,9 +2575,65 @@
       },
       "type": "object"
     },
+    "GuardianV3HousekeeperBatchLimit": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Estimated tokens in the serialized channel catalog and new evidence.",
+          "properties": {
+            "limit": {
+              "format": "uint32",
+              "minimum": 1.0,
+              "type": "integer"
+            },
+            "mode": {
+              "enum": [
+                "tokens"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "limit",
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Number of new evidence records, counting each tool call and result separately.",
+          "properties": {
+            "limit": {
+              "format": "uint32",
+              "minimum": 1.0,
+              "type": "integer"
+            },
+            "mode": {
+              "enum": [
+                "messages"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "limit",
+            "mode"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "GuardianV3HousekeeperConfigToml": {
       "additionalProperties": false,
       "properties": {
+        "batch_limit": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/GuardianV3HousekeeperBatchLimit"
+            }
+          ],
+          "description": "Size limit for one routing batch. Defaults to 100,000 estimated tokens."
+        },
         "batch_timeout_ms": {
           "description": "Time budget for routing one batch, in milliseconds. Defaults to 90,000.",
           "format": "uint32",
@@ -3541,7 +3600,7 @@
           "type": "integer"
         },
         "disable_direct_message": {
-          "description": "Disable the model's direct-message tools; spawning and automatic child results remain available.",
+          "description": "Disable V2 direct-message tools while retaining automatic child results. V3 workers use `send_message` to report results, so V3 always includes it in the native tool set.",
           "type": "boolean"
         },
         "disable_native_tools": {
@@ -5560,6 +5619,17 @@
           "default": false,
           "description": "Deselect read-only transcript or footer text after Copy on select confirms delivery. Editable composer selections remain visible. Defaults to `false` and has no effect when Copy on select is off.",
           "type": "boolean"
+        },
+        "default_cloud_environments": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "default": {},
+          "description": "Preferred saved Cloud environment IDs, indexed by project and local user identity. Read from the user configuration only.",
+          "type": "object"
         },
         "default_hosts": {
           "additionalProperties": {
@@ -8631,6 +8701,9 @@
           "type": "boolean"
         },
         "mcp_oauth_refresh_coordination": {
+          "type": "boolean"
+        },
+        "mcp_refresh_reason_telemetry": {
           "type": "boolean"
         },
         "mcp_shared_repl_cwd": {

@@ -223,6 +223,16 @@ async fn lost_mutation_reply_preserves_work_without_resubmitting() -> Result<()>
     for command in ["/exit", "/quit", "/q"] {
         app.chat_widget
             .restore_user_message_to_composer(command.into());
+        if command == "/q" {
+            app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(KeyCode::Enter.into()))
+                .await?;
+            assert!(
+                !std::iter::from_fn(|| events.try_recv().ok())
+                    .any(|e| matches!(e, AppEvent::Exit(_)))
+            );
+            app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(KeyCode::Down.into()))
+                .await?;
+        }
         app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(KeyCode::Enter.into()))
             .await?;
         let exit = std::iter::from_fn(|| events.try_recv().ok())
@@ -516,7 +526,11 @@ async fn lost_initial_thread_reply_keeps_startup_draft_offline() -> Result<()> {
         app.handle_event(
             &mut tui,
             &mut session,
-            AppEvent::StartupThreadStarted { backend_id, result },
+            AppEvent::StartupThreadStarted {
+                backend_id,
+                result,
+                cloud_environment: None,
+            },
         )
         .await?;
         assert!(app.reconnect.offline);

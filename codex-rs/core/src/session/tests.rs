@@ -301,6 +301,7 @@ impl StepContext {
         Arc::new(Self {
             active_collaboration_mode: settings.active_collaboration_mode(/*previous*/ None),
             sampled_through_sequence: None,
+            worker_self_stop: None,
             turn_cancellation: tokio_util::sync::CancellationToken::new(),
             preempt: turn
                 .config
@@ -668,6 +669,7 @@ async fn regular_turn_emits_turn_started_with_trace_id_without_waiting_for_start
             handle,
             std::time::Instant::now(),
             crate::client::WEBSOCKET_CONNECT_TIMEOUT,
+            /*producer_span_link*/ None,
         ),
     )
     .await;
@@ -794,6 +796,57 @@ async fn request_mcp_server_elicitation_waits_for_user_response(
 }
 
 #[tokio::test]
+async fn timed_out_startup_prewarm_keeps_its_span_link() -> anyhow::Result<()> {
+    use crate::session::startup_prewarm::SessionStartupPrewarmHandle;
+    use crate::session::startup_prewarm::SessionStartupPrewarmResolution;
+    use anyhow::Context as _;
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::InMemorySpanExporter;
+    use opentelemetry_sdk::trace::SdkTracerProvider;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let (session, _) = make_session_and_context().await;
+    let exported = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exported.clone())
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("prewarm-timeout")));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let prewarm = info_span!(parent: None, "startup_prewarm");
+    let prewarm_context = prewarm.context().span().span_context().clone();
+    let link = codex_otel::SpanLink::capture(&prewarm);
+    session
+        .set_session_startup_prewarm(SessionStartupPrewarmHandle::new(
+            tokio::spawn(std::future::pending().instrument(prewarm)),
+            Instant::now(),
+            Duration::ZERO,
+            link,
+        ))
+        .await;
+    let resolution = session
+        .consume_startup_prewarm_for_regular_turn(&CancellationToken::new())
+        .await;
+    assert!(matches!(
+        resolution,
+        SessionStartupPrewarmResolution::Unavailable {
+            status: "timed_out",
+            ..
+        }
+    ));
+    let spans = exported.get_finished_spans()?;
+    let resolve = spans
+        .iter()
+        .find(|span| span.name == "startup_prewarm.resolve")
+        .context("resolve span")?;
+    let [link] = resolve.links.links.as_slice() else {
+        anyhow::bail!("expected one link from the timed-out wait");
+    };
+    assert_eq!(link.span_context, prewarm_context);
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupting_regular_turn_waiting_on_startup_prewarm_emits_turn_aborted() {
     let (sess, tc, rx) = make_session_and_context_with_rx().await;
     let (_tx, startup_prewarm_rx) = tokio::sync::oneshot::channel::<()>();
@@ -807,6 +860,7 @@ async fn interrupting_regular_turn_waiting_on_startup_prewarm_emits_turn_aborted
             handle,
             std::time::Instant::now(),
             crate::client::WEBSOCKET_CONNECT_TIMEOUT,
+            /*producer_span_link*/ None,
         ),
     )
     .await;
@@ -4756,6 +4810,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
             history_mode: Default::default(),
             subagent_history_start_ordinal: None,
             history_base: None,
+            last_inherited_turn_id: None,
             inherited_history_visibility: Default::default(),
             initial_window_id: ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
@@ -8582,6 +8637,7 @@ async fn shutdown_complete_does_not_append_to_thread_store_after_shutdown() {
             history_mode: Default::default(),
             subagent_history_start_ordinal: None,
             history_base: None,
+            last_inherited_turn_id: None,
             inherited_history_visibility: Default::default(),
             initial_window_id: ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
@@ -8722,6 +8778,7 @@ async fn submission_loop_channel_close_runs_full_thread_teardown() -> anyhow::Re
             history_mode: Default::default(),
             subagent_history_start_ordinal: None,
             history_base: None,
+            last_inherited_turn_id: None,
             inherited_history_visibility: Default::default(),
             initial_window_id: ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
@@ -11700,6 +11757,7 @@ async fn attach_in_memory_thread_store(
             history_mode: Default::default(),
             subagent_history_start_ordinal: None,
             history_base: None,
+            last_inherited_turn_id: None,
             inherited_history_visibility: Default::default(),
             initial_window_id: ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,

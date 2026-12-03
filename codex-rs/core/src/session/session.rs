@@ -1,3 +1,4 @@
+use super::environment::environment_has_full_disk_write;
 use super::input_queue::InputQueue;
 use super::mcp_refresh::McpRefresh;
 use super::retained_context::CodeModeMessageTasks;
@@ -238,7 +239,7 @@ impl SessionConfiguration {
         &self,
         environments: &[TurnEnvironmentSelection],
     ) -> PermissionProfile {
-        let workspace_roots = ThreadEnvironments::primary_workspace_roots_for(environments);
+        let workspace_roots = ThreadEnvironments::default_workspace_roots_for(environments);
         self.permission_profile()
             .materialize_project_roots_with_workspace_roots(&workspace_roots)
     }
@@ -247,7 +248,7 @@ impl SessionConfiguration {
         &self,
         environments: &[TurnEnvironmentSelection],
     ) -> PermissionProfile {
-        ThreadEnvironments::primary_config_for(environments)
+        ThreadEnvironments::default_config_for(environments)
             .map(|config| {
                 config
                     .permission_profile
@@ -291,8 +292,9 @@ impl SessionConfiguration {
         environment_selections: Vec<TurnEnvironmentSelection>,
     ) -> ThreadConfigSnapshot {
         let workspace_roots =
-            ThreadEnvironments::primary_workspace_roots_for(&environment_selections);
-        let permission_profile = ThreadEnvironments::primary_config_for(&environment_selections)
+            ThreadEnvironments::default_workspace_roots_for(&environment_selections);
+        // TODO(anp): Render each selected environment's effective permissions in the thread summary.
+        let permission_profile = ThreadEnvironments::default_config_for(&environment_selections)
             .map(|config| config.permission_profile.clone())
             .unwrap_or_else(|| self.permission_profile_state.snapshot());
         ThreadConfigSnapshot {
@@ -414,7 +416,10 @@ impl SessionConfiguration {
         &self,
         environments: &[TurnEnvironmentSelection],
     ) -> StepSettingsConstraints<'_> {
-        let permission_profile = self.effective_permission_profile(environments);
+        let thread_full_write = |selection: &[TurnEnvironmentSelection]| {
+            self.file_system_sandbox_policy(selection)
+                .has_full_disk_write_access()
+        };
         StepSettingsConstraints {
             requirements: self
                 .original_config_do_not_use
@@ -425,9 +430,15 @@ impl SessionConfiguration {
                 .features
                 .enabled(Feature::GuardianApproval),
             trusted_guardian_reviewer: self.trusted_guardian_reviewer,
-            has_full_disk_write_access: permission_profile
-                .file_system_sandbox_policy()
-                .has_full_disk_write_access(),
+            has_full_disk_write_access: if environments.is_empty() {
+                thread_full_write(environments)
+            } else {
+                let profile = self.permission_profile_state.permission_profile();
+                environments.iter().any(|env| {
+                    environment_has_full_disk_write(env, profile)
+                        .unwrap_or_else(|| thread_full_write(std::slice::from_ref(env)))
+                })
+            },
         }
     }
 
@@ -833,6 +844,7 @@ impl Session {
         reserved_thread_id: Option<ThreadId>,
         environment_manager: Arc<EnvironmentManager>,
         inherited_environments: Option<TurnEnvironmentSnapshot>,
+        inherited_model_id_mapping: Option<Arc<SessionModelIdMapping>>,
         analytics_events_client: Option<AnalyticsEventsClient>,
         image_store: Arc<dyn AttachmentStore>,
         thread_store: Arc<dyn ThreadStore>,
@@ -981,14 +993,12 @@ impl Session {
                 .runtime()
                 .root_thread_instructions_provider(thread_id, instructions.thread_provider);
         }
-        // Ephemeral forks reuse cache routing, without sharing storage or lifecycle identity.
-        let fork_cache_key = match &initial_history {
+        let fork_source = match &initial_history {
             InitialHistory::Forked(items)
-                if config.ephemeral
-                    && !session_configuration.session_source.is_non_root_agent() =>
+                if !session_configuration.session_source.is_non_root_agent() =>
             {
                 items.iter().find_map(|item| match item {
-                    RolloutItem::SessionMeta(meta) => Some(meta.meta.session_id.to_string()),
+                    RolloutItem::SessionMeta(meta) => Some(meta.meta.session_id),
                     _ => None,
                 })
             }
@@ -997,6 +1007,7 @@ impl Session {
             | InitialHistory::Resumed(_)
             | InitialHistory::Forked(_) => None,
         };
+        let ephemeral_fork_source = fork_source.filter(|_| config.ephemeral);
         let resumed_meta = match &initial_history {
             InitialHistory::Resumed(resumed) => {
                 resumed.history.iter().find_map(|item| match item {
@@ -1042,6 +1053,24 @@ impl Session {
                     SessionId::from(thread_id)
                 }
             });
+        let owns_session = session_id == SessionId::from(thread_id);
+        // Hold the session (or independent fork source) across startup awaits.
+        let model_id_mapping = match inherited_model_id_mapping {
+            Some(mapping) if owns_session || mapping.session_id() == session_id => mapping,
+            None | Some(_) => {
+                let mapping_session_id = fork_source.filter(|_| owns_session).unwrap_or(session_id);
+                // A worker's rollout lifetime never selects the session's backing store.
+                let ephemeral =
+                    config.ephemeral && mapping_session_id == SessionId::from(thread_id);
+                super::model_id_mapping::for_session(
+                    mapping_session_id,
+                    agent_control.runtime(),
+                    thread_store.as_ref(),
+                    ephemeral,
+                )
+                .await
+            }
+        };
         let inherited_items = agent_control
             .runtime()
             .retained_items_for_fresh_child(&initial_history, &session_source)
@@ -1364,6 +1393,16 @@ impl Session {
             .map(|policy| codex_history::MessageRetention { thread_id, policy });
         // Keep the large initialization future out of callers' stack frames.
         let session_result: anyhow::Result<Arc<Self>> = Box::pin(async {
+            // Only an independent fork copies assignments into a new session.
+            let model_id_mapping = if model_id_mapping.session_id() == session_id {
+                model_id_mapping
+            } else {
+                let store = super::model_id_mapping::store(thread_store.as_ref(), config.ephemeral)?;
+                let mapping = model_id_mapping.fork(session_id, store).await.map_err(|err| {
+                    anyhow::anyhow!("failed to copy session model IDs for fork: {err:#}")
+                })?;
+                Arc::new(mapping)
+            };
             if let InitialHistory::Resumed(resumed) = &mut initial_history {
                 if let Some(history) = resume_context {
                     // The store can refresh the history while acquiring the rollout writer.
@@ -1994,7 +2033,7 @@ impl Session {
                     &session_configuration.session_source,
                     session_configuration.parent_thread_id,
                 )
-                .or(fork_cache_key),
+                .or_else(|| ephemeral_fork_source.map(|source| source.to_string())),
                 tx_event.clone(),
                 &thread_extension_data,
                 crate::cyber_access_program::ApiKeyCyberAccessPrograms::from_config(&config),
@@ -2096,6 +2135,7 @@ impl Session {
                     executed_tool_calls,
                 ),
                 tool_search_handler_cache: Default::default(),
+                model_id_mapping,
                 turn_environments: Arc::clone(&turn_environments),
             };
             let (mcp_prewarm_tx, mcp_prewarm_rx) = async_channel::bounded(1);

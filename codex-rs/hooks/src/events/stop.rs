@@ -253,7 +253,13 @@ async fn collect_changed_files(cwd: &std::path::Path) -> Option<Vec<String>> {
         run_changed_files_git_query(cwd, &["diff", "--name-only", "-z", "HEAD"]),
         run_changed_files_git_query(
             cwd,
-            &["ls-files", "--others", "--exclude-standard", "--full-name", "-z"],
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--full-name",
+                "-z"
+            ],
         ),
     );
     let (Some(diff_output), Some(untracked_output)) = (diff_output, untracked_output) else {

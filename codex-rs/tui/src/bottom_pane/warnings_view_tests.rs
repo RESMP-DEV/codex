@@ -250,3 +250,61 @@ fn warning_links_preserve_destinations_when_wrapped_and_scrolled() {
             .all(|cell| cell.symbol().starts_with(&format!("\x1b]8;;{url}\x07")))
     );
 }
+
+#[test]
+fn warnings_dismiss_all_in_one_key_respecting_kept() {
+    let (tx, mut rx) = unbounded_channel();
+    let mut data = entries();
+    data.push(WarningEntry {
+        id: WarningId::Message("third".into()),
+        source: "Startup".into(),
+        details: "Unvisited third warning".into(),
+    });
+    let expected_kept = vec![data[0].clone()];
+    let expected_dismissed = vec![data[1].clone(), data[2].clone()];
+    let mut view = WarningsView::new(
+        data,
+        Arc::default(),
+        RuntimeKeymap::defaults(),
+        AppEventSender::new(tx),
+    );
+    // Keep #1, then press `d` on #2 to dismiss #2 and unvisited #3 immediately.
+    assert!(!key(&mut view, KeyCode::Char('k')));
+    assert!(key(&mut view, KeyCode::Char('d')));
+    view.close();
+    let Ok(AppEvent::UpdateWarnings {
+        dismissed, kept, ..
+    }) = rx.try_recv()
+    else {
+        panic!("expected UpdateWarnings event");
+    };
+    assert_eq!((dismissed, kept), (expected_dismissed, expected_kept));
+}
+
+#[test]
+fn warnings_suppress_emits_persistent_suppress_event() {
+    let (tx, mut rx) = unbounded_channel();
+    let data = entries();
+    let expected_suppressed = vec![data[0].clone()];
+    let mut view = WarningsView::new(
+        data,
+        Arc::default(),
+        RuntimeKeymap::defaults(),
+        AppEventSender::new(tx),
+    );
+    assert!(!key(&mut view, KeyCode::Char('s')));
+    assert!(draw(&view, /*width*/ 80, /*height*/ 12).contains("2 of 2"));
+    assert!(key(&mut view, KeyCode::Esc));
+    view.close();
+    let mut got_suppressed = Vec::new();
+    let mut got_dismissed = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            AppEvent::SuppressWarnings { entries, .. } => got_suppressed.extend(entries),
+            AppEvent::UpdateWarnings { dismissed, .. } => got_dismissed.extend(dismissed),
+            _ => {}
+        }
+    }
+    assert_eq!(got_suppressed, expected_suppressed);
+    assert_eq!(got_dismissed, vec![entries()[1].clone()]);
+}

@@ -1,5 +1,6 @@
 //! Deduplicate incoming diagnostics and project them into the warning footer and viewer.
 
+use super::warning_triage::WarningTriageEngine;
 use crate::history_cell::HistoryCell;
 use crate::history_cell::WarningEntry;
 use crate::history_cell::WarningId;
@@ -8,6 +9,7 @@ use crate::tui::TuiEvent;
 use ratatui::layout::Rect;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const FALLBACK_MODEL_METADATA_WARNING_PREFIX: &str = "Model metadata for `";
@@ -30,15 +32,32 @@ pub(crate) struct WarningDisplayState {
     /// Warning-bearing history cells are immutable. Avoid rebuilding diagnostic text until
     /// the transcript's cell identities or the user's dismissal decisions change.
     pub(crate) synced_cells: Option<Vec<Arc<dyn HistoryCell>>>,
+    /// Deterministic intake auto-triage, template grouping, persistent suppression, and telemetry.
+    pub(crate) triage: WarningTriageEngine,
 }
 
 impl WarningDisplayState {
-    fn visible_entries(&self, cells: &[Arc<dyn HistoryCell>]) -> Vec<WarningEntry> {
-        crate::history_cell::warning_entries(cells)
+    pub(crate) fn for_codex_home(codex_home: PathBuf, cwd: PathBuf) -> Self {
+        Self {
+            triage: WarningTriageEngine::for_codex_home(codex_home, cwd),
+            ..Self::default()
+        }
+    }
+
+    fn visible_entries(&mut self, cells: &[Arc<dyn HistoryCell>]) -> Vec<WarningEntry> {
+        let raw: Vec<WarningEntry> = crate::history_cell::warning_entries(cells)
             .into_iter()
             .chain(self.discovery.clone())
-            .filter(|entry| self.dismissed.get(&entry.id) != Some(&entry.details))
-            .collect()
+            .collect();
+        self.triage.process(raw, &self.dismissed)
+    }
+
+    pub(crate) fn suppress_entries(&mut self, entries: &[WarningEntry]) {
+        self.triage
+            .suppress_entries(entries, "user_suppress", "suppressed via warnings viewer");
+        self.dismissed
+            .extend(entries.iter().map(|e| (e.id.clone(), e.details.clone())));
+        self.synced_cells = None;
     }
 
     pub(super) fn should_display(&mut self, message: &str) -> bool {
@@ -107,13 +126,16 @@ impl super::ChatWidget {
 
     pub(crate) fn sync_warnings(&mut self, cells: &[Arc<dyn HistoryCell>]) {
         let state = &mut self.warning_display_state;
-        if state.synced_cells.as_ref().is_some_and(|synced| {
-            synced.len() == cells.len()
-                && synced
-                    .iter()
-                    .zip(cells)
-                    .all(|(previous, current)| Arc::ptr_eq(previous, current))
-        }) {
+        let triage_changed = state.triage.reload_if_changed();
+        if !triage_changed
+            && state.synced_cells.as_ref().is_some_and(|synced| {
+                synced.len() == cells.len()
+                    && synced
+                        .iter()
+                        .zip(cells)
+                        .all(|(previous, current)| Arc::ptr_eq(previous, current))
+            })
+        {
             return;
         }
         state.dismissed.retain(|id, _| match id {
@@ -123,11 +145,7 @@ impl super::ChatWidget {
                 .is_some_and(|entry| id == &entry.id),
             WarningId::Message(_) | WarningId::McpServer(_) => true,
         });
-        state.count = if state.dismissed.is_empty() {
-            crate::history_cell::warning_count(cells) + usize::from(state.discovery.is_some())
-        } else {
-            state.visible_entries(cells).len()
-        };
+        state.count = state.visible_entries(cells).len();
         state.synced_cells = Some(cells.to_vec());
     }
 
@@ -149,7 +167,9 @@ impl super::ChatWidget {
             && self.bottom_pane.suppress_warning_keep_repeat
         {
             if key.kind == crossterm::event::KeyEventKind::Repeat
-                && crate::key_hint::plain(crossterm::event::KeyCode::Char('k')).is_press(*key)
+                && (crate::key_hint::plain(crossterm::event::KeyCode::Char('k')).is_press(*key)
+                    || crate::key_hint::plain(crossterm::event::KeyCode::Char('d')).is_press(*key)
+                    || crate::key_hint::plain(crossterm::event::KeyCode::Char('s')).is_press(*key))
             {
                 return true;
             }

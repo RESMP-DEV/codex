@@ -40,6 +40,7 @@ pub(crate) fn warning_entries(cells: &[Arc<dyn HistoryCell>]) -> Vec<WarningEntr
     entries
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum WarningKey<'a> {
     Message(&'a str),
@@ -93,6 +94,7 @@ impl HistoryCell for WarningHistoryCell {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn warning_count(cells: &[Arc<dyn HistoryCell>]) -> usize {
     cells
         .iter()

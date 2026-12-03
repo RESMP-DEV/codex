@@ -71,7 +71,7 @@ impl Renderable for WarningsView {
         self.offset.set(offset);
         layout.render(body, buf, offset);
         self.body_layout.set(Some((layout, offset)));
-        // Plain k belongs to this viewer, including when configured as a chord prefix.
+        // Plain k, d, and s belong to this viewer, including when configured as chord prefixes.
         let hint = |context, action| {
             self.keymap.primary_hint(context, action).filter(|hint| {
                 let binding = match hint {
@@ -81,6 +81,8 @@ impl Renderable for WarningsView {
                     } => binding,
                 };
                 *binding != key_hint::plain(KeyCode::Char('k'))
+                    && *binding != key_hint::plain(KeyCode::Char('d'))
+                    && *binding != key_hint::plain(KeyCode::Char('s'))
             })
         };
         let list = |action| {
@@ -119,6 +121,14 @@ impl Renderable for WarningsView {
                     list("move_down"),
                 ),
                 "scroll",
+            ),
+            (
+                (self.entries.len() > 1).then_some("d".to_string()),
+                "dismiss all",
+            ),
+            (
+                (self.entries.len() > 1).then_some("s".to_string()),
+                "suppress",
             ),
         ] {
             if let Some(hint) = hint {

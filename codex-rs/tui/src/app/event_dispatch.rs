@@ -141,6 +141,7 @@ impl App {
                     | AppEvent::RefreshConfigReasoningSummary
                     | AppEvent::CopyWarning(_)
                     | AppEvent::UpdateWarnings { .. }
+                    | AppEvent::SuppressWarnings { .. }
                     | AppEvent::CopySelection { .. }
                     | AppEvent::SelectTranscriptCopy { .. }
                     | AppEvent::TranscriptCopyClosed
@@ -660,6 +661,15 @@ impl App {
                     }
                 }
                 self.chat_widget.warning_display_state.synced_cells = None;
+                tui.frame_requester().schedule_frame();
+            }
+            AppEvent::SuppressWarnings { transcript, entries } => {
+                if !Arc::ptr_eq(&transcript, &self.chat_widget.warning_display_state.transcript) {
+                    return Ok(AppRunControl::Continue);
+                }
+                self.chat_widget
+                    .warning_display_state
+                    .suppress_entries(&entries);
                 tui.frame_requester().schedule_frame();
             }
             AppEvent::CopyWarning(text) => {

@@ -692,6 +692,11 @@ pub(crate) enum AppEvent {
         dismissed: Vec<crate::history_cell::WarningEntry>,
         kept: Vec<crate::history_cell::WarningEntry>,
     },
+    /// Persistently suppress warning patterns across sessions via warning-triage-state.json.
+    SuppressWarnings {
+        transcript: Arc<()>,
+        entries: Vec<crate::history_cell::WarningEntry>,
+    },
 
     /// Export all current-thread history to the selected destination.
     ExportTranscript {

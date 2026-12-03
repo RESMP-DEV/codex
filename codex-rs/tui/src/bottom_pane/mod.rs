@@ -982,7 +982,9 @@ impl BottomPane {
                 && let Some(view) = self.warnings_view.take()
             {
                 self.suppress_warning_keep_repeat =
-                    key_hint::plain(KeyCode::Char('k')).is_press(key_event);
+                    key_hint::plain(KeyCode::Char('k')).is_press(key_event)
+                        || key_hint::plain(KeyCode::Char('d')).is_press(key_event)
+                        || key_hint::plain(KeyCode::Char('s')).is_press(key_event);
                 view.close();
             }
             self.request_redraw();

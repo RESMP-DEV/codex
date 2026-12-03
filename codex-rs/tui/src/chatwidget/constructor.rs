@@ -41,6 +41,8 @@ impl ChatWidget {
         let mut config = config;
         config.model = model.clone();
         let prevent_idle_sleep = config.features.enabled(Feature::PreventIdleSleep);
+        let triage_codex_home = config.codex_home.to_path_buf();
+        let triage_cwd = config.cwd.to_path_buf();
         let placeholder = PLACEHOLDER.to_string();
         let side_placeholder = SIDE_PLACEHOLDER.to_string();
 
@@ -199,7 +201,10 @@ impl ChatWidget {
             automatic_model_switch_state: backend_banners::AutomaticModelSwitchState::default(),
             backend_banner_notice_model: None,
             luna_reserve_notice_account_id: None,
-            warning_display_state: WarningDisplayState::default(),
+            warning_display_state: WarningDisplayState::for_codex_home(
+                triage_codex_home,
+                triage_cwd,
+            ),
             composer_images: None,
             rendered_selection: Default::default(),
             rate_limit_switch_prompt: RateLimitSwitchPromptState::default(),

@@ -28,6 +28,8 @@ pub(crate) struct WarningsView {
     current: usize,
     visited: Vec<Cell<bool>>,
     kept: BTreeSet<usize>,
+    suppressed: BTreeSet<usize>,
+    dismiss_all: bool,
     offset: Cell<usize>,
     max_offset: Cell<usize>,
     pub(crate) body_area: Cell<Rect>,
@@ -53,6 +55,8 @@ impl WarningsView {
             transcript,
             current: 0,
             kept: BTreeSet::new(),
+            suppressed: BTreeSet::new(),
+            dismiss_all: false,
             offset: Cell::new(/*value*/ 0),
             max_offset: Cell::new(/*value*/ 0),
             body_area: Cell::default(),
@@ -76,18 +80,27 @@ impl WarningsView {
     pub(super) fn close(self) {
         let mut dismissed = Vec::new();
         let mut kept = Vec::new();
+        let mut suppressed = Vec::new();
         for (index, (entry, visited)) in self.entries.into_iter().zip(self.visited).enumerate() {
-            if self.kept.contains(&index) {
+            if self.suppressed.contains(&index) {
+                suppressed.push(entry);
+            } else if self.kept.contains(&index) {
                 kept.push(entry);
-            } else if visited.get() {
+            } else if self.dismiss_all || visited.get() {
                 dismissed.push(entry);
             }
         }
         if !dismissed.is_empty() || !kept.is_empty() {
             self.tx.send(AppEvent::UpdateWarnings {
-                transcript: self.transcript,
+                transcript: Arc::clone(&self.transcript),
                 dismissed,
                 kept,
+            });
+        }
+        if !suppressed.is_empty() {
+            self.tx.send(AppEvent::SuppressWarnings {
+                transcript: self.transcript,
+                entries: suppressed,
             });
         }
     }
@@ -117,7 +130,26 @@ impl WarningsView {
             if event.kind != KeyEventKind::Press {
                 return false;
             }
+            self.suppressed.remove(&self.current);
             self.kept.insert(self.current);
+            if self.current + 1 >= self.entries.len() {
+                return true;
+            }
+            Some(ListAction::MoveRight)
+        } else if key_hint::plain(KeyCode::Char('d')).is_press(event) {
+            if event.kind != KeyEventKind::Press {
+                return false;
+            }
+            self.dismiss_all = true;
+            return true;
+        } else if key_hint::plain(KeyCode::Char('s')).is_press(event) {
+            if event.kind != KeyEventKind::Press {
+                return false;
+            }
+            if self.current < self.entries.len() {
+                self.kept.remove(&self.current);
+                self.suppressed.insert(self.current);
+            }
             if self.current + 1 >= self.entries.len() {
                 return true;
             }

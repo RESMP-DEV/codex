@@ -143,6 +143,7 @@ pub(crate) use warnings::WarningEntry;
 pub(crate) use warnings::WarningHistoryCell;
 pub(crate) use warnings::WarningId;
 pub(crate) use warnings::WarningKey;
+#[cfg(test)]
 pub(crate) use warnings::warning_count;
 pub(crate) use warnings::warning_entries;
 
@@ -214,6 +215,7 @@ pub(crate) trait HistoryCell: std::fmt::Debug + Send + Sync + Any {
     }
 
     /// Stable diagnostic identities, independent of rendered wrapping and duplicate delivery.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn warning_keys(&self) -> Vec<WarningKey<'_>> {
         Vec::new()
     }

@@ -15,7 +15,9 @@ fn validates_bounded_memory_mutations() {
         " ".repeat(AD_HOC_NOTE_MAX_BYTES),
         " ".repeat(AD_HOC_NOTE_MAX_BYTES)
     );
-    validate_note(&padded).expect("surrounding whitespace should not count toward the byte cap");
+    let error = validate_note(&padded)
+        .expect_err("raw bytes written to disk must respect the byte cap, padding included");
+    assert!(error.to_string().contains("must be at most"));
 
     let oversized = format!(
         "<memory_update version=\"1\"><operation>add</operation><target>fact</target><content>{}</content></memory_update>",
@@ -70,6 +72,14 @@ fn rejects_invalid_memory_mutation_shapes() {
         ),
         (
             "<memory_update version=\"1\"><operation>delete</operation><target>bad&#x1F;target</target></memory_update>",
+            "valid XML escaping",
+        ),
+        (
+            "<memory_update version=\"1\"><operation>delete</operation><target>bad&#+41;target</target></memory_update>",
+            "valid XML escaping",
+        ),
+        (
+            "<memory_update version=\"1\"><operation>delete</operation><target>bad&#x+41;target</target></memory_update>",
             "valid XML escaping",
         ),
         (

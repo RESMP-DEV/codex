@@ -46,7 +46,9 @@ fn validate_note(note: &str) -> Result<(), MemoriesBackendError> {
     const ROOT_CLOSE: &str = "</memory_update>";
 
     let trimmed = note.trim();
-    if trimmed.len() > AD_HOC_NOTE_MAX_BYTES {
+    // The raw note is what lands on disk, so the cap must apply to the bytes
+    // written rather than to a trimmed preview that padding can hide behind.
+    if note.len() > AD_HOC_NOTE_MAX_BYTES {
         return Err(MemoriesBackendError::invalid_ad_hoc_note(format!(
             "must be at most {AD_HOC_NOTE_MAX_BYTES} bytes"
         )));
@@ -160,9 +162,16 @@ fn has_valid_xml_entities(value: &str) -> bool {
 
 fn parse_numeric_entity(entity: &str) -> Option<char> {
     let codepoint = if let Some(hex) = entity.strip_prefix("#x") {
+        if hex.is_empty() || !hex.chars().all(|character| character.is_ascii_hexdigit()) {
+            return None;
+        }
         u32::from_str_radix(hex, 16).ok()?
     } else {
-        entity.strip_prefix('#')?.parse::<u32>().ok()?
+        let decimal = entity.strip_prefix('#')?;
+        if decimal.is_empty() || !decimal.chars().all(|character| character.is_ascii_digit()) {
+            return None;
+        }
+        decimal.parse::<u32>().ok()?
     };
     char::from_u32(codepoint)
 }

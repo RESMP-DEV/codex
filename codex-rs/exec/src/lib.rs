@@ -1673,7 +1673,8 @@ fn inherited_thread_permissions(
     // Only explicit approval choices should override the source thread.
     let mut explicit_approval_policy = overrides.approval_policy.is_some();
     let mut explicit_reviewer = overrides.approvals_reviewer.is_some();
-    let mut explicit_permissions = overrides.sandbox_mode.is_some();
+    let mut explicit_permissions =
+        overrides.sandbox_mode.is_some() || overrides.default_permissions.is_some();
     let mut runtime_workspace_roots = None;
     for layer in config
         .config_layer_stack

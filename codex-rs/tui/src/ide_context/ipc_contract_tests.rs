@@ -62,3 +62,21 @@ fn unavailable_or_invalid_explicit_route_never_uses_shared_listener() {
         super::tests::assert_listener_unused(&shared);
     }
 }
+
+#[test]
+fn empty_socket_env_falls_back_to_discovery() {
+    use std::ffi::OsString;
+
+    assert!(matches!(
+        IdeContextEndpoint::from_env_value(Some(OsString::new())),
+        IdeContextEndpoint::Discover
+    ));
+    assert!(matches!(
+        IdeContextEndpoint::from_env_value(None),
+        IdeContextEndpoint::Discover
+    ));
+    assert!(matches!(
+        IdeContextEndpoint::from_env_value(Some(OsString::from("/tmp/ide.sock"))),
+        IdeContextEndpoint::Explicit(path) if path == PathBuf::from("/tmp/ide.sock")
+    ));
+}

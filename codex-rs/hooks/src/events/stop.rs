@@ -251,7 +251,10 @@ pub(crate) async fn run(engine: &ClaudeHooksEngine, request: StopRequest) -> Sto
 async fn collect_changed_files(cwd: &std::path::Path) -> Option<Vec<String>> {
     let (diff_output, untracked_output) = tokio::join!(
         run_changed_files_git_query(cwd, &["diff", "--name-only", "-z", "HEAD"]),
-        run_changed_files_git_query(cwd, &["ls-files", "--others", "--exclude-standard", "-z"]),
+        run_changed_files_git_query(
+            cwd,
+            &["ls-files", "--others", "--exclude-standard", "--full-name", "-z"],
+        ),
     );
     let (Some(diff_output), Some(untracked_output)) = (diff_output, untracked_output) else {
         return None;
@@ -282,6 +285,9 @@ async fn run_changed_files_git_query(
 ) -> Option<std::process::Output> {
     let mut command = tokio::process::Command::new("git");
     command
+        // A hook must not take the index lock: a concurrent git operation would
+        // otherwise fail this best-effort query or be blocked by it.
+        .arg("--no-optional-locks")
         .args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null());
@@ -662,6 +668,41 @@ mod tests {
         assert_eq!(
             collect_changed_files(repo.path()).await,
             Some(vec!["tracked.rs".to_string(), "untracked.rs".to_string(),])
+        );
+    }
+
+    #[tokio::test]
+    async fn changed_files_from_a_subdirectory_are_repo_root_relative() {
+        let repo = tempdir().expect("create temp repo");
+        run_git(repo.path(), &["init", "-b", "main"]);
+        run_git(repo.path(), &["config", "core.autocrlf", "false"]);
+        let subdir = repo.path().join("subdir");
+        std::fs::create_dir(&subdir).expect("create subdir");
+        std::fs::write(subdir.join("tracked.rs"), "original\n").expect("write tracked file");
+        run_git(repo.path(), &["add", "."]);
+        run_git(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Codex Test",
+                "-c",
+                "user.email=codex@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "initial",
+            ],
+        );
+        std::fs::write(subdir.join("tracked.rs"), "changed\n").expect("modify tracked file");
+        std::fs::write(subdir.join("untracked.rs"), "new\n").expect("write untracked file");
+
+        assert_eq!(
+            collect_changed_files(&subdir).await,
+            Some(vec![
+                "subdir/tracked.rs".to_string(),
+                "subdir/untracked.rs".to_string(),
+            ])
         );
     }
 

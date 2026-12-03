@@ -301,6 +301,7 @@ impl StepContext {
         Arc::new(Self {
             active_collaboration_mode: settings.active_collaboration_mode(/*previous*/ None),
             sampled_through_sequence: None,
+            native_realtime_origin: Default::default(),
             worker_self_stop: None,
             turn_cancellation: tokio_util::sync::CancellationToken::new(),
             preempt: turn
@@ -4162,10 +4163,17 @@ async fn record_initial_history_assigns_and_persists_id_for_forked_response_item
         metadata: Some(CodexHarnessMetadata::default()),
     };
 
+    let review = serde_json::from_value(json!({
+        "response_id": "parent-review",
+        "guardian": {"model": "reviewer", "parent_turn_id": "parent-turn"},
+        "token_usage": TokenUsage::default(),
+    }))
+    .expect("Guardian response");
     session
-        .record_initial_history(InitialHistory::Forked(vec![RolloutItem::ResponseItem(
-            response_item,
-        )]))
+        .record_initial_history(InitialHistory::Forked(vec![
+            RolloutItem::ResponseItem(response_item),
+            RolloutItem::EventMsg(EventMsg::RawResponseCompleted(review)),
+        ]))
         .await;
 
     let live_history = session.clone_history().await;
@@ -4196,6 +4204,13 @@ async fn record_initial_history_assigns_and_persists_id_for_forked_response_item
     else {
         panic!("expected resumed rollout history");
     };
+    assert!(!resumed.history.iter().any(|item| matches!(
+        item,
+        RolloutItem::EventMsg {
+            event: EventMsg::RawResponseCompleted(_),
+            ..
+        }
+    )));
     let persisted_item = resumed.history.iter().find_map(|item| match item {
         RolloutItem::ResponseItem(response_item) => Some(response_item),
         RolloutItem::DynamicToolsUpdated { .. }
@@ -4835,7 +4850,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
         .expect("thread should have rollout path")
 }
 
-pub(super) async fn attach_thread_persistence(session: &mut Session) -> PathBuf {
+pub(crate) async fn attach_thread_persistence(session: &mut Session) -> PathBuf {
     let rollout_path = open_thread_persistence(session).await;
     session
         .ensure_rollout_materialized(PersistContext::Standard)
@@ -4845,6 +4860,17 @@ pub(super) async fn attach_thread_persistence(session: &mut Session) -> PathBuf 
         .await
         .expect("attached rollout should flush");
     rollout_path
+}
+
+pub(crate) async fn read_review_history(
+    session: &Session,
+    path: &std::path::Path,
+) -> InitialHistory {
+    session.drain_code_mode_messages().await;
+    session.flush_rollout().await.expect("flush review writes");
+    RolloutRecorder::get_rollout_history(path)
+        .await
+        .expect("read review history")
 }
 
 fn text_block(s: &str) -> serde_json::Value {
@@ -6113,6 +6139,7 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
         last_started_turn_id: Some(turn_context.sub_id.clone()),
         turn_attribution: Some(codex_history::TurnAttribution {
             turn_id: turn_context.sub_id.clone(),
+            client_turn_id: None,
             turn_trigger: Some("automation".to_string()),
             parent_turn_id: Some("parent-turn".to_string()),
             initiating_agent_path: Some(
@@ -6383,10 +6410,10 @@ async fn mcp_runtime_keeps_local_backend_without_a_selected_local_environment() 
         &desired,
         crate::mcp::McpRuntimeProjection {
             config: (*mcp_config_for_test(&desired.config)).clone(),
+            ready_selected_capability_roots: Vec::new(),
             plugins_available: false,
             selected_plugins: Default::default(),
         },
-        &[],
         /*elicitation_reviewer*/ None,
     );
     assert_eq!(
@@ -12472,7 +12499,7 @@ async fn abort_gracefully_emits_marker_before_turn_aborted() {
     assert!(rx.try_recv().is_err());
 }
 
-async fn submit_steer_only(
+pub(super) async fn submit_steer_only(
     sess: &Arc<Session>,
     input: Vec<ResolvedUserInput>,
     expected_turn_id: &str,
@@ -12996,6 +13023,7 @@ async fn steered_input_reopens_mailbox_delivery_for_current_turn() {
             TurnInput::UserInput {
                 metadata: crate::session::UserInputMetadata {
                     acceptance_order: Some(0),
+                    native_realtime_origin: codex_extension_api::NativeRealtimeOrigin::Typed,
                     ..Default::default()
                 },
                 content: vec![ResolvedUserInput::text("follow up".to_string())],
@@ -13051,6 +13079,7 @@ async fn stale_defer_mailbox_delivery_does_not_override_steered_input() {
             TurnInput::UserInput {
                 metadata: crate::session::UserInputMetadata {
                     acceptance_order: Some(0),
+                    native_realtime_origin: codex_extension_api::NativeRealtimeOrigin::Typed,
                     ..Default::default()
                 },
                 content: vec![ResolvedUserInput::text("follow up".to_string())],

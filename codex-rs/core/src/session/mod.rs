@@ -275,6 +275,7 @@ pub(crate) use reasoning_effort::RequestEffortUsage;
 pub(crate) use submission::Submission;
 use submission::SubmissionOp;
 mod cloud_plugins;
+mod input_origin;
 mod input_queue;
 mod mcp;
 mod mcp_prewarm;
@@ -314,6 +315,7 @@ pub(crate) use self::environment::ThreadEnvironmentDefaults;
 #[cfg(test)]
 use self::handlers::submission_dispatch_span;
 use self::handlers::submission_loop;
+pub(crate) use self::input_origin::InputOrigin;
 pub(crate) use self::input_queue::InputQueueActivity;
 pub(crate) use self::input_queue::InputQueueEntry;
 pub(crate) use self::input_queue::SubmittedAdditionalContext;
@@ -2001,6 +2003,10 @@ impl Session {
                         rollout_items.push(thread_settings_applied);
                     }
                     ForkPersistence::Copied | ForkPersistence::CopiedDeferred => {
+                        // A review's usage belongs only to the thread that requested it.
+                        rollout_items.retain(|item| {
+                            !matches!(item.event_msg(), Some(EventMsg::RawResponseCompleted(event)) if event.guardian.is_some())
+                        });
                         // Keep the copied prefix and effective child settings in one append so a
                         // cold resume cannot observe inherited settings as the latest value.
                         rollout_items.push(thread_settings_applied);
@@ -2905,7 +2911,29 @@ impl Session {
                 .analytics_events_client
                 .track_guardian_session_event(self.thread_id, &event);
         }
-        Box::pin(self.send_event_raw_with_persistence(event, /*persist*/ true, metadata)).await;
+        let timing = &turn_context.turn_timing_state;
+        if let Some(matched) =
+            timing.match_published_assistant_text(&turn_context.sub_id, &legacy_source)
+        {
+            let observation = Box::pin(self.send_event_raw_with_persistence(
+                event,
+                /*persist*/ true,
+                metadata,
+                || matched.capture(timing, self.thread_id, &turn_context.sub_id),
+            ))
+            .await;
+            if let Some(observation) = observation {
+                matched.deliver(observation);
+            }
+        } else {
+            Box::pin(self.send_event_raw_with_persistence(
+                event,
+                /*persist*/ true,
+                metadata,
+                || (),
+            ))
+            .await;
+        }
         self.maybe_publish_terminal_agent_result(turn_context, &legacy_source)
             .await;
         self.maybe_mirror_event_text_to_realtime(&legacy_source)
@@ -3084,11 +3112,12 @@ impl Session {
 
     pub(crate) async fn send_event_raw(&self, event: Event) {
         // Keep event persistence out of callers' stack frames.
-        Box::pin(
-            self.send_event_raw_with_persistence(
-                event, /*persist*/ true, /*metadata*/ None,
-            ),
-        )
+        Box::pin(self.send_event_raw_with_persistence(
+            event,
+            /*persist*/ true,
+            /*metadata*/ None,
+            || (),
+        ))
         .await;
     }
 
@@ -3102,16 +3131,17 @@ impl Session {
                 true
             }
         };
-        self.send_event_raw_with_persistence(event, persist, /*metadata*/ None)
+        self.send_event_raw_with_persistence(event, persist, /*metadata*/ None, || ())
             .await;
     }
 
-    async fn send_event_raw_with_persistence(
+    async fn send_event_raw_with_persistence<T>(
         &self,
         event: Event,
         persist: bool,
         metadata: Option<RolloutEventMetadata>,
-    ) {
+        at_publication: impl FnOnce() -> T,
+    ) -> T {
         let flush_guardian_completion = persist
             && matches!(event.msg, EventMsg::TurnComplete(_))
             && self.is_private_guardian_reviewer().await;
@@ -3162,7 +3192,11 @@ impl Session {
         if flush_guardian_completion && let Err(err) = self.flush_rollout().await {
             warn!("failed to flush completed Guardian review: {err}");
         }
+        // Freeze timing after awaited preparation. Host predicates and observers
+        // run in the caller, outside both the history and timing locks.
+        let captured = at_publication();
         self.deliver_event_raw(event).await;
+        captured
     }
 
     pub(crate) async fn deliver_event_raw(&self, event: Event) {
@@ -4329,6 +4363,7 @@ impl Session {
             items,
             image_preparations,
             /*realtime*/ None,
+            /*origin*/ None,
         )
         .await
         .unwrap_or_default()
@@ -4345,6 +4380,7 @@ impl Session {
         mut items: Vec<ResponseItemEnvelope>,
         image_preparations: Vec<ImagePreparationMetadata>,
         realtime: Option<RealtimeRecord<'_>>,
+        origin: Option<InputOrigin>,
     ) -> std::io::Result<u64> {
         // Save the originating history budget for replay.
         // Preserve any existing tool-specific override.
@@ -4470,6 +4506,9 @@ impl Session {
                     history.record_annotated_items(&mut items, policy);
                 });
                 review_write = token;
+            }
+            if let Some(origin) = origin {
+                origin.record(turn_context);
             }
             if initial_settings_pending {
                 state.take_initial_settings_pending();
@@ -4973,6 +5012,7 @@ impl Session {
         Ok(Arc::new(StepContext {
             active_collaboration_mode,
             sampled_through_sequence: None,
+            native_realtime_origin: Default::default(),
             worker_self_stop: None,
             serving_assessment: None,
             guardian_probe: None,
@@ -5080,6 +5120,8 @@ impl Session {
                 std::slice::from_mut(&mut response_item),
                 model_info.truncation_policy.into(),
             );
+            // Both queued and batched agent mail can add instructions to a voice turn.
+            InputOrigin::UNKNOWN.record(turn_context);
             // Record the item and its sender at the history write, before shutdown can cancel persistence.
             self.services
                 .rollout_thread_trace
@@ -6056,6 +6098,7 @@ impl Session {
                 sampling_settings,
                 response_id,
                 incomplete.token_usage.as_ref(),
+                /*incomplete_error*/ true,
             )
             .await;
         }
@@ -6106,13 +6149,20 @@ impl Session {
             turn_context,
             EventMsg::RawResponseCompleted(RawResponseCompletedEvent {
                 response_id: response_id.to_string(),
+                guardian: None,
                 token_usage: usage.cloned(),
                 usage_metadata: usage_metadata.cloned(),
             }),
         )
         .await;
-        self.record_response_token_usage(turn_context, sampling_settings, response_id, usage)
-            .await;
+        self.record_response_token_usage(
+            turn_context,
+            sampling_settings,
+            response_id,
+            usage,
+            /*incomplete_error*/ false,
+        )
+        .await;
     }
 
     pub(crate) async fn record_response_token_usage(
@@ -6121,6 +6171,7 @@ impl Session {
         sampling_settings: Option<&ResolvedStepSettings>,
         response_id: &str,
         usage: Option<&TokenUsage>,
+        incomplete_error: bool,
     ) {
         let Some(usage) = usage else {
             return;
@@ -6133,8 +6184,46 @@ impl Session {
             sampling_settings.map(|settings| settings.model_info.slug.as_str()),
             usage,
         );
+        if let Some(model) = &record.model {
+            self.forward_guardian_usage(turn_context, model, response_id, usage, incomplete_error)
+                .await;
+        }
         self.persist_rollout_items(&[RolloutItem::TokenUsageRecord(record)])
             .await;
+    }
+
+    pub(crate) async fn forward_guardian_usage(
+        &self,
+        turn_context: &TurnContext,
+        model: &str,
+        response_id: &str,
+        usage: &TokenUsage,
+        incomplete_error: bool,
+    ) {
+        if let Some(parent) = self
+            .services
+            .thread_extension_data
+            .get::<crate::guardian_review::GuardianParent>()
+            && let Some(parent_turn_id) = turn_context.turn_metadata_state.parent_turn_id()
+            && let Some(session) = parent.0.upgrade()
+        {
+            let attribution = codex_protocol::protocol::GuardianResponseAttribution {
+                parent_turn_id,
+                model: model.to_owned(),
+                incomplete_error,
+            };
+            let item = crate::guardian_review::guardian_usage_item(
+                attribution,
+                response_id.to_owned(),
+                usage.clone(),
+            );
+            // Let the parent finish the write without delaying the review verdict.
+            if let Some(write) = session.track_code_mode_message() {
+                session.start_review_write(vec![item], write, /*settings*/ None);
+            } else {
+                session.persist_rollout_items(&[item]).await;
+            }
+        }
     }
 
     pub(crate) async fn record_token_usage_info(
@@ -6394,6 +6483,8 @@ impl Session {
                 prepared_items,
                 image_preparations,
                 realtime.as_ref().map(RealtimeRecord::Handoff),
+                (!input.is_empty())
+                    .then_some(InputOrigin::Accepted(metadata.native_realtime_origin)),
             )
             .await
         {

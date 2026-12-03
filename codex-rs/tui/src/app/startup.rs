@@ -257,7 +257,7 @@ impl App {
         self.startup_protected_input_boundary
             && (self
                 .active_thread_id
-                .and_then(|id| self.thread_event_channels.get(&id))
+                .and_then(|id| self.threads.thread_event_channels.get(&id))
                 .is_some_and(|channel| {
                     // A bounded drain can leave ordinary notifications queued. Only protect
                     // input for pending requests, or when their state cannot be inspected.
@@ -313,8 +313,6 @@ impl App {
         managed_worktree: Option<crate::ManagedTuiWorktree>,
         daemon_cli_executable: Option<AbsolutePathBuf>,
     ) -> Result<AppExitInfo> {
-        use tokio_stream::StreamExt;
-
         async fn shutdown_startup_sessions(sessions: impl IntoIterator<Item = AppServerSession>) {
             let shutdowns = sessions.into_iter().map(AppServerSession::shutdown);
             let shutdown_result: std::io::Result<Vec<()>> = futures::future::join_all(shutdowns)
@@ -1145,7 +1143,6 @@ See the Codex keymap documentation for supported actions and examples."
             runtime_approval_policy_override: None,
             runtime_approvals_reviewer_override: None,
             runtime_permission_profile_override: None,
-            pending_server_profiles: HashMap::new(),
             file_search,
             enhanced_keys_supported,
             keymap: runtime_keymap,
@@ -1153,7 +1150,6 @@ See the Codex keymap documentation for supported actions and examples."
             routed_key_activation: None,
             transcript_cells: Vec::new(),
             native_history: Default::default(),
-            turn_tips: Default::default(),
             transcript_view: Default::default(),
             conversation_frame: Default::default(),
             overlay: None,
@@ -1194,17 +1190,9 @@ See the Codex keymap documentation for supported actions and examples."
                     || startup_defaults.prompt_windows_sandbox,
                 ..Default::default()
             },
-            thread_event_channels: HashMap::new(),
-            pending_realtime_speech_replay: HashMap::new(),
-            pending_realtime_transcript_replay: HashMap::new(),
-            realtime_replay_order: VecDeque::new(),
+            threads: Default::default(),
             background_voice: None,
-            background_voice_error: None,
-            temporary_structured_requests: HashMap::new(),
             cloud_title_shutdown: Default::default(),
-            pending_thread_titles: HashMap::new(),
-            thread_event_listener_tasks: HashMap::new(),
-            agent_navigation: AgentNavigationState::default(),
             backend_registry: super::backend_registry::BackendRegistry::new(
                 std::iter::once(&app_server)
                     .chain(&other_backends)
@@ -1215,26 +1203,20 @@ See the Codex keymap documentation for supported actions and examples."
                     .collect(),
             ),
             agents_overview,
-            side_threads: HashMap::new(),
             saved_openings,
-            sidebars: HashMap::new(),
             model_preview_load: None,
-            side_companions: HashMap::new(),
             zoomed_thread: None,
             exact_sidebar_width: None,
             divider_drag: None,
             pane_resize: None,
             passive_link_drag: None,
             sidebar_press: None,
-            abandoned_side_threads: HashSet::new(),
             active_thread_id: None,
             primary_thread_id: None,
             last_subagent_backfill_attempt: None,
             primary_session_configured: None,
             pending_primary_events: VecDeque::new(),
-            pending_app_server_requests: PendingAppServerRequests::default(),
             dynamic_tool_status_updates,
-            dynamic_tool_tasks: HashMap::new(),
             pending_startup_thread_start,
             pending_server_version_notice: if pending_startup_thread_start {
                 initial_server_version_notice
@@ -1519,7 +1501,8 @@ See the Codex keymap documentation for supported actions and examples."
                         && backends.is_listening(displayed_owner)
                 });
                 let environment_name = cloud_draft.map(|id| {
-                    app.agents_overview
+                    app.threads
+                        .overview
                         .draft_cloud_environments
                         .get(&id)
                         .filter(|(owner, _)| *owner == displayed_owner)
@@ -1557,7 +1540,8 @@ See the Codex keymap documentation for supported actions and examples."
                     app.reconnect.cloud_resume = None;
                 }
                 // Process archive completions before the picker can list or mutate those threads.
-                if app.pending_open_resume_picker && app.agents_overview.pending_archives.is_empty()
+                if app.pending_open_resume_picker
+                    && app.threads.overview.pending_archives.is_empty()
                 {
                     app.pending_open_resume_picker = false;
                     match Box::pin(app.open_resume_picker_for_backends(tui, &mut backends)).await {
@@ -1696,6 +1680,7 @@ See the Codex keymap documentation for supported actions and examples."
                     cloud_inventory_poll.reset();
                 }
                 tui_events.coalesce_divider_drags = app.divider_drag.is_some();
+                let draw_only = app.defer_input_for_editor();
                 let control = select! {
                     // Leave the previous frame visible and let other app work run between batches.
                     Some(transition) = std::future::ready(app.pending_input_drain), if app.pending_input_drain.is_some() => {
@@ -1839,7 +1824,7 @@ See the Codex keymap documentation for supported actions and examples."
                         }
                     }
                     active = async {
-                        if let Some(channel) = app.active_thread_id.and_then(|id| app.thread_event_channels.get_mut(&id)) {
+                        if let Some(channel) = app.active_thread_id.and_then(|id| app.threads.thread_event_channels.get_mut(&id)) {
                             channel.receiver.recv().await
                         } else {
                             None
@@ -1857,7 +1842,7 @@ See the Codex keymap documentation for supported actions and examples."
                         }
                         AppRunControl::Continue
                     }
-                    event = tui_events.next(), if app.can_read_terminal_after_thread_switch(tui, &app_event_rx)
+                    event = tui_events.next_event(draw_only), if app.can_read_terminal_after_thread_switch(tui, &app_event_rx)
                         && (app.reconnect.offline || !block_terminal_input_for_pending_startup_events) => {
                         if let Some(event) = event {
                             if (matches!(
@@ -2108,7 +2093,7 @@ See the Codex keymap documentation for supported actions and examples."
         {
             tracing::debug!("timed out waiting for pending background writes during shutdown");
         }
-        for cancellation in app.pending_thread_titles.values() {
+        for cancellation in app.threads.pending_thread_titles.values() {
             cancellation.cancel();
         }
         app.chat_widget.picker_usage_mut().flush().await;

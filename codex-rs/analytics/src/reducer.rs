@@ -74,7 +74,6 @@ use crate::events::codex_compaction_event_params;
 use crate::events::codex_goal_event_params;
 use crate::events::codex_hook_run_metadata;
 use crate::events::codex_plugin_install_requested_metadata;
-use crate::events::codex_plugin_metadata;
 use crate::events::codex_plugin_used_metadata;
 use crate::events::plugin_state_event_type;
 use crate::events::subagent_source_name;
@@ -169,6 +168,7 @@ use codex_login::default_client::originator;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
+use codex_protocol::error::CodexErrorSubreason;
 use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::items::is_safe_plugin_relative_path;
 use codex_protocol::mcp::is_node_repl_backed_connector;
@@ -1672,8 +1672,8 @@ impl AnalyticsReducer {
     ) {
         let PluginStateChangedInput { plugin, state } = input;
         let event = CodexPluginEventRequest {
-            event_type: plugin_state_event_type(state),
-            event_params: codex_plugin_metadata(plugin),
+            event_type: plugin_state_event_type(&state),
+            event_params: plugin.into(),
         };
         out.push(match state {
             PluginState::Installed => TrackEventRequest::PluginInstalled(event),
@@ -1698,7 +1698,7 @@ impl AnalyticsReducer {
             CodexPluginInstallFailedEventRequest {
                 event_type: "codex_plugin_install_failed",
                 event_params: CodexPluginInstallFailedMetadata {
-                    plugin: codex_plugin_metadata(plugin),
+                    plugin: plugin.into(),
                     source,
                     error_type,
                     sub_error_type,
@@ -4071,6 +4071,30 @@ fn codex_turn_event_params(
     } = profile;
     let token_usage = turn_state.token_usage.clone();
     let codex_error = turn_state.codex_error.as_ref();
+    let codex_error_subreason = match (
+        completed.status,
+        &completed.turn_error,
+        codex_error.and_then(|error| error.subreason),
+    ) {
+        (
+            Some(TurnStatus::Failed),
+            Some(CodexErrorInfo::ModelNotFound),
+            Some(reason @ CodexErrorSubreason::ModelNotInAccessibleCatalog),
+        )
+        | (
+            Some(TurnStatus::Failed),
+            Some(CodexErrorInfo::Other),
+            Some(reason @ CodexErrorSubreason::UnsupportedValue),
+        )
+        | (
+            Some(TurnStatus::Failed),
+            Some(CodexErrorInfo::ResponseTooManyFailedAttempts {
+                http_status_code: Some(429),
+            }),
+            Some(reason @ CodexErrorSubreason::RouteRateLimitExceeded),
+        ) => Some(reason),
+        _ => None,
+    };
     CodexTurnEventParams {
         critical_path: critical_path.into(),
         thread_id,
@@ -4116,6 +4140,7 @@ fn codex_turn_event_params(
             .explicit_client_interrupt_requested_at_ms,
         turn_error: completed.turn_error,
         codex_error_kind: codex_error.map(|error| error.kind),
+        codex_error_subreason,
         codex_error_http_status_code: codex_error.and_then(|error| error.http_status_code),
         usage_limit_window_minutes: codex_error.and_then(|error| error.usage_limit_window_minutes),
         steer_count: Some(turn_state.steer_count),

@@ -218,6 +218,12 @@ fn version_is_at_least(version: Option<&str>, minimum: (u64, u64, u64)) -> bool 
 /// strict parser rejects falls through to reading the leading digits of each
 /// dotted component: `3.7.10beta1` counts as `3.7.10` while `3.5.9beta2` stays
 /// below the minimum, and a fourth component still fails as it does there.
+///
+/// The text after those digits is validated instead of ignored: only the final
+/// component may carry a prerelease tag, and that tag must be ASCII letters
+/// followed by optional digits, optionally separated from the number by a
+/// hyphen. A version such as `beta.7.10`, `3beta1.7.10`, or `3.7.10beta1extra`
+/// is therefore malformed and never compares as supported.
 fn version_prefix_is_at_least(version: Option<&str>, minimum: (u64, u64, u64)) -> bool {
     if version_is_at_least(version, minimum) {
         return true;
@@ -227,23 +233,72 @@ fn version_prefix_is_at_least(version: Option<&str>, minimum: (u64, u64, u64)) -
         return false;
     };
 
-    let mut parts = version.split('.');
+    let parts = version.split('.').collect::<Vec<_>>();
+    if parts.len() > 3 {
+        return false;
+    }
+
     let mut components = [0u64; 3];
-    for component in &mut components {
-        // Read the leading digits of this component only, so "10beta1" is 10.
-        // A missing component defaults to 0, as it does in `parse_dotted_version`.
-        let component_text = parts.next().unwrap_or("0");
-        let digits = component_text
-            .split_once(|character: char| !character.is_ascii_digit())
-            .map_or(component_text, |(digits, _suffix)| digits);
-        let Ok(value) = digits.parse() else {
+    for (index, part) in parts.iter().enumerate() {
+        // A prerelease tag is only meaningful on the final component. A missing
+        // component stays 0, as it does in `parse_dotted_version`.
+        let is_final = index + 1 == parts.len();
+        let Some(value) = parse_version_component(part, is_final) else {
             return false;
         };
-        *component = value;
+        components[index] = value;
     }
 
     let [major, minor, patch] = components;
-    parts.next().is_none() && (major, minor, patch) >= minimum
+    (major, minor, patch) >= minimum
+}
+
+/// Parses one dotted version component from its leading digits.
+///
+/// A component with no leading digits, or with text after them that
+/// [`is_prerelease_suffix`] rejects, is malformed and returns `None`.
+fn parse_version_component(component: &str, allow_suffix: bool) -> Option<u64> {
+    let (digits, suffix) = match component.split_once(|character: char| !character.is_ascii_digit())
+    {
+        Some((digits, suffix)) => (digits, Some(suffix)),
+        None => (component, None),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+
+    if let Some(suffix) = suffix
+        && (!allow_suffix || !is_prerelease_suffix(suffix))
+    {
+        return None;
+    }
+
+    digits.parse().ok()
+}
+
+/// Reports whether the text after a component's digits is a prerelease tag:
+/// ASCII letters followed by optional digits, with an optional leading hyphen,
+/// as in `beta1`, `rc`, or `-beta1`.
+fn is_prerelease_suffix(suffix: &str) -> bool {
+    let tag = suffix.strip_prefix('-').unwrap_or(suffix);
+    if tag.is_empty() {
+        return false;
+    }
+
+    match tag
+        .char_indices()
+        .find_map(|(index, character)| character.is_ascii_digit().then_some(index))
+    {
+        Some(index) => {
+            tag[..index]
+                .chars()
+                .all(|character| character.is_ascii_alphabetic())
+                && tag[index..]
+                    .chars()
+                    .all(|character| character.is_ascii_digit())
+        }
+        None => tag.chars().all(|character| character.is_ascii_alphabetic()),
+    }
 }
 
 fn parse_dotted_version(version: Option<&str>) -> Option<(u64, u64, u64)> {

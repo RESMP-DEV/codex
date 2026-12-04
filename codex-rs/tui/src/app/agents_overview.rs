@@ -45,6 +45,10 @@ pub(super) struct OverviewThreads {
     /// Missing metadata records a local resume until the next metadata refresh.
     pub(super) threads: HashMap<ThreadId, Option<Thread>>,
     pub(super) search_matches: HashMap<ThreadId, Thread>,
+    /// Known archives survive query changes until a restoration or active search page.
+    /// A removal without this marker is a deletion.
+    pub(super) archived_threads: HashSet<ThreadId>,
+    pub(super) archived_pins: Vec<ThreadId>,
     /// Lifecycle removals take precedence over delayed tool registration responses.
     pub(super) removed_threads: HashSet<ThreadId>,
     /// Local visibility only; activity and metadata refreshes never reveal hidden roots.
@@ -64,10 +68,36 @@ pub(super) struct OverviewThreads {
     pub(super) requested_permission_profiles: HashMap<ThreadId, PermissionProfileSelection>,
     /// Keep new tasks subscribed and reusable until a first turn makes them resumable.
     pub(super) blank_sessions: HashMap<ThreadId, crate::app_server_session::AppServerStartedThread>,
+    /// The launch session to release on a successful switch if it is still a blank.
+    pub(super) unused_startup_thread: Option<(BackendId, ThreadId)>,
     /// A host switch carries this choice with the draft, but only its original backend can use it.
     pub(super) draft_cloud_environments:
         HashMap<ThreadId, (BackendId, codex_app_server_client::SavedEnvironment)>,
     pub(super) dispatched_requests: HashMap<ThreadId, Vec<BufferedServerRequest>>,
+}
+
+impl OverviewThreads {
+    pub(super) fn is_unused_startup(&self, id: ThreadId) -> bool {
+        self.unused_startup_thread
+            .is_some_and(|(_, startup)| startup == id)
+    }
+
+    /// Stops launch cleanup for this task and reports whether cleanup had already hidden it.
+    pub(super) fn clear_unused_startup(&mut self, id: ThreadId) -> bool {
+        if !self.is_unused_startup(id) {
+            return false;
+        }
+        self.unused_startup_thread = None;
+        self.removed_threads.remove(&id)
+    }
+
+    pub(super) fn retain_listed_startup(&mut self, backend: BackendId, id: ThreadId) {
+        if self.unused_startup_thread == Some((backend, id))
+            && !self.pending_archives.contains_key(&id)
+        {
+            self.clear_unused_startup(id);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -278,6 +308,11 @@ impl App {
                                 self.backend_registry.observe(refresh_backend_id, *id)
                                     && seen.insert(*id)
                             })
+                            .inspect(|&id| {
+                                self.threads
+                                    .overview
+                                    .retain_listed_startup(refresh_backend_id, id)
+                            })
                             .collect()
                     });
                     self.agents_overview
@@ -288,6 +323,11 @@ impl App {
                     self.agents_overview.initialized.insert(refresh_backend_id);
                 }
                 if let Some(mut discovery) = refresh.discovery {
+                    if let Some(id) = discovery.listed_startup.take() {
+                        self.threads
+                            .overview
+                            .retain_listed_startup(refresh_backend_id, id);
+                    }
                     // Fresh Cloud list rows can recover from a missed unarchive.
                     for id in discovery.fresh_cloud_page_ids.drain(..) {
                         if refill_succeeded
@@ -300,6 +340,7 @@ impl App {
                                 .contains_key(&id)
                         {
                             self.threads.overview.removed_threads.remove(&id);
+                            self.threads.overview.archived_threads.remove(&id);
                         }
                     }
                     if !discovery.has_more() {
@@ -315,7 +356,10 @@ impl App {
                         .insert(refresh_backend_id, discovery);
                 }
                 for (thread_id, thread) in refresh.threads {
-                    if self.threads.overview.removed_threads.contains(&thread_id) {
+                    // A buffered dashboard page may predate the archived search result.
+                    if self.threads.overview.removed_threads.contains(&thread_id)
+                        || self.threads.overview.archived_threads.contains(&thread_id)
+                    {
                         continue;
                     }
                     if thread.is_some()
@@ -461,10 +505,25 @@ impl App {
         overview.initialized.remove(&backend_id);
         overview.discovery.remove(&backend_id);
         overview.cloud_inventory_dirty.remove(&backend_id);
+        let retained = &mut self.threads.overview;
+        retained.removed_threads.retain(|id| {
+            retained.unused_startup_thread == Some((backend_id, *id))
+                || self.backend_registry.owner(*id) != Some(backend_id)
+        });
         self.threads
             .overview
-            .removed_threads
-            .retain(|thread_id| self.backend_registry.owner(*thread_id) != Some(backend_id));
+            .archived_threads
+            .retain(|id| self.backend_registry.owner(*id) != Some(backend_id));
+        if self.app_server_backend_id == Some(backend_id) {
+            // A notification gap invalidates both the archive markers and any buffered pages.
+            self.threads.overview.search_matches.clear();
+            self.threads.overview.archived_pins.clear();
+            overview
+                .view_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .restart_history_search();
+        }
         overview
             .view_state
             .lock()
@@ -698,6 +757,12 @@ impl App {
                 label_style: backend_id
                     .map(|owner| self.backend_registry.thread_label_style(owner))
                     .unwrap_or_default(),
+                archived: self.threads.overview.archived_threads.contains(&thread_id)
+                    && self
+                        .threads
+                        .overview
+                        .search_matches
+                        .contains_key(&thread_id),
                 search_id: self
                     .threads
                     .overview
@@ -736,6 +801,13 @@ impl App {
                 .map(|(rank, id)| (id, rank))
                 .collect()
         });
+        for (rank, id) in self.threads.overview.archived_pins.iter().enumerate() {
+            if self.threads.overview.archived_threads.contains(id) {
+                view.pinned_thread_ranks
+                    .get_or_insert_default()
+                    .insert(*id, rank);
+            }
+        }
         view.can_return_to_chat =
             self.pending_startup_thread_start || self.current_displayed_thread_id().is_some();
         view.pin_action_supported = self
@@ -1056,17 +1128,16 @@ impl App {
                 restored_blank_session = true;
                 (blank, None)
             } else {
-                // The progress loop holds the request while attaching the destination.
-                // Box the large resume future to keep the attach stack bounded.
-                let resume =
-                    crate::boxed_future!(app_server.resume_thread_with_permission_overrides(
-                        &local_settings,
-                        resume_config.clone(),
-                        root_thread_id,
-                        resume_model_settings,
-                        self.resume_permission_overrides(&resume_config),
-                    ));
-                match self.wait_for_opening_task(tui, resume).await {
+                match crate::boxed_future!(self.resume_for_navigation(
+                    tui,
+                    app_server,
+                    (&resume_config, &local_settings),
+                    root_thread_id,
+                    resume_model_settings,
+                    self.resume_permission_overrides(&resume_config),
+                ))
+                .await
+                {
                     Ok(resumed) => {
                         provider_resume_checked = true;
                         resumed_mode = Some(resumed.session.collaboration_mode.is_some());
@@ -1282,7 +1353,7 @@ impl App {
                     && let Err(error) = StartupDraftPump::run_with_optional_draft(
                         startup_draft.as_deref_mut(),
                         tui,
-                        app_server.thread_unsubscribe(thread_id),
+                        self.unsubscribe_idle_thread(app_server, thread_id),
                     )
                     .await
                 {
@@ -1377,7 +1448,8 @@ impl App {
             .flat_map(|(_, requests)| requests)
             .collect::<Vec<_>>();
         for request in requests {
-            self.handle_server_request_event(app_server, request).await;
+            self.handle_server_request_event(app_server, request, /*source_config*/ None)
+                .await;
         }
     }
 

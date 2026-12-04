@@ -1491,6 +1491,9 @@ See the Codex keymap documentation for supported actions and examples."
             Ok(exit_reason)
         } else {
             loop {
+                if managed_worktree.is_none() {
+                    app.release_abandoned_startup(&mut backends).await;
+                }
                 let displayed_session = backends.displayed;
                 let displayed_owner = backends.displayed_owner();
                 if let Some(events) = parked_side_completions.remove(&displayed_owner) {
@@ -1755,7 +1758,13 @@ See the Codex keymap documentation for supported actions and examples."
                             AppEvent::StartCloudConversation { source, saved_environment }
                                 if cloud_draft.map(|id| displayed_owner.thread(id)) == Some(*source) =>
                             {
-                                Some((displayed_owner, NewBackendSession::ChangeCloudEnvironment(saved_environment.clone())))
+                                Some((
+                                    source.backend_id,
+                                    NewBackendSession::ChangeCloudEnvironment {
+                                        source: *source,
+                                        environment: saved_environment.clone(),
+                                    },
+                                ))
                             }
                             AppEvent::StartCloudConversation { .. } => continue,
                             AppEvent::ChooseNewSessionCheckout { name } | AppEvent::NewSession { name }
@@ -1901,8 +1910,24 @@ See the Codex keymap documentation for supported actions and examples."
                                     app.cancel_agents_overview_refresh(owner);
                                 }
                                 if let Some(slot) = backends.slot(owner) {
-                                    let (session, parked_inputs) = backends.session_and_parked_inputs(slot);
-                                    app.handle_polled_backend_event(session, displayed_owner, parked_inputs, event).await;
+                                    match event {
+                                        crate::app_server_session::AppServerSessionEvent { event: codex_app_server_client::AppServerEvent::ServerRequest(request), .. }
+                                            if owner != displayed_owner => {
+                                            let session = backends.session_at(slot);
+                                            let request = super::app_server_requests::BufferedServerRequest::new(*request, &session.request_handle());
+                                            if let Some(settings) = backends.settings.get(&owner) {
+                                                app.handle_server_request_event(session, request, Some(&settings.config)).await;
+                                            } else {
+                                                let _ = request.reply.reject(codex_app_server_protocol::JSONRPCErrorError {
+                                                    code: -32000, message: "Source backend configuration unavailable".into(), data: None,
+                                                }).await;
+                                            }
+                                        }
+                                        event => {
+                                            let (session, parked_inputs) = backends.session_and_parked_inputs(slot);
+                                            app.handle_polled_backend_event(session, displayed_owner, parked_inputs, event).await;
+                                        }
+                                    }
                                 }
                             }
                             Some(_) => {}

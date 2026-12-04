@@ -1,5 +1,11 @@
+use std::collections::HashMap;
+
 use codex_plugin::PluginHookSource;
 use codex_protocol::protocol::HookEventName;
+
+use crate::identity::canonical_handler_config;
+use crate::identity::hook_declaration_hash;
+use crate::identity::stable_hook_key;
 
 /// Minimal declaration metadata for one bundled plugin hook handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,11 +23,22 @@ pub fn plugin_hook_declarations(hook_sources: &[PluginHookSource]) -> Vec<Plugin
             source.plugin_id.as_key().as_str(),
             source.source_relative_path.as_str(),
         );
+        let mut occurrences: HashMap<String, usize> = HashMap::new();
         for (event_name, groups) in source.hooks.clone().into_matcher_groups() {
-            for (group_index, group) in groups.iter().enumerate() {
-                for (handler_index, _) in group.hooks.iter().enumerate() {
+            for group in groups {
+                for handler in group.hooks {
+                    let config = canonical_handler_config(event_name, &handler);
+                    let declaration_hash =
+                        hook_declaration_hash(event_name, group.matcher.as_deref(), &config);
+                    let occurrence = *occurrences.entry(declaration_hash.clone()).or_insert(0);
+                    occurrences.insert(declaration_hash.clone(), occurrence + 1);
                     declarations.push(PluginHookDeclaration {
-                        key: crate::hook_key(&key_source, event_name, group_index, handler_index),
+                        key: stable_hook_key(
+                            &key_source,
+                            event_name,
+                            &declaration_hash,
+                            occurrence,
+                        ),
                         event_name,
                     });
                 }
@@ -47,6 +64,9 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+    use crate::identity::canonical_handler_config;
+    use crate::identity::hook_declaration_hash;
+    use crate::identity::stable_hook_key;
 
     #[test]
     fn lists_declared_plugin_handlers_with_persisted_hook_keys() {
@@ -82,22 +102,57 @@ mod tests {
             },
         }]);
 
+        let key_source = "demo@test:hooks/hooks.json";
+        let prompt_hash = hook_declaration_hash(
+            HookEventName::PreToolUse,
+            None,
+            &canonical_handler_config(HookEventName::PreToolUse, &HookHandlerConfig::Prompt {}),
+        );
+        let command_handler = HookHandlerConfig::Command {
+            command: "echo hi".to_string(),
+            command_windows: None,
+            timeout_sec: None,
+            r#async: false,
+            status_message: None,
+            on_failure: None,
+            additional_context_limit: None,
+        };
+        let command_hash = hook_declaration_hash(
+            HookEventName::PreToolUse,
+            None,
+            &canonical_handler_config(HookEventName::PreToolUse, &command_handler),
+        );
+        let agent_hash = hook_declaration_hash(
+            HookEventName::SessionStart,
+            None,
+            &canonical_handler_config(HookEventName::SessionStart, &HookHandlerConfig::Agent {}),
+        );
+
+        assert_ne!(prompt_hash, command_hash);
         assert_eq!(
             declarations,
             vec![
                 PluginHookDeclaration {
-                    key: "demo@test:hooks/hooks.json:pre_tool_use:0:0".to_string(),
+                    key: stable_hook_key(key_source, HookEventName::PreToolUse, &prompt_hash, 0,),
                     event_name: HookEventName::PreToolUse,
                 },
                 PluginHookDeclaration {
-                    key: "demo@test:hooks/hooks.json:pre_tool_use:0:1".to_string(),
+                    key: stable_hook_key(key_source, HookEventName::PreToolUse, &command_hash, 0,),
                     event_name: HookEventName::PreToolUse,
                 },
                 PluginHookDeclaration {
-                    key: "demo@test:hooks/hooks.json:session_start:0:0".to_string(),
+                    key: stable_hook_key(key_source, HookEventName::SessionStart, &agent_hash, 0,),
                     event_name: HookEventName::SessionStart,
                 },
             ]
         );
+        for declaration in &declarations {
+            let (_, occurrence) = declaration
+                .key
+                .rsplit_once('#')
+                .expect("stable key occurrence suffix");
+            assert_eq!(occurrence, "0");
+            assert!(declaration.key.contains(":sha256:"));
+        }
     }
 }

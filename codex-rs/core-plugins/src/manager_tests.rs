@@ -73,6 +73,20 @@ use wiremock::matchers::method;
 use wiremock::matchers::path;
 use wiremock::matchers::query_param;
 
+fn stable_command_hook_key(key_source: &str, event_name: HookEventName, command: &str) -> String {
+    let handler = codex_config::HookHandlerConfig::Command {
+        command: command.to_string(),
+        command_windows: None,
+        timeout_sec: Some(600),
+        r#async: false,
+        status_message: None,
+        on_failure: None,
+        additional_context_limit: None,
+    };
+    let declaration_hash = codex_hooks::hook_declaration_hash(event_name, None, &handler);
+    codex_hooks::stable_hook_key(key_source, event_name, &declaration_hash, 0)
+}
+
 const MAX_CAPABILITY_SUMMARY_DESCRIPTION_LEN: usize = 1024;
 
 #[path = "marketplace_policy/curated_loading_tests.rs"]
@@ -5244,15 +5258,27 @@ enabled = false
         outcome.plugin.hooks,
         vec![
             PluginHookSummary {
-                key: "toolkit@debug:hooks/hooks.json:pre_tool_use:0:0".to_string(),
+                key: stable_command_hook_key(
+                    "toolkit@debug:hooks/hooks.json",
+                    HookEventName::PreToolUse,
+                    "echo first",
+                ),
                 event_name: HookEventName::PreToolUse,
             },
             PluginHookSummary {
-                key: "toolkit@debug:hooks/hooks.json:pre_tool_use:0:1".to_string(),
+                key: stable_command_hook_key(
+                    "toolkit@debug:hooks/hooks.json",
+                    HookEventName::PreToolUse,
+                    "echo second",
+                ),
                 event_name: HookEventName::PreToolUse,
             },
             PluginHookSummary {
-                key: "toolkit@debug:hooks/hooks.json:session_start:0:0".to_string(),
+                key: stable_command_hook_key(
+                    "toolkit@debug:hooks/hooks.json",
+                    HookEventName::SessionStart,
+                    "echo startup",
+                ),
                 event_name: HookEventName::SessionStart,
             },
         ]

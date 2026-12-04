@@ -14,8 +14,6 @@ use codex_config::HooksFile;
 use codex_config::ManagedHooksRequirementsToml;
 use codex_config::MatcherGroup;
 use codex_config::RequirementSource;
-use codex_config::TomlValue;
-use codex_config::version_for_toml;
 use codex_plugin::PluginHookSource;
 use codex_plugin::bundled_hook_app_connector_id;
 use codex_plugin::is_allowlisted_bundled_cleanup_hook;
@@ -26,7 +24,6 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
-use serde::Serialize;
 
 use super::ConfiguredHandler;
 use super::ConfiguredHandlerKind;
@@ -39,6 +36,10 @@ use crate::engine::HookMatcher;
 use crate::events::common::matcher_pattern_for_event;
 use crate::events::session_end::SESSION_END_DEFAULT_TIMEOUT_SEC;
 use crate::events::session_end::SESSION_END_MAX_TIMEOUT_SEC;
+use crate::identity::hook_declaration_hash;
+use crate::identity::hook_event_key_label;
+use crate::identity::legacy_hook_key;
+use crate::identity::stable_hook_key;
 use crate::output_spill::AdditionalContextLimit;
 use crate::output_spill::DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT;
 use codex_protocol::protocol::HookSource;
@@ -634,6 +635,11 @@ fn append_matcher_groups(
     event_name: codex_protocol::protocol::HookEventName,
     groups: Vec<MatcherGroup>,
 ) {
+    // `key_source` is fixed for this call, so the declaration hash alone keys the
+    // occurrence counter. The counter is bumped before any post-key skip so
+    // plugin declaration summaries and discovery agree on every loaded handler.
+    let mut occurrences: HashMap<String, usize> = HashMap::new();
+
     for (group_index, group) in groups.into_iter().enumerate() {
         let matcher = matcher_pattern_for_event(event_name, group.matcher.as_deref());
         let compiled_matcher = match matcher.map(HookMatcher::new).transpose() {
@@ -846,8 +852,25 @@ fn append_matcher_groups(
                 status_message,
                 additional_context_limit,
             } = normalized;
-            let key = crate::hook_key(&source.key_source, event_name, group_index, handler_index);
-            let state = source.hook_states.get(&key);
+            let declaration_hash = hook_declaration_hash(event_name, matcher, &config);
+            let occurrence = *occurrences.entry(declaration_hash.clone()).or_insert(0);
+            occurrences.insert(declaration_hash.clone(), occurrence + 1);
+            let key = stable_hook_key(
+                &source.key_source,
+                event_name,
+                &declaration_hash,
+                occurrence,
+            );
+            let legacy_key =
+                legacy_hook_key(&source.key_source, event_name, group_index, handler_index);
+            let state = resolve_hook_state(
+                source.hook_states,
+                &key,
+                &legacy_key,
+                &source.key_source,
+                event_name,
+                &declaration_hash,
+            );
             let builtin = source.plugin_id.as_deref().is_some_and(|plugin_id| {
                 is_allowlisted_bundled_cleanup_hook(
                     plugin_id,
@@ -872,19 +895,19 @@ fn append_matcher_groups(
                 }
                 Some(Err(_)) | None => None,
             };
-            let declaration_hash = hook_hash(event_name, matcher, &group, &config);
             // The config writer persists these two approval hashes separately.
             let current_hash = plugin_content_hash.map_or_else(
                 || declaration_hash.clone(),
                 |hash| format!("{declaration_hash}/{hash}"),
             );
-            let enabled = hook_enabled(source.is_managed, builtin, state);
-            let trusted_hash = hook_trusted_hash(source.is_managed, state);
+            let enabled = hook_enabled(source.is_managed, builtin, state.as_ref());
+            let trusted_hash =
+                hook_trusted_hash(source.is_managed, state.as_ref()).map(str::to_owned);
             let plugin_trust = if !builtin
                 && (!source.bypass_hook_trust || source.plugin_content_hash.is_some())
                 && let Some(root) = source.plugin_root
                 && let Some(plugin_id) = source.plugin_id.as_deref()
-                && let Some(trusted_hash) = trusted_hash
+                && let Some(trusted_hash) = trusted_hash.as_deref()
             {
                 Some(PluginHookTrust {
                     root: root.clone(),
@@ -893,8 +916,7 @@ fn append_matcher_groups(
                         .and_then(|stack| super::plugin_trust::legacy_trust_path(stack, plugin_id)),
                     declaration_hash,
                     trusted_hash: trusted_hash.to_owned(),
-                    trusted_content_hash: state
-                        .and_then(|state| state.trusted_content_hash.clone()),
+                    trusted_content_hash: state.and_then(|state| state.trusted_content_hash),
                 })
             } else {
                 None
@@ -917,7 +939,12 @@ fn append_matcher_groups(
                     }
                 }
             } else {
-                hook_trust_status(source.is_managed, builtin, &current_hash, trusted_hash)
+                hook_trust_status(
+                    source.is_managed,
+                    builtin,
+                    &current_hash,
+                    trusted_hash.as_deref(),
+                )
             };
             let handler = match &kind {
                 ConfiguredHandlerKind::Command {
@@ -1043,32 +1070,92 @@ fn normalize_command_hook(
     }
 }
 
-/// Hash a normalized, config-derived identity instead of source text so equivalent
-/// hooks from config TOML and hooks.json converge on the same trust identity.
-#[derive(Serialize)]
-struct NormalizedHookIdentity {
-    event_name: &'static str,
-    #[serde(flatten)]
-    group: MatcherGroup,
+/// Resolves persisted state for one handler, preferring the stable declaration
+/// key, then a legacy positional entry that names the same declaration hash,
+/// then the legacy positional entry at this handler's current position.
+///
+/// Stable fields win over legacy fields, and hash-matched legacy fields win over
+/// positional legacy fields. A partial stable write therefore cannot erase legacy
+/// trust, and legacy enablement survives a stable key that only carries trust.
+fn resolve_hook_state(
+    hook_states: &HashMap<String, HookStateToml>,
+    stable_key: &str,
+    legacy_key: &str,
+    key_source: &str,
+    event_name: HookEventName,
+    declaration_hash: &str,
+) -> Option<HookStateToml> {
+    let mut merged = hook_states.get(legacy_key).cloned();
+    if let Some((_, hash_matched)) =
+        legacy_state_for_declaration(hook_states, key_source, event_name, declaration_hash)
+    {
+        merged = Some(match merged {
+            Some(positional) => merge_hook_state(positional, hash_matched),
+            None => hash_matched.clone(),
+        });
+    }
+    if let Some(stable) = hook_states.get(stable_key) {
+        merged = Some(match merged {
+            Some(legacy) => merge_hook_state(legacy, stable),
+            None => stable.clone(),
+        });
+    }
+    merged
 }
 
-fn hook_hash(
-    event_name: codex_protocol::protocol::HookEventName,
-    matcher: Option<&str>,
-    group: &MatcherGroup,
-    normalized_handler: &HookHandlerConfig,
-) -> String {
-    let mut group = group.clone();
-    group.matcher = matcher.map(ToOwned::to_owned);
-    group.hooks = vec![normalized_handler.clone()];
-    let identity = NormalizedHookIdentity {
-        event_name: crate::hook_event_key_label(event_name),
-        group,
+/// Finds a legacy positional state entry whose trusted hash names `declaration_hash`.
+///
+/// Matching by hash instead of position recovers the correct trust entry after a
+/// reorder or insertion. Entries with a separate content hash win the tie-break,
+/// then the lowest key, so the result is deterministic.
+fn legacy_state_for_declaration<'a>(
+    hook_states: &'a HashMap<String, HookStateToml>,
+    key_source: &str,
+    event_name: HookEventName,
+    declaration_hash: &str,
+) -> Option<(&'a str, &'a HookStateToml)> {
+    let event_label = hook_event_key_label(event_name);
+    hook_states
+        .iter()
+        .filter(|(key, state)| {
+            is_legacy_positional_key(key, key_source, event_label)
+                && state.trusted_hash.as_deref() == Some(declaration_hash)
+        })
+        .min_by_key(|(key, state)| (state.trusted_content_hash.is_none(), key.as_str()))
+        .map(|(key, state)| (key.as_str(), state))
+}
+
+/// Returns true when `key` is the legacy `{key_source}:{event_label}:{group}:{handler}`
+/// shape with two non-empty numeric positional parts.
+fn is_legacy_positional_key(key: &str, key_source: &str, event_label: &str) -> bool {
+    let prefix = format!("{key_source}:{event_label}:");
+    let Some(positional) = key.strip_prefix(&prefix) else {
+        return false;
     };
-    let Ok(value) = TomlValue::try_from(identity) else {
-        unreachable!("normalized hook identity should serialize to TOML");
+    let mut parts = positional.split(':');
+    let Some(group_index) = parts.next() else {
+        return false;
     };
-    version_for_toml(&value)
+    let Some(handler_index) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && !group_index.is_empty()
+        && !handler_index.is_empty()
+        && group_index.bytes().all(|byte| byte.is_ascii_digit())
+        && handler_index.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Overlays `overlay` onto `base`; only fields the overlay actually carries win.
+fn merge_hook_state(base: HookStateToml, overlay: &HookStateToml) -> HookStateToml {
+    HookStateToml {
+        enabled: overlay.enabled.or(base.enabled),
+        trusted_hash: overlay.trusted_hash.clone().or(base.trusted_hash),
+        trusted_content_hash: overlay
+            .trusted_content_hash
+            .clone()
+            .or(base.trusted_content_hash),
+    }
 }
 
 fn hook_trust_status(
@@ -1265,6 +1352,18 @@ mod tests {
                 on_failure: None,
                 additional_context_limit: None,
             }],
+        }
+    }
+
+    fn command_handler(command: &str) -> HookHandlerConfig {
+        HookHandlerConfig::Command {
+            command: command.to_string(),
+            command_windows: None,
+            timeout_sec: None,
+            r#async: false,
+            status_message: None,
+            on_failure: None,
+            additional_context_limit: None,
         }
     }
 
@@ -2143,5 +2242,331 @@ mod tests {
             ),
             (HookSource::LegacyManagedConfigMdm, true),
         );
+    }
+
+    #[test]
+    fn legacy_positional_key_shape_is_recognized() {
+        let source = "/tmp/hooks.json";
+        let event_label = "pre_tool_use";
+        assert!(super::is_legacy_positional_key(
+            "/tmp/hooks.json:pre_tool_use:0:0",
+            source,
+            event_label,
+        ));
+        assert!(!super::is_legacy_positional_key(
+            "/tmp/hooks.json:pre_tool_use:sha256:abc#0",
+            source,
+            event_label,
+        ));
+        assert!(!super::is_legacy_positional_key(
+            "/tmp/hooks.json:post_tool_use:0:0",
+            source,
+            event_label,
+        ));
+        assert!(!super::is_legacy_positional_key(
+            "/tmp/hooks.json:pre_tool_use:0:0",
+            "/tmp/hooks",
+            event_label,
+        ));
+        assert!(!super::is_legacy_positional_key(
+            "/tmp/hooks.json:pre_tool_use:0:x",
+            source,
+            event_label,
+        ));
+        assert!(!super::is_legacy_positional_key(
+            "/tmp/hooks.json:pre_tool_use:0:0:1",
+            source,
+            event_label,
+        ));
+    }
+
+    #[test]
+    fn legacy_state_matches_by_declaration_hash_and_prefers_content_hash() {
+        let source = "/tmp/hooks.json";
+        let declaration = "sha256:decl";
+        let states = std::collections::HashMap::from([
+            (
+                format!("{source}:pre_tool_use:0:0"),
+                HookStateToml {
+                    enabled: None,
+                    trusted_hash: Some(declaration.to_string()),
+                    trusted_content_hash: None,
+                },
+            ),
+            (
+                format!("{source}:pre_tool_use:1:4"),
+                HookStateToml {
+                    enabled: None,
+                    trusted_hash: Some(declaration.to_string()),
+                    trusted_content_hash: Some("sha256:content".to_string()),
+                },
+            ),
+            (
+                format!("{source}:pre_tool_use:2:0"),
+                HookStateToml {
+                    enabled: None,
+                    trusted_hash: Some("sha256:other".to_string()),
+                    trusted_content_hash: None,
+                },
+            ),
+            (
+                format!("{source}:pre_tool_use:sha256:decl#0"),
+                HookStateToml {
+                    enabled: None,
+                    trusted_hash: Some(declaration.to_string()),
+                    trusted_content_hash: None,
+                },
+            ),
+        ]);
+
+        let (key, state) = super::legacy_state_for_declaration(
+            &states,
+            source,
+            HookEventName::PreToolUse,
+            declaration,
+        )
+        .expect("hash-matched legacy state");
+        assert_eq!(key, format!("{source}:pre_tool_use:1:4"));
+        assert_eq!(
+            state.trusted_content_hash.as_deref(),
+            Some("sha256:content")
+        );
+        assert!(
+            super::legacy_state_for_declaration(
+                &states,
+                "/tmp/other.json",
+                HookEventName::PreToolUse,
+                declaration,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn resolve_hook_state_merges_stable_hash_matched_and_positional() {
+        let source = "/tmp/hooks.json";
+        let declaration = "sha256:decl";
+        let stable_key = super::stable_hook_key(source, HookEventName::PreToolUse, declaration, 0);
+        let positional_key = format!("{source}:pre_tool_use:0:0");
+        let hash_matched_key = format!("{source}:pre_tool_use:3:7");
+        let states = std::collections::HashMap::from([
+            (
+                positional_key.clone(),
+                HookStateToml {
+                    enabled: Some(false),
+                    trusted_hash: Some("sha256:old".to_string()),
+                    trusted_content_hash: None,
+                },
+            ),
+            (
+                hash_matched_key,
+                HookStateToml {
+                    enabled: None,
+                    trusted_hash: Some(declaration.to_string()),
+                    trusted_content_hash: Some("sha256:content".to_string()),
+                },
+            ),
+            (
+                stable_key.clone(),
+                HookStateToml {
+                    enabled: None,
+                    trusted_hash: Some(declaration.to_string()),
+                    trusted_content_hash: None,
+                },
+            ),
+        ]);
+
+        let merged = super::resolve_hook_state(
+            &states,
+            &stable_key,
+            &positional_key,
+            source,
+            HookEventName::PreToolUse,
+            declaration,
+        )
+        .expect("merged state");
+        assert_eq!(
+            merged,
+            HookStateToml {
+                enabled: Some(false),
+                trusted_hash: Some(declaration.to_string()),
+                trusted_content_hash: Some("sha256:content".to_string()),
+            }
+        );
+
+        let stable_enabled = super::resolve_hook_state(
+            &std::collections::HashMap::from([(
+                stable_key.clone(),
+                HookStateToml {
+                    enabled: Some(true),
+                    trusted_hash: Some(declaration.to_string()),
+                    trusted_content_hash: None,
+                },
+            )]),
+            &stable_key,
+            &positional_key,
+            source,
+            HookEventName::PreToolUse,
+            declaration,
+        )
+        .expect("stable state");
+        assert_eq!(stable_enabled.enabled, Some(true));
+    }
+
+    #[test]
+    fn stable_key_survives_handler_reorder() {
+        let source_path = source_path();
+        let key_source = source_path.display().to_string();
+        let handler_a = command_handler("echo a");
+        let handler_b = command_handler("echo b");
+        let hash_a = crate::hook_declaration_hash(
+            HookEventName::PreToolUse,
+            Some("Bash"),
+            &crate::identity::canonical_handler_config(HookEventName::PreToolUse, &handler_a),
+        );
+        let hash_b = crate::hook_declaration_hash(
+            HookEventName::PreToolUse,
+            Some("Bash"),
+            &crate::identity::canonical_handler_config(HookEventName::PreToolUse, &handler_b),
+        );
+        let key_b = super::stable_hook_key(&key_source, HookEventName::PreToolUse, &hash_b, 0);
+        let key_a = super::stable_hook_key(&key_source, HookEventName::PreToolUse, &hash_a, 0);
+        let hook_states = std::collections::HashMap::from([(
+            key_b.clone(),
+            HookStateToml {
+                enabled: None,
+                trusted_hash: Some(hash_b),
+                trusted_content_hash: None,
+            },
+        )]);
+        let mut handlers = Vec::new();
+        let mut hook_entries = Vec::new();
+        let mut warnings = Vec::new();
+        let mut display_order = 0;
+
+        append_matcher_groups(
+            &mut handlers,
+            &mut hook_entries,
+            &mut warnings,
+            &mut display_order,
+            &mut unmanaged_hook_handler_source(&source_path, &hook_states, false),
+            HookEventName::PreToolUse,
+            vec![MatcherGroup {
+                matcher: Some("Bash".to_string()),
+                hooks: vec![handler_b, handler_a],
+            }],
+        );
+
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(hook_entries[0].key, key_b);
+        assert_eq!(hook_entries[0].trust_status, HookTrustStatus::Trusted);
+        assert_eq!(hook_entries[1].key, key_a);
+        assert_eq!(hook_entries[1].trust_status, HookTrustStatus::Untrusted);
+        assert_eq!(handlers.len(), 1);
+        assert!(matches!(
+            &handlers[0].kind,
+            ConfiguredHandlerKind::Command { command, .. } if command == "echo b"
+        ));
+    }
+
+    #[test]
+    fn legacy_trust_migrates_by_declaration_hash_after_reorder() {
+        let source_path = source_path();
+        let key_source = source_path.display().to_string();
+        let handler_a = command_handler("echo a");
+        let handler_b = command_handler("echo b");
+        let hash_b = crate::hook_declaration_hash(
+            HookEventName::PreToolUse,
+            Some("Bash"),
+            &crate::identity::canonical_handler_config(HookEventName::PreToolUse, &handler_b),
+        );
+        // The handler was second in the previous layout, so its legacy entry is 0:1.
+        let legacy_b = super::legacy_hook_key(&key_source, HookEventName::PreToolUse, 0, 1);
+        let key_b = super::stable_hook_key(&key_source, HookEventName::PreToolUse, &hash_b, 0);
+        let hook_states = std::collections::HashMap::from([(
+            legacy_b,
+            HookStateToml {
+                enabled: None,
+                trusted_hash: Some(hash_b),
+                trusted_content_hash: None,
+            },
+        )]);
+        let mut handlers = Vec::new();
+        let mut hook_entries = Vec::new();
+        let mut warnings = Vec::new();
+        let mut display_order = 0;
+
+        append_matcher_groups(
+            &mut handlers,
+            &mut hook_entries,
+            &mut warnings,
+            &mut display_order,
+            &mut unmanaged_hook_handler_source(&source_path, &hook_states, false),
+            HookEventName::PreToolUse,
+            vec![MatcherGroup {
+                matcher: Some("Bash".to_string()),
+                hooks: vec![handler_b, handler_a],
+            }],
+        );
+
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(hook_entries[0].key, key_b);
+        assert_eq!(hook_entries[0].trust_status, HookTrustStatus::Trusted);
+        // The other handler now occupies B's old position, so the positional
+        // fallback can surface B's stale hash as Modified, but never as trusted.
+        assert_ne!(hook_entries[1].trust_status, HookTrustStatus::Trusted);
+        assert_eq!(handlers.len(), 1);
+        assert!(matches!(
+            &handlers[0].kind,
+            ConfiguredHandlerKind::Command { command, .. } if command == "echo b"
+        ));
+    }
+
+    #[test]
+    fn stable_key_ignores_inserted_unsupported_handlers() {
+        let source_path = source_path();
+        let key_source = source_path.display().to_string();
+        let handler_b = command_handler("echo b");
+        let hash_b = crate::hook_declaration_hash(
+            HookEventName::PreToolUse,
+            Some("Bash"),
+            &crate::identity::canonical_handler_config(HookEventName::PreToolUse, &handler_b),
+        );
+        let key_b = super::stable_hook_key(&key_source, HookEventName::PreToolUse, &hash_b, 0);
+        let hook_states = std::collections::HashMap::from([(
+            key_b.clone(),
+            HookStateToml {
+                enabled: None,
+                trusted_hash: Some(hash_b),
+                trusted_content_hash: None,
+            },
+        )]);
+        let mut handlers = Vec::new();
+        let mut hook_entries = Vec::new();
+        let mut warnings = Vec::new();
+        let mut display_order = 0;
+
+        append_matcher_groups(
+            &mut handlers,
+            &mut hook_entries,
+            &mut warnings,
+            &mut display_order,
+            &mut unmanaged_hook_handler_source(&source_path, &hook_states, false),
+            HookEventName::PreToolUse,
+            vec![MatcherGroup {
+                matcher: Some("Bash".to_string()),
+                hooks: vec![
+                    HookHandlerConfig::Prompt {},
+                    command_handler("   "),
+                    handler_b,
+                ],
+            }],
+        );
+
+        // The unsupported prompt hook and empty command are skipped before the key.
+        assert_eq!(hook_entries.len(), 1);
+        assert_eq!(hook_entries[0].key, key_b);
+        assert_eq!(hook_entries[0].trust_status, HookTrustStatus::Trusted);
+        assert_eq!(handlers.len(), 1);
     }
 }

@@ -59,6 +59,26 @@ use wiremock::matchers::method;
 use wiremock::matchers::path;
 use wiremock::matchers::query_param;
 
+fn stable_command_hook_key(
+    key_source: &str,
+    event_name: HookEventName,
+    matcher: Option<&str>,
+    command: &str,
+) -> String {
+    let handler = codex_config::HookHandlerConfig::Command {
+        command: command.to_string(),
+        command_windows: None,
+        timeout_sec: Some(600),
+        r#async: false,
+        status_message: None,
+        on_failure: None,
+        additional_context_limit: None,
+    };
+    let core_event_name = event_name.to_core();
+    let declaration_hash = codex_hooks::hook_declaration_hash(core_event_name, matcher, &handler);
+    codex_hooks::stable_hook_key(key_source, core_event_name, &declaration_hash, 0)
+}
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test_case(Some("skills/setup/SKILL.md"), "enabled = true", true, "", true, true; "enabled matching skill")]
@@ -695,8 +715,12 @@ async fn plugin_read_returns_share_context_for_shared_remote_plugin(
         assert_eq!(response.plugin.marketplace_name, "workspace-shared-with-me");
         let expected_hooks = if expect_hook {
             vec![codex_app_server_protocol::PluginHookSummary {
-                key: "shared-linear@workspace-shared-with-me:check.json:pre_tool_use:0:0"
-                    .to_string(),
+                key: stable_command_hook_key(
+                    "shared-linear@workspace-shared-with-me:check.json",
+                    HookEventName::PreToolUse,
+                    None,
+                    "echo check",
+                ),
                 event_name: HookEventName::PreToolUse,
             }]
         } else {
@@ -1940,15 +1964,30 @@ enabled = false
         response.plugin.hooks,
         vec![
             codex_app_server_protocol::PluginHookSummary {
-                key: "demo-plugin@codex-curated:hooks/hooks.json:pre_tool_use:0:0".to_string(),
+                key: stable_command_hook_key(
+                    "demo-plugin@codex-curated:hooks/hooks.json",
+                    HookEventName::PreToolUse,
+                    None,
+                    "echo first",
+                ),
                 event_name: HookEventName::PreToolUse,
             },
             codex_app_server_protocol::PluginHookSummary {
-                key: "demo-plugin@codex-curated:hooks/hooks.json:pre_tool_use:0:1".to_string(),
+                key: stable_command_hook_key(
+                    "demo-plugin@codex-curated:hooks/hooks.json",
+                    HookEventName::PreToolUse,
+                    None,
+                    "echo second",
+                ),
                 event_name: HookEventName::PreToolUse,
             },
             codex_app_server_protocol::PluginHookSummary {
-                key: "demo-plugin@codex-curated:hooks/hooks.json:session_start:0:0".to_string(),
+                key: stable_command_hook_key(
+                    "demo-plugin@codex-curated:hooks/hooks.json",
+                    HookEventName::SessionStart,
+                    None,
+                    "echo startup",
+                ),
                 event_name: HookEventName::SessionStart,
             },
         ]

@@ -3701,13 +3701,12 @@ trusted_hash = "sha256:unrelated"
             (Some(declaration_hash), Some(content_hash))
         );
     }
-    assert!(
-        !hooks
-            .iter()
-            .find(|hook| hook.key == disabled_hook_key)
-            .expect("disabled hook")
-            .enabled
-    );
+    let disabled_hook = hooks
+        .iter()
+        .find(|hook| hook.plugin_id.as_deref() == Some("available-hooks@workspace-directory"))
+        .expect("disabled hook");
+    assert!(!disabled_hook.enabled);
+    assert_ne!(disabled_hook.key, disabled_hook_key);
     assert_eq!(
         hook_states[disabled_hook_key]["enabled"].as_bool(),
         Some(false)

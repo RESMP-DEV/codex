@@ -77,6 +77,64 @@ async fn concurrent_initial_seeding_is_idempotent() {
 }
 
 #[tokio::test]
+async fn initial_seed_publishes_atomically_for_concurrent_readers() {
+    let codex_home = TempDir::new().expect("create temp codex home");
+    let memory_root = codex_home.path().join("memories");
+    let extension_root = memory_extensions_root(&memory_root).join("ad_hoc");
+    let instructions_path = extension_root.join("instructions.md");
+
+    for _ in 0..32 {
+        match tokio::fs::remove_file(&instructions_path).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("remove seeded instructions: {err}"),
+        }
+
+        let reader = tokio::spawn({
+            let instructions_path = instructions_path.clone();
+            async move {
+                loop {
+                    match tokio::fs::read(&instructions_path).await {
+                        Ok(contents) => {
+                            assert_eq!(
+                                contents,
+                                INSTRUCTIONS.as_bytes(),
+                                "concurrent reader observed a partial ad-hoc seed"
+                            );
+                            return;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            tokio::task::yield_now().await;
+                        }
+                        Err(err) => panic!("concurrent read failed: {err}"),
+                    }
+                }
+            }
+        });
+
+        seed_instructions(&memory_root)
+            .await
+            .expect("seed ad-hoc instructions");
+
+        reader.await.expect("concurrent reader task finished");
+    }
+
+    let mut entries = Vec::new();
+    let mut directory = tokio::fs::read_dir(&extension_root)
+        .await
+        .expect("read extension directory");
+    while let Some(entry) = directory.next_entry().await.expect("directory entry") {
+        entries.push(entry.file_name());
+    }
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec![std::ffi::OsString::from("instructions.md")],
+        "atomic seeding must not leave temporary files behind"
+    );
+}
+
+#[tokio::test]
 async fn upgrades_legacy_managed_instructions() {
     let codex_home = TempDir::new().expect("create temp codex home");
     let memory_root = codex_home.path().join("memories");

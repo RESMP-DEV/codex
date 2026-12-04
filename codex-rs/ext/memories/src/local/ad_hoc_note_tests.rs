@@ -75,6 +75,22 @@ fn rejects_invalid_memory_mutation_shapes() {
             "valid XML escaping",
         ),
         (
+            "<memory_update version=\"1\"><operation>delete</operation><target>bad&#127;target</target></memory_update>",
+            "valid XML escaping",
+        ),
+        (
+            "<memory_update version=\"1\"><operation>delete</operation><target>bad&#x7F;target</target></memory_update>",
+            "valid XML escaping",
+        ),
+        (
+            "<memory_update version=\"1\"><operation>delete</operation><target>bad&#x9B;target</target></memory_update>",
+            "valid XML escaping",
+        ),
+        (
+            "<memory_update version=\"1\"><operation>delete</operation><target>&#32;&#x9;&#xA0;</target></memory_update>",
+            "target must not be empty",
+        ),
+        (
             "<memory_update version=\"1\"><operation>delete</operation><target>bad&#+41;target</target></memory_update>",
             "valid XML escaping",
         ),

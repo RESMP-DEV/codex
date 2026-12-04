@@ -73,6 +73,7 @@ fn validate_note(note: &str) -> Result<(), MemoriesBackendError> {
     let mut remaining = body.trim();
     let operation = take_text_element(&mut remaining, "operation")?;
     let target = take_text_element(&mut remaining, "target")?;
+    let target = decode_xml_entities(target);
     let content = if remaining.trim_start().starts_with("<content>") {
         Some(take_text_element(&mut remaining, "content")?)
     } else {
@@ -160,6 +161,34 @@ fn has_valid_xml_entities(value: &str) -> bool {
     true
 }
 
+fn decode_xml_entities(value: &str) -> String {
+    let mut decoded = String::with_capacity(value.len());
+    let mut remaining = value;
+    while let Some(offset) = remaining.find('&') {
+        decoded.push_str(&remaining[..offset]);
+        let after_ampersand = &remaining[offset + 1..];
+        let Some(end) = after_ampersand.find(';') else {
+            break;
+        };
+        let entity = &after_ampersand[..end];
+        let replacement = match entity {
+            "amp" => Some('&'),
+            "apos" => Some('\''),
+            "gt" => Some('>'),
+            "lt" => Some('<'),
+            "quot" => Some('"'),
+            _ => parse_numeric_entity(entity),
+        };
+        let Some(character) = replacement else {
+            break;
+        };
+        decoded.push(character);
+        remaining = &after_ampersand[end + 1..];
+    }
+    decoded.push_str(remaining);
+    decoded
+}
+
 fn parse_numeric_entity(entity: &str) -> Option<char> {
     let codepoint = if let Some(hex) = entity.strip_prefix("#x") {
         if hex.is_empty() || !hex.chars().all(|character| character.is_ascii_hexdigit()) {
@@ -177,10 +206,15 @@ fn parse_numeric_entity(entity: &str) -> Option<char> {
 }
 
 fn is_valid_xml_character(character: char) -> bool {
-    matches!(character, '\t' | '\n' | '\r')
-        || ('\u{20}'..='\u{D7FF}').contains(&character)
-        || ('\u{E000}'..='\u{FFFD}').contains(&character)
-        || ('\u{10000}'..='\u{10FFFF}').contains(&character)
+    if matches!(character, '\t' | '\n' | '\r') {
+        return true;
+    }
+    // Entity decoding is the only remaining route for a control character to
+    // reach disk, so the decoded character itself must be free of them.
+    !character.is_control()
+        && (('\u{20}'..='\u{D7FF}').contains(&character)
+            || ('\u{E000}'..='\u{FFFD}').contains(&character)
+            || ('\u{10000}'..='\u{10FFFF}').contains(&character))
 }
 
 #[cfg(test)]

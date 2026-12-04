@@ -1,7 +1,6 @@
 use crate::memory_extensions_root;
 use codex_utils_path::write_atomically;
 use std::path::Path;
-use tokio::io::AsyncWriteExt;
 
 pub(super) const INSTRUCTIONS: &str =
     include_str!("../../templates/extensions/ad_hoc/instructions.md");
@@ -30,18 +29,12 @@ pub(super) async fn seed_instructions(memory_root: &Path) -> std::io::Result<()>
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let mut file = match tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&instructions_path)
+            // Publish through a temporary file and a rename so a concurrent
+            // reader observes either no file or the complete document, never a
+            // partially written one.
+            tokio::task::spawn_blocking(move || write_atomically(&instructions_path, INSTRUCTIONS))
                 .await
-            {
-                Ok(file) => file,
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-                Err(err) => return Err(err),
-            };
-            file.write_all(INSTRUCTIONS.as_bytes()).await?;
-            file.flush().await
+                .map_err(std::io::Error::other)?
         }
         Err(err) => Err(err),
     }

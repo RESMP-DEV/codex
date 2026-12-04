@@ -13,7 +13,15 @@
 #   scripts/smoke_test_codex.sh                 # probe + rollback-on-fail + notify
 #   scripts/smoke_test_codex.sh --no-rollback   # probe only, leave snapshot selected
 #   scripts/smoke_test_codex.sh --no-notify     # skip the macOS modal/banner
-#   scripts/smoke_test_codex.sh --probe '...'   # override the probe prompt
+#   scripts/smoke_test_codex.sh --probe '...' --expect '...'   # custom probe
+#
+# The reply is asserted strictly against the file written by
+# `codex exec --output-last-message`, never against merged stdout+stderr:
+# codex exec echoes the prompt to stderr, and the default prompt contains the
+# reply token, so a merged-output assertion passes even when the assistant
+# output is broken. On a passing probe, the verified snapshot is promoted to
+# `previous-good`; a failed publish therefore never advances the rollback
+# target.
 #
 # Design: see docs/superpowers/specs/ (smoke-test design doc).
 
@@ -29,19 +37,24 @@ PROBE_REPLY_TOKEN="codex-smoke-ok"
 PROBE_TIMEOUT_SECONDS="${CODEX_SMOKE_TIMEOUT:-60}"
 
 probe_prompt="$PROBE_PROMPT_DEFAULT"
+probe_expected="$PROBE_REPLY_TOKEN"
+probe_overridden=0
+expect_overridden=0
 do_rollback=1
 do_notify=1
 
 usage() {
-  cat <<'EOF'
+  cat << 'EOF'
 Usage: scripts/smoke_test_codex.sh [options]
 
 Options:
   --no-rollback         Leave the freshly-published snapshot selected on failure
                         (default: flip `current` back to previous-good).
   --no-notify           Skip the macOS blocking modal + banner on failure.
-  --probe <prompt>      Override the probe prompt (default replies with a
-                        fixed token that the assertion looks for).
+  --probe <prompt>      Override the probe prompt. Requires --expect so the
+                        assertion matches the custom prompt.
+  --expect <token>      Exact last-message line to assert (default:
+                        codex-smoke-ok). Required when --probe is overridden.
   --install-path <path> Codex install path (default: ~/.local/bin/codex).
   -h, --help            Show this help.
 
@@ -57,18 +70,64 @@ EOF
 
 while (($# > 0)); do
   case "$1" in
-    --no-rollback) do_rollback=0; shift ;;
-    --no-notify) do_notify=0; shift ;;
+    --no-rollback)
+      do_rollback=0
+      shift
+      ;;
+    --no-notify)
+      do_notify=0
+      shift
+      ;;
     --probe)
-      if (($# < 2)); then echo "error: --probe requires a value" >&2; exit 2; fi
-      probe_prompt="$2"; shift 2 ;;
+      if (($# < 2)); then
+        echo "error: --probe requires a value" >&2
+        exit 2
+      fi
+      probe_prompt="$2"
+      probe_overridden=1
+      shift 2
+      ;;
+    --expect)
+      if (($# < 2)); then
+        echo "error: --expect requires a value" >&2
+        exit 2
+      fi
+      probe_expected="$2"
+      expect_overridden=1
+      shift 2
+      ;;
     --install-path)
-      if (($# < 2)); then echo "error: --install-path requires a value" >&2; exit 2; fi
-      INSTALL_PATH="$2"; shift 2 ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
+      if (($# < 2)); then
+        echo "error: --install-path requires a value" >&2
+        exit 2
+      fi
+      INSTALL_PATH="$2"
+      shift 2
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
   esac
 done
+
+if ((probe_overridden == 1 && expect_overridden == 0)); then
+  echo "error: --probe requires --expect so the assertion matches the custom prompt" >&2
+  exit 2
+fi
+if [[ -z "$probe_expected" ]]; then
+  echo "error: --expect requires a non-empty value" >&2
+  exit 2
+fi
+if [[ "$probe_expected" == *$'\n'* || "$probe_expected" == *$'\r'* ]]; then
+  echo "error: --expect must be a single line" >&2
+  exit 2
+fi
 
 current_link="${LIB_ROOT}/current"
 previous_good="${LIB_ROOT}/previous-good"
@@ -89,7 +148,7 @@ fi
 # Resolve the real file behind the symlink chain, if any. If INSTALL_PATH is
 # already a regular file, -e above passed and readlink returns the path
 # unchanged.
-real_binary="$(readlink -f "$INSTALL_PATH" 2>/dev/null || echo "$INSTALL_PATH")"
+real_binary="$(readlink -f "$INSTALL_PATH" 2> /dev/null || echo "$INSTALL_PATH")"
 if [[ ! -f "$real_binary" ]]; then
   echo "error: resolved binary $real_binary is not a regular file" >&2
   exit 2
@@ -101,11 +160,41 @@ log "real binary:   $real_binary"
 log "release sha:   $release_sha"
 log "probe prompt:  $probe_prompt"
 
+# --- promote previous-good on a passing probe ---------------------------------
+#
+# previous-good means "last smoke-verified snapshot", not "previous build".
+# Advancing it here (only after a passing probe) keeps a failed or unverified
+# publish from ever clobbering the rollback target.
+promote_previous_good() {
+  local current_target
+  local current_bin_real
+
+  if [[ ! -L "$current_link" ]]; then
+    log "note: no current symlink — previous-good left unchanged"
+    return 0
+  fi
+  current_target="$(basename "$(readlink "$current_link")")"
+  if [[ -z "$current_target" || ! -x "${LIB_ROOT}/packages/${current_target}/bin/codex" ]]; then
+    log "WARNING: current does not resolve to a package — previous-good left unchanged"
+    return 0
+  fi
+  current_bin_real="$(readlink -f "${LIB_ROOT}/packages/${current_target}/bin/codex" 2> /dev/null || true)"
+  if [[ -z "$current_bin_real" || "$current_bin_real" != "$real_binary" ]]; then
+    log "note: install path is not the current snapshot — previous-good left unchanged"
+    return 0
+  fi
+  if ln -sfn "packages/${current_target}" "$previous_good"; then
+    log "previous-good promoted to packages/${current_target}"
+  else
+    log "WARNING: could not promote previous-good to packages/${current_target}"
+  fi
+}
+
 # --- resolve the rollback target BEFORE the probe ------------------------------
 #
-# The rollback target is the previous-good snapshot directory published by
-# scripts/build_and_link_codex.sh — a complete package layout, so the
-# app-server daemon can serve from it after the flip (a bare binary cannot).
+# The rollback target is the previous-good snapshot directory promoted by the
+# last passing probe — a complete package layout, so the app-server daemon can
+# serve from it after the flip (a bare binary cannot).
 
 rollback_target=""
 if ((do_rollback)); then
@@ -127,26 +216,30 @@ fi
 log "running codex exec probe (timeout ${PROBE_TIMEOUT_SECONDS}s)..."
 
 probe_output_path="${LOG_DIR}/probe-${run_stamp}.out"
+probe_last_message_path="${LOG_DIR}/probe-${run_stamp}.last-message"
 probe_rc=0
+# codex does not overwrite an existing last-message file when the turn fails,
+# so start from an empty file: a missing or partial reply cannot match.
+: > "$probe_last_message_path"
 # shellcheck disable=SC2086
 timeout "$PROBE_TIMEOUT_SECONDS" \
   "$INSTALL_PATH" exec \
-    --dangerously-bypass-approvals-and-sandbox \
-    --dangerously-bypass-hook-trust \
-    --skip-git-repo-check \
-    "$probe_prompt" \
-  </dev/null >"$probe_output_path" 2>&1 || probe_rc=$?
-
-probe_output="$(cat "$probe_output_path")"
+  --dangerously-bypass-approvals-and-sandbox \
+  --dangerously-bypass-hook-trust \
+  --skip-git-repo-check \
+  --output-last-message "$probe_last_message_path" \
+  "$probe_prompt" \
+  < /dev/null > "$probe_output_path" 2>&1 || probe_rc=$?
 
 if [[ "$probe_rc" -ne 0 ]]; then
   log "probe FAILED (exit $probe_rc)"
-elif grep -qF "$PROBE_REPLY_TOKEN" "$probe_output_path"; then
-  log "probe PASSED (reply contains '$PROBE_REPLY_TOKEN')"
+elif grep -qxF -- "$probe_expected" "$probe_last_message_path"; then
+  log "probe PASSED (last message equals '$probe_expected')"
   log "outcome: SUCCESS — snapshot is good and stays selected"
+  promote_previous_good
   exit 0
 else
-  log "probe FAILED (exit 0 but reply missing '$PROBE_REPLY_TOKEN')"
+  log "probe FAILED (exit 0 but last message does not equal '$probe_expected')"
   probe_rc=99
 fi
 
@@ -154,6 +247,9 @@ fi
 
 log "probe output (first 40 lines):"
 sed -n '1,40p' "$probe_output_path" | tee -a "$log_path" >&2
+log "last-message file (first 20 lines):"
+sed -n '1,20p' "$probe_last_message_path" | tee -a "$log_path" >&2
+log "last-message file saved: $probe_last_message_path"
 log "full probe output saved: $probe_output_path"
 
 if [[ "$do_rollback" -eq 1 ]]; then
@@ -163,7 +259,7 @@ if [[ "$do_rollback" -eq 1 ]]; then
       # The daemon keeps its own copy under CODEX_HOME; re-pin it to the
       # rolled-back snapshot. Best-effort: a failure here leaves the CLI rolled
       # back but the daemon stale, which the hint below covers.
-      if timeout 90 "$INSTALL_PATH" app-server daemon update --from-cli --yes >>"$log_path" 2>&1; then
+      if timeout 90 "$INSTALL_PATH" app-server daemon update --from-cli --yes >> "$log_path" 2>&1; then
         log "daemon re-pinned to the rolled-back snapshot"
       else
         log "WARNING: daemon re-pin failed — run: codex app-server daemon update --from-cli --yes"
@@ -185,8 +281,8 @@ if [[ "$do_notify" -eq 1 ]]; then
   alert_body="codex smoke test FAILED after daily rebuild. Probe: $probe_prompt | exit=$probe_rc | $([[ "$do_rollback" -eq 1 ]] && echo "Rolled back to: ${rollback_target:-none}" || echo "No rollback") | Excerpt: $excerpt | Log: $log_path"
   log "ALERT: $alert_body"
   printf '\a%s\n' "$alert_body" >&2 || true
-  if [[ -n "${CODEX_SMOKE_NTFY_TOPIC:-}" ]] && command -v ntfy >/dev/null 2>&1; then
-    ntfy publish "$CODEX_SMOKE_NTFY_TOPIC" "$alert_body" >/dev/null 2>&1 || true
+  if [[ -n "${CODEX_SMOKE_NTFY_TOPIC:-}" ]] && command -v ntfy > /dev/null 2>&1; then
+    ntfy publish "$CODEX_SMOKE_NTFY_TOPIC" "$alert_body" > /dev/null 2>&1 || true
   fi
 fi
 

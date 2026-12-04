@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  cat <<'EOF'
+  cat << 'EOF'
 Build the local `codex` release and publish it as a versioned package snapshot.
 
 The app-server daemon only starts from a complete package layout
@@ -14,8 +14,12 @@ automatically on smoke failure).
 Layout:
   <lib-root>/packages/<yyyymmdd-HHMM>-<gitsha>[-dirty]/   snapshot package dirs
   <lib-root>/current                        -> packages/<newest snapshot>
-  <lib-root>/previous-good                  -> packages/<prior build>
+  <lib-root>/previous-good                  -> packages/<last smoke-verified snapshot>
   ~/.local/bin/codex                        -> <lib-root>/current/bin/codex
+
+`previous-good` is advanced only by scripts/smoke_test_codex.sh after a
+passing round-trip. This script never rewrites or prunes it, so a failed or
+unverified publish cannot clobber the rollback target.
 
 Usage:
   scripts/build_and_link_codex.sh [options]
@@ -87,7 +91,7 @@ while (($# > 0)); do
       keep_snapshots="$2"
       shift 2
       ;;
-    -h|--help)
+    -h | --help)
       usage
       exit 0
       ;;
@@ -121,8 +125,8 @@ fi
 mkdir -p "$(dirname "${install_path}")" "${packages_root}"
 
 # --- assemble the snapshot package ---------------------------------------------
-git_sha="$(git -C "${repo_root}" rev-parse --short=8 HEAD 2>/dev/null || echo nogit)"
-if [[ -n "$(git -C "${repo_root}" status --porcelain 2>/dev/null | head -1)" ]]; then
+git_sha="$(git -C "${repo_root}" rev-parse --short=8 HEAD 2> /dev/null || echo nogit)"
+if [[ -n "$(git -C "${repo_root}" status --porcelain 2> /dev/null | head -1)" ]]; then
   git_sha="${git_sha}-dirty"
 fi
 snapshot_name="$(date +%Y%m%d-%H%M)-${git_sha}"
@@ -137,7 +141,7 @@ host_path="$(dirname "${install_path}")/codex-code-mode-host"
 if [[ -x "${host_path}" ]]; then
   package_args+=(--code-mode-host-bin "${host_path}")
 fi
-if command -v rg >/dev/null 2>&1; then
+if command -v rg > /dev/null 2>&1; then
   package_args+=(--rg-bin "$(command -v rg)")
 fi
 echo "Assembling snapshot package ${snapshot_name}..."
@@ -160,18 +164,24 @@ if [[ "${release_sha}" != "${package_sha}" ]]; then
 fi
 
 # --- select the snapshot ---------------------------------------------------------
-# Record the outgoing selection as previous-good (the smoke test's rollback
-# target), then flip `current`. Relative link targets keep the tree movable.
+# Flip `current`. Do not touch previous-good: it is the last smoke-verified
+# snapshot and is advanced only by scripts/smoke_test_codex.sh after a passing
+# probe. Advancing it here would let a failed publish clobber the rollback
+# target. Relative link targets keep the tree movable.
 previous_target=""
 if [[ -L "${lib_root}/current" ]]; then
   previous_target="$(basename "$(readlink "${lib_root}/current")")"
 fi
-ln -sfn "packages/${snapshot_name}" "${lib_root}/current"
-if [[ -n "${previous_target}" \
-  && "${previous_target}" != "${snapshot_name}" \
-  && -d "${packages_root}/${previous_target}" ]]; then
-  ln -sfn "packages/${previous_target}" "${lib_root}/previous-good"
+previous_good_target=""
+previous_good_resolved=1
+if [[ -L "${lib_root}/previous-good" ]]; then
+  previous_good_target="$(basename "$(readlink "${lib_root}/previous-good")")"
+  if [[ -z "${previous_good_target}" || "${previous_good_target}" == "." ]]; then
+    previous_good_target=""
+    previous_good_resolved=0
+  fi
 fi
+ln -sfn "packages/${snapshot_name}" "${lib_root}/current"
 
 ln -sfn "${lib_root}/current/bin/codex" "${install_path}"
 
@@ -186,20 +196,27 @@ echo "Linked to: $(readlink "${install_path}")"
 echo "Snapshot: ${snapshot_name}"
 
 # --- prune old snapshots -----------------------------------------------------------
-# Keep the newest `keep_snapshots` non-protected snapshots; the targets of
-# `current` and `previous-good` are always retained (rollback safety).
-kept=0
-while IFS= read -r snap; do
-  [[ -n "${snap}" ]] || continue
-  if [[ "${snap}" == "${snapshot_name}" || "${snap}" == "${previous_target}" ]]; then
-    continue
-  fi
-  kept=$((kept + 1))
-  if ((kept > keep_snapshots)); then
-    rm -rf "${packages_root:?}/${snap}"
-    echo "Pruned old snapshot: ${snap}"
-  fi
-done < <(ls -1 "${packages_root}" | sort -r)
+# Keep the newest `keep_snapshots` non-protected snapshots. The new snapshot,
+# the outgoing current, and the previous-good target are always retained
+# (rollback safety). Never prune when previous-good cannot be resolved.
+if ((previous_good_resolved == 0)); then
+  echo "warning: could not resolve previous-good target; skipping snapshot prune" >&2
+else
+  kept=0
+  while IFS= read -r snap; do
+    [[ -n "${snap}" ]] || continue
+    if [[ "${snap}" == "${snapshot_name}" ||
+      "${snap}" == "${previous_target}" ||
+      "${snap}" == "${previous_good_target}" ]]; then
+      continue
+    fi
+    kept=$((kept + 1))
+    if ((kept > keep_snapshots)); then
+      rm -rf "${packages_root:?}/${snap}"
+      echo "Pruned old snapshot: ${snap}"
+    fi
+  done < <(find "${packages_root}" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort -r)
+fi
 
 # --- code-mode host skew check ------------------------------------------------
 # cargo build -p codex-cli does not compile codex-code-mode-host (it needs the
@@ -225,6 +242,7 @@ echo "Release SHA: ${release_sha}"
 # Non-TUI commands (app-server, exec, mcp, daemon lifecycle) are excluded from
 # the client check; they do not hold interactive threads in the shared server.
 codex_tui_clients_running() {
+  # shellcheck disable=SC2009  # full command lines are needed for the exclusions below
   ps -axo command= |
     grep -E '(^|/)codex( |$)' |
     grep -vE 'app-server|/exec |exec |mcp |daemon|grep' || true
@@ -246,7 +264,7 @@ if [[ -e "${HOME}/.codex/packages/app-server-daemon/current" ]]; then
         echo "note: rerun this script later or pass --refresh-daemon always to force." >&2
       else
         echo "Repointing the app-server daemon to ${snapshot_name}..." >&2
-        if "${install_path}" app-server daemon update --from-cli --yes >/dev/null 2>&1; then
+        if "${install_path}" app-server daemon update --from-cli --yes > /dev/null 2>&1; then
           echo "Daemon refreshed to this snapshot." >&2
         else
           echo "warning: daemon refresh failed; run '${install_path} app-server daemon update --from-cli --yes' manually." >&2
@@ -256,7 +274,7 @@ if [[ -e "${HOME}/.codex/packages/app-server-daemon/current" ]]; then
   esac
 fi
 
-if command -v codex >/dev/null 2>&1; then
+if command -v codex > /dev/null 2>&1; then
   command_path="$(command -v codex)"
   command_sha="$(shasum -a 256 "${command_path}" | awk '{print $1}')"
   echo "command -v codex: ${command_path}"

@@ -1,15 +1,26 @@
 use super::*;
-use codex_config::types::AppToolApproval;
-use codex_config::types::McpServerOAuthConfig;
-use codex_config::types::McpServerToolConfig;
-use codex_config::types::McpServerTransportConfig;
+use crate::config::ConfigBuilder;
+use crate::config::set_default_oss_provider;
+use crate::config::set_project_trust_level_inner;
+use codex_config::CONFIG_TOML_FILE;
+use codex_config::LoaderOverrides;
+use codex_config::config_toml::ConfigToml;
+use codex_config::loader::project_trust_key;
 use codex_config::types::SessionPickerViewMode;
+use codex_model_provider_info::LEGACY_OLLAMA_CHAT_PROVIDER_ID;
+use codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID;
+use codex_model_provider_info::OLLAMA_CHAT_PROVIDER_REMOVED_ERROR;
+use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::openai_models::ReasoningEffort;
+use core_test_support::PathBufExt;
 use pretty_assertions::assert_eq;
+use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
+use std::path::Path;
+use tempfile::TempDir;
 use tempfile::tempdir;
 use toml::Value as TomlValue;
 
@@ -1046,469 +1057,6 @@ existing = "value"
 }
 
 #[test]
-fn blocking_replace_mcp_servers_round_trips() {
-    let tmp = tempdir().expect("tmpdir");
-    let codex_home = tmp.path();
-
-    let mut servers = BTreeMap::new();
-    servers.insert(
-        "ema".to_string(),
-        serde_json::from_value(serde_json::json!({
-            "url": "https://ema.example/mcp", "auth": "ema_auth", "scopes": ["tools"],
-            "oauth_resource": "https://ema.example",
-            "oauth": {
-                "client_id": "resource-client",
-                "client_secret": "test-ema-secret",
-                "token_endpoint_auth_method": "client_secret_post",
-                "authorization_server_issuer": "https://as.example"
-            }
-        }))
-        .expect("EMA server"),
-    );
-    servers.insert(
-        "stdio".to_string(),
-        McpServerConfig {
-            auth: Default::default(),
-            transport: McpServerTransportConfig::Stdio {
-                command: "cmd".to_string(),
-                args: vec!["--flag".to_string()],
-                env: Some(
-                    [
-                        ("B".to_string(), "2".to_string()),
-                        ("A".to_string(), "1".to_string()),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
-                env_vars: vec!["FOO".into()],
-                cwd: None,
-            },
-            environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
-            enabled: true,
-            required: false,
-            startup_readiness: Default::default(),
-            supports_parallel_tool_calls: true,
-            tool_input_schema_max_bytes: None,
-            omit_tools_from: None,
-            disabled_reason: None,
-            startup_timeout_sec: None,
-            tool_timeout_sec: None,
-            default_tools_approval_mode: None,
-            enabled_tools: Some(vec!["one".to_string(), "two".to_string()]),
-            disabled_tools: None,
-            scopes: None,
-            oauth: None,
-            oauth_resource: None,
-            tools: HashMap::new(),
-        },
-    );
-
-    servers.insert(
-        "http".to_string(),
-        McpServerConfig {
-            auth: Default::default(),
-            transport: McpServerTransportConfig::StreamableHttp {
-                url: "https://example.com".to_string(),
-                bearer_token_env_var: Some("TOKEN".to_string()),
-                http_headers: Some(
-                    [("Z-Header".to_string(), "z".to_string())]
-                        .into_iter()
-                        .collect(),
-                ),
-                env_http_headers: None,
-                http_headers_helper_env_vars: None,
-                http_headers_helper: Some(codex_config::McpHttpHeadersHelper::new(
-                    "auth-cli headers",
-                )),
-            },
-            environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
-            enabled: false,
-            required: false,
-            startup_readiness: Default::default(),
-            supports_parallel_tool_calls: false,
-            tool_input_schema_max_bytes: None,
-            omit_tools_from: None,
-            disabled_reason: None,
-            startup_timeout_sec: Some(std::time::Duration::from_secs(5)),
-            tool_timeout_sec: None,
-            default_tools_approval_mode: None,
-            enabled_tools: None,
-            disabled_tools: Some(vec!["forbidden".to_string()]),
-            scopes: None,
-            oauth: Some(McpServerOAuthConfig {
-                client_id: Some("eci-prd-pub-codex-123".to_string()),
-                client_secret: Some("test-client-secret".into()),
-                callback_url: Some("http://127.0.0.1/callback/example".to_string()),
-                callback_port: Some(9876),
-                ..Default::default()
-            }),
-            oauth_resource: Some("https://resource.example.com".to_string()),
-            tools: HashMap::new(),
-        },
-    );
-
-    apply_blocking(
-        codex_home,
-        &[ConfigEdit::ReplaceMcpServers(servers.clone())],
-    )
-    .expect("persist");
-
-    let raw = std::fs::read_to_string(codex_home.join(CONFIG_TOML_FILE)).expect("read config");
-    let expected = "\
-[mcp_servers.ema]
-url = \"https://ema.example/mcp\"
-auth = \"ema_auth\"
-scopes = [\"tools\"]
-oauth_resource = \"https://ema.example\"
-
-[mcp_servers.ema.oauth]
-client_id = \"resource-client\"
-client_secret = \"test-ema-secret\"
-token_endpoint_auth_method = \"client_secret_post\"
-authorization_server_issuer = \"https://as.example\"
-
-[mcp_servers.http]
-url = \"https://example.com\"
-bearer_token_env_var = \"TOKEN\"
-http_headers_helper = \"auth-cli headers\"
-enabled = false
-startup_timeout_sec = 5.0
-disabled_tools = [\"forbidden\"]
-oauth_resource = \"https://resource.example.com\"
-
-[mcp_servers.http.http_headers]
-Z-Header = \"z\"
-
-[mcp_servers.http.oauth]
-client_id = \"eci-prd-pub-codex-123\"
-client_secret = \"test-client-secret\"
-callback_url = \"http://127.0.0.1/callback/example\"
-callback_port = 9876
-
-[mcp_servers.stdio]
-command = \"cmd\"
-args = [\"--flag\"]
-env_vars = [\"FOO\"]
-supports_parallel_tool_calls = true
-enabled_tools = [\"one\", \"two\"]
-
-[mcp_servers.stdio.env]
-A = \"1\"
-B = \"2\"
-";
-    assert_eq!(raw, expected);
-}
-
-#[test_case::test_case(vec!["HTTPS_PROXY"]; "grant")]
-#[test_case::test_case(vec![]; "revocation")]
-#[tokio::test]
-async fn replace_mcp_servers_preserves_user_helper_environment_grant(names: Vec<&str>) {
-    let temp = tempdir().unwrap();
-    let path = temp.path().join("header helper");
-    let file = temp.path().join(CONFIG_TOML_FILE);
-    let config = toml::toml! {
-        [mcp_servers.gateway]
-        url = "https://example.com/mcp"
-        http_headers_helper = (path.to_str().unwrap())
-        http_headers_helper_env_vars = (names)
-    };
-    std::fs::write(&file, toml::to_string(&config).unwrap()).unwrap();
-    let servers = codex_config::load_global_mcp_servers(temp.path())
-        .await
-        .unwrap();
-    apply_blocking(temp.path(), &[ConfigEdit::ReplaceMcpServers(servers)]).unwrap();
-    let written: toml::Table = toml::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
-    assert_eq!(written, config);
-}
-
-#[test_case::test_case(30_000; "positive limit")]
-#[test_case::test_case(usize::MAX; "largest native limit")]
-fn blocking_replace_mcp_servers_serializes_tool_approval_overrides(output_token_limit: usize) {
-    let tmp = tempdir().expect("tmpdir");
-    let codex_home = tmp.path();
-
-    let mut servers = BTreeMap::new();
-    servers.insert(
-        "docs".to_string(),
-        McpServerConfig {
-            auth: Default::default(),
-            transport: McpServerTransportConfig::Stdio {
-                command: "docs-server".to_string(),
-                args: Vec::new(),
-                env: None,
-                env_vars: Vec::new(),
-                cwd: None,
-            },
-            environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
-            enabled: true,
-            required: false,
-            startup_readiness: Default::default(),
-            supports_parallel_tool_calls: false,
-            tool_input_schema_max_bytes: None,
-            omit_tools_from: None,
-            disabled_reason: None,
-            startup_timeout_sec: None,
-            tool_timeout_sec: None,
-            default_tools_approval_mode: Some(AppToolApproval::Prompt),
-            enabled_tools: None,
-            disabled_tools: None,
-            scopes: None,
-            oauth: None,
-            oauth_resource: None,
-            tools: HashMap::from([(
-                "search".to_string(),
-                McpServerToolConfig {
-                    approval_mode: Some(AppToolApproval::Approve),
-                    output_token_limit: std::num::NonZeroUsize::new(output_token_limit),
-                },
-            )]),
-        },
-    );
-
-    let result = apply_blocking(codex_home, &[ConfigEdit::ReplaceMcpServers(servers)]);
-    if i64::try_from(output_token_limit).is_err() {
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("output_token_limit exceeds the TOML integer range")
-        );
-        return;
-    }
-    result.expect("persist");
-
-    let raw = std::fs::read_to_string(codex_home.join(CONFIG_TOML_FILE)).expect("read config");
-    let expected = format!(
-        "\
-[mcp_servers.docs]
-command = \"docs-server\"
-default_tools_approval_mode = \"prompt\"
-
-[mcp_servers.docs.tools.search]
-approval_mode = \"approve\"
-output_token_limit = {output_token_limit}
-"
-    );
-    assert_eq!(raw, expected);
-}
-
-#[test]
-fn blocking_replace_mcp_servers_preserves_inline_comments() {
-    let tmp = tempdir().expect("tmpdir");
-    let codex_home = tmp.path();
-    std::fs::write(
-        codex_home.join(CONFIG_TOML_FILE),
-        r#"[mcp_servers]
-# keep me
-foo = { command = "cmd" }
-"#,
-    )
-    .expect("seed");
-
-    let mut servers = BTreeMap::new();
-    servers.insert(
-        "foo".to_string(),
-        McpServerConfig {
-            auth: Default::default(),
-            transport: McpServerTransportConfig::Stdio {
-                command: "cmd".to_string(),
-                args: Vec::new(),
-                env: None,
-                env_vars: Vec::new(),
-                cwd: None,
-            },
-            environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
-            enabled: true,
-            required: false,
-            startup_readiness: Default::default(),
-            supports_parallel_tool_calls: false,
-            tool_input_schema_max_bytes: None,
-            omit_tools_from: None,
-            disabled_reason: None,
-            startup_timeout_sec: None,
-            tool_timeout_sec: None,
-            default_tools_approval_mode: None,
-            enabled_tools: None,
-            disabled_tools: None,
-            scopes: None,
-            oauth: None,
-            oauth_resource: None,
-            tools: HashMap::new(),
-        },
-    );
-
-    apply_blocking(codex_home, &[ConfigEdit::ReplaceMcpServers(servers)]).expect("persist");
-
-    let contents = std::fs::read_to_string(codex_home.join(CONFIG_TOML_FILE)).expect("read config");
-    let expected = r#"[mcp_servers]
-# keep me
-foo = { command = "cmd" }
-"#;
-    assert_eq!(contents, expected);
-}
-
-#[test]
-fn blocking_replace_mcp_servers_preserves_inline_comment_suffix() {
-    let tmp = tempdir().expect("tmpdir");
-    let codex_home = tmp.path();
-    std::fs::write(
-        codex_home.join(CONFIG_TOML_FILE),
-        r#"[mcp_servers]
-foo = { command = "cmd" } # keep me
-"#,
-    )
-    .expect("seed");
-
-    let mut servers = BTreeMap::new();
-    servers.insert(
-        "foo".to_string(),
-        McpServerConfig {
-            auth: Default::default(),
-            transport: McpServerTransportConfig::Stdio {
-                command: "cmd".to_string(),
-                args: Vec::new(),
-                env: None,
-                env_vars: Vec::new(),
-                cwd: None,
-            },
-            environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
-            enabled: false,
-            required: false,
-            startup_readiness: Default::default(),
-            supports_parallel_tool_calls: false,
-            tool_input_schema_max_bytes: None,
-            omit_tools_from: None,
-            disabled_reason: None,
-            startup_timeout_sec: None,
-            tool_timeout_sec: None,
-            default_tools_approval_mode: None,
-            enabled_tools: None,
-            disabled_tools: None,
-            scopes: None,
-            oauth: None,
-            oauth_resource: None,
-            tools: HashMap::new(),
-        },
-    );
-
-    apply_blocking(codex_home, &[ConfigEdit::ReplaceMcpServers(servers)]).expect("persist");
-
-    let contents = std::fs::read_to_string(codex_home.join(CONFIG_TOML_FILE)).expect("read config");
-    let expected = r#"[mcp_servers]
-foo = { command = "cmd" , enabled = false } # keep me
-"#;
-    assert_eq!(contents, expected);
-}
-
-#[test]
-fn blocking_replace_mcp_servers_preserves_inline_comment_after_removing_keys() {
-    let tmp = tempdir().expect("tmpdir");
-    let codex_home = tmp.path();
-    std::fs::write(
-        codex_home.join(CONFIG_TOML_FILE),
-        r#"[mcp_servers]
-foo = { command = "cmd", args = ["--flag"] } # keep me
-"#,
-    )
-    .expect("seed");
-
-    let mut servers = BTreeMap::new();
-    servers.insert(
-        "foo".to_string(),
-        McpServerConfig {
-            auth: Default::default(),
-            transport: McpServerTransportConfig::Stdio {
-                command: "cmd".to_string(),
-                args: Vec::new(),
-                env: None,
-                env_vars: Vec::new(),
-                cwd: None,
-            },
-            environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
-            enabled: true,
-            required: false,
-            startup_readiness: Default::default(),
-            supports_parallel_tool_calls: false,
-            tool_input_schema_max_bytes: None,
-            omit_tools_from: None,
-            disabled_reason: None,
-            startup_timeout_sec: None,
-            tool_timeout_sec: None,
-            default_tools_approval_mode: None,
-            enabled_tools: None,
-            disabled_tools: None,
-            scopes: None,
-            oauth: None,
-            oauth_resource: None,
-            tools: HashMap::new(),
-        },
-    );
-
-    apply_blocking(codex_home, &[ConfigEdit::ReplaceMcpServers(servers)]).expect("persist");
-
-    let contents = std::fs::read_to_string(codex_home.join(CONFIG_TOML_FILE)).expect("read config");
-    let expected = r#"[mcp_servers]
-foo = { command = "cmd"} # keep me
-"#;
-    assert_eq!(contents, expected);
-}
-
-#[test]
-fn blocking_replace_mcp_servers_preserves_inline_comment_prefix_on_update() {
-    let tmp = tempdir().expect("tmpdir");
-    let codex_home = tmp.path();
-    std::fs::write(
-        codex_home.join(CONFIG_TOML_FILE),
-        r#"[mcp_servers]
-# keep me
-foo = { command = "cmd" }
-"#,
-    )
-    .expect("seed");
-
-    let mut servers = BTreeMap::new();
-    servers.insert(
-        "foo".to_string(),
-        McpServerConfig {
-            auth: Default::default(),
-            transport: McpServerTransportConfig::Stdio {
-                command: "cmd".to_string(),
-                args: Vec::new(),
-                env: None,
-                env_vars: Vec::new(),
-                cwd: None,
-            },
-            environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
-            enabled: false,
-            required: false,
-            startup_readiness: Default::default(),
-            supports_parallel_tool_calls: false,
-            tool_input_schema_max_bytes: None,
-            omit_tools_from: None,
-            disabled_reason: None,
-            startup_timeout_sec: None,
-            tool_timeout_sec: None,
-            default_tools_approval_mode: None,
-            enabled_tools: None,
-            disabled_tools: None,
-            scopes: None,
-            oauth: None,
-            oauth_resource: None,
-            tools: HashMap::new(),
-        },
-    );
-
-    apply_blocking(codex_home, &[ConfigEdit::ReplaceMcpServers(servers)]).expect("persist");
-
-    let contents = std::fs::read_to_string(codex_home.join(CONFIG_TOML_FILE)).expect("read config");
-    let expected = r#"[mcp_servers]
-# keep me
-foo = { command = "cmd" , enabled = false }
-"#;
-    assert_eq!(contents, expected);
-}
-
-#[test]
 fn blocking_clear_path_noop_when_missing() {
     let tmp = tempdir().expect("tmpdir");
     let codex_home = tmp.path();
@@ -1712,22 +1260,245 @@ fn blocking_builder_set_realtime_voice_persists_and_clears() {
     assert_eq!(realtime.get("voice"), None);
 }
 
+#[tokio::test]
+async fn set_model_updates_defaults() -> anyhow::Result<()> {
+    let codex_home = TempDir::new()?;
+
+    ConfigEditsBuilder::new(codex_home.path())
+        .set_model(Some("gpt-5.4"), Some(ReasoningEffort::High))
+        .apply()
+        .await?;
+
+    let serialized = tokio::fs::read_to_string(codex_home.path().join(CONFIG_TOML_FILE)).await?;
+    let parsed: ConfigToml = toml::from_str(&serialized)?;
+
+    assert_eq!(parsed.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(parsed.model_reasoning_effort, Some(ReasoningEffort::High));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn for_config_writes_selected_user_config_file() -> anyhow::Result<()> {
+    let codex_home = TempDir::new()?;
+    let base_config = codex_home.path().join(CONFIG_TOML_FILE);
+    let selected_config = codex_home.path().join("work.config.toml");
+    tokio::fs::write(&base_config, r#"model_provider = "openai""#).await?;
+    tokio::fs::write(&selected_config, r#"model = "gpt-old""#).await?;
+
+    let config = ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(codex_home.path().to_path_buf())
+        .loader_overrides(LoaderOverrides {
+            user_config_path: Some(selected_config.abs()),
+            user_config_profile: Some("work".parse().expect("profile-v2 name")),
+            ..LoaderOverrides::without_managed_config_for_tests()
+        })
+        .build()
+        .await?;
+
+    ConfigEditsBuilder::for_config(&config)
+        .set_model(Some("gpt-new"), Some(ReasoningEffort::High))
+        .apply()
+        .await?;
+
+    let selected_serialized = tokio::fs::read_to_string(&selected_config).await?;
+    let selected: ConfigToml = toml::from_str(&selected_serialized)?;
+    assert_eq!(selected.model.as_deref(), Some("gpt-new"));
+    assert_eq!(selected.model_reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(
+        tokio::fs::read_to_string(&base_config).await?,
+        r#"model_provider = "openai""#
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_model_overwrites_existing_model() -> anyhow::Result<()> {
+    let codex_home = TempDir::new()?;
+    let config_path = codex_home.path().join(CONFIG_TOML_FILE);
+
+    tokio::fs::write(
+        &config_path,
+        r#"
+model = "gpt-5.4"
+model_reasoning_effort = "medium"
+
+[profiles.dev]
+model = "gpt-4.1"
+"#,
+    )
+    .await?;
+
+    ConfigEditsBuilder::new(codex_home.path())
+        .set_model(Some("o4-mini"), Some(ReasoningEffort::High))
+        .apply()
+        .await?;
+
+    let serialized = tokio::fs::read_to_string(config_path).await?;
+    let parsed: ConfigToml = toml::from_str(&serialized)?;
+
+    assert_eq!(parsed.model.as_deref(), Some("o4-mini"));
+    assert_eq!(parsed.model_reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(
+        parsed
+            .profiles
+            .get("dev")
+            .and_then(|profile| profile.model.as_deref()),
+        Some("gpt-4.1"),
+    );
+
+    Ok(())
+}
+
 #[test]
-fn replace_mcp_servers_blocking_clears_table_when_empty() {
-    let tmp = tempdir().expect("tmpdir");
-    let codex_home = tmp.path();
-    std::fs::write(
-        codex_home.join(CONFIG_TOML_FILE),
-        "[mcp_servers]\nfoo = { command = \"cmd\" }\n",
-    )
-    .expect("seed");
+fn test_set_project_trusted_writes_explicit_tables() -> anyhow::Result<()> {
+    let project_dir = Path::new("/some/path");
+    let mut doc = DocumentMut::new();
 
-    apply_blocking(
-        codex_home,
-        &[ConfigEdit::ReplaceMcpServers(BTreeMap::new())],
-    )
-    .expect("persist");
+    set_project_trust_level_inner(&mut doc, project_dir, TrustLevel::Trusted)?;
 
-    let contents = std::fs::read_to_string(codex_home.join(CONFIG_TOML_FILE)).expect("read config");
-    assert!(!contents.contains("mcp_servers"));
+    let contents = doc.to_string();
+
+    let raw_path = project_dir.to_string_lossy();
+    let path_str = if raw_path.contains('\\') {
+        format!("'{raw_path}'")
+    } else {
+        format!("\"{raw_path}\"")
+    };
+    let expected = format!(
+        r#"[projects.{path_str}]
+trust_level = "trusted"
+"#
+    );
+    assert_eq!(contents, expected);
+
+    Ok(())
+}
+
+#[test]
+fn test_set_project_trusted_converts_inline_to_explicit() -> anyhow::Result<()> {
+    let project_dir = Path::new("/some/path");
+
+    // Seed config.toml with an inline project entry under [projects]
+    let raw_path = project_dir.to_string_lossy();
+    let path_str = if raw_path.contains('\\') {
+        format!("'{raw_path}'")
+    } else {
+        format!("\"{raw_path}\"")
+    };
+    // Use a quoted key so backslashes don't require escaping on Windows
+    let initial = format!(
+        r#"[projects]
+{path_str} = {{ trust_level = "untrusted" }}
+"#
+    );
+    let mut doc = initial.parse::<DocumentMut>()?;
+
+    // Run the function; it should convert to explicit tables and set trusted
+    set_project_trust_level_inner(&mut doc, project_dir, TrustLevel::Trusted)?;
+
+    let contents = doc.to_string();
+
+    // Assert exact output after conversion to explicit table
+    let expected = format!(
+        r#"[projects]
+
+[projects.{path_str}]
+trust_level = "trusted"
+"#
+    );
+    assert_eq!(contents, expected);
+
+    Ok(())
+}
+
+#[test]
+fn test_set_project_trusted_migrates_top_level_inline_projects_preserving_entries()
+-> anyhow::Result<()> {
+    let initial = r#"toplevel = "baz"
+projects = { "/Users/mbolin/code/codex4" = { trust_level = "trusted", foo = "bar" } , "/Users/mbolin/code/codex3" = { trust_level = "trusted" } }
+model = "foo""#;
+    let mut doc = initial.parse::<DocumentMut>()?;
+
+    // Approve a new directory
+    let new_project = Path::new("/Users/mbolin/code/codex2");
+    set_project_trust_level_inner(&mut doc, new_project, TrustLevel::Trusted)?;
+
+    let contents = doc.to_string();
+
+    // Since we created the [projects] table as part of migration, it is kept implicit.
+    // Expect explicit per-project tables, preserving prior entries and appending the new one.
+    let new_project_key = project_trust_key(new_project);
+    let expected = format!(
+        r#"toplevel = "baz"
+model = "foo"
+
+[projects."/Users/mbolin/code/codex4"]
+trust_level = "trusted"
+foo = "bar"
+
+[projects."/Users/mbolin/code/codex3"]
+trust_level = "trusted"
+
+[projects."{new_project_key}"]
+trust_level = "trusted"
+"#
+    );
+    assert_eq!(contents, expected);
+
+    Ok(())
+}
+
+#[test]
+fn test_set_default_oss_provider() -> std::io::Result<()> {
+    let temp_dir = TempDir::new()?;
+    let codex_home = temp_dir.path();
+    let config_path = codex_home.join(CONFIG_TOML_FILE);
+
+    // Test setting valid provider on empty config
+    set_default_oss_provider(codex_home, OLLAMA_OSS_PROVIDER_ID)?;
+    let content = std::fs::read_to_string(&config_path)?;
+    assert!(content.contains("oss_provider = \"ollama\""));
+
+    // Test updating existing config
+    std::fs::write(&config_path, "model = \"gpt-4\"\n")?;
+    set_default_oss_provider(codex_home, LMSTUDIO_OSS_PROVIDER_ID)?;
+    let content = std::fs::read_to_string(&config_path)?;
+    assert!(content.contains("oss_provider = \"lmstudio\""));
+    assert!(content.contains("model = \"gpt-4\""));
+
+    // Test overwriting existing oss_provider
+    set_default_oss_provider(codex_home, OLLAMA_OSS_PROVIDER_ID)?;
+    let content = std::fs::read_to_string(&config_path)?;
+    assert!(content.contains("oss_provider = \"ollama\""));
+    assert!(!content.contains("oss_provider = \"lmstudio\""));
+
+    // Test invalid provider
+    let result = set_default_oss_provider(codex_home, "invalid_provider");
+    assert!(result.is_err());
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("Invalid OSS provider"));
+    assert!(error.to_string().contains("invalid_provider"));
+
+    Ok(())
+}
+
+#[test]
+fn test_set_default_oss_provider_rejects_legacy_ollama_chat_provider() -> std::io::Result<()> {
+    let temp_dir = TempDir::new()?;
+    let codex_home = temp_dir.path();
+
+    let result = set_default_oss_provider(codex_home, LEGACY_OLLAMA_CHAT_PROVIDER_ID);
+    assert!(result.is_err());
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        error
+            .to_string()
+            .contains(OLLAMA_CHAT_PROVIDER_REMOVED_ERROR)
+    );
+
+    Ok(())
 }

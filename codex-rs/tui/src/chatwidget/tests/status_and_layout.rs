@@ -4970,7 +4970,7 @@ async fn session_configured_clears_goal_status_footer() {
         read_only_history: false,
         thread_settings_confirmed: true,
         confirmed_permissions: None,
-        primary_environment_cwd: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -6120,7 +6120,7 @@ async fn running_hook_does_not_displace_active_exec_cell() {
 
     assert_chatwidget_snapshot!(
         "hook_runs_while_exec_active_snapshot",
-        strip_racy_status_lines(format!(
+        normalize_working_snapshot(format!(
             "exec running:\n{exec_running}\nexec and hook running:\n{exec_and_hook_running}\nhistory after exec:\n{history_after_exec}\nhook running after exec:\n{hook_running_after_exec}\nquiet hook completed:\n{quiet_hook_completed}"
         ))
     );

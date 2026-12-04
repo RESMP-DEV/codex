@@ -2066,6 +2066,7 @@ dependencies = [
  "codex-model-provider",
  "codex-model-provider-info",
  "codex-plugin",
+ "codex-plugin-archive-verification",
  "codex-protocol",
  "codex-runtime-agent-instance",
  "codex-state",
@@ -4756,6 +4757,7 @@ dependencies = [
  "codex-http-client",
  "codex-login",
  "codex-otel",
+ "codex-utils-cargo-bin",
  "codex-utils-path-uri",
  "hex",
  "http 1.4.0",
@@ -12945,7 +12947,7 @@ dependencies = [
  "once_cell",
  "socket2 0.6.3",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12958,7 +12960,7 @@ dependencies = [
  "libc",
  "log",
  "socket2 0.6.3",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

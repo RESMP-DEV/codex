@@ -1673,7 +1673,8 @@ fn inherited_thread_permissions(
     // Only explicit approval choices should override the source thread.
     let mut explicit_approval_policy = overrides.approval_policy.is_some();
     let mut explicit_reviewer = overrides.approvals_reviewer.is_some();
-    let mut explicit_permissions = overrides.sandbox_mode.is_some();
+    let mut explicit_permissions =
+        overrides.sandbox_mode.is_some() || overrides.default_permissions.is_some();
     let mut runtime_workspace_roots = None;
     for layer in config
         .config_layer_stack
@@ -1710,20 +1711,27 @@ fn inherited_thread_permissions(
     // must validate the original selector with the saved approval policy. Sending
     // the fallback would hide a disallowed full-access request paired with Never.
     if explicit_permissions && sandbox == Some(codex_app_server_protocol::SandboxMode::ReadOnly) {
-        let layers = &config.config_layer_stack;
-        let toml = codex_core::config::deserialize_config_toml_with_base(
-            layers.effective_config(),
-            config.codex_home.as_path(),
-        )?;
-        match codex_config::resolve_permission_config(layers, &toml, overrides.sandbox_mode) {
-            Some(codex_config::PermissionConfig::Legacy { mode, .. }) => {
-                sandbox = Some(mode.into())
+        if let Some(id) = overrides.default_permissions.as_deref() {
+            // A named profile is the explicit selector; do not let the managed
+            // downgrade resolve it back to the thread's legacy sandbox mode.
+            permissions = Some(id.to_owned());
+            sandbox = None;
+        } else {
+            let layers = &config.config_layer_stack;
+            let toml = codex_core::config::deserialize_config_toml_with_base(
+                layers.effective_config(),
+                config.codex_home.as_path(),
+            )?;
+            match codex_config::resolve_permission_config(layers, &toml, overrides.sandbox_mode) {
+                Some(codex_config::PermissionConfig::Legacy { mode, .. }) => {
+                    sandbox = Some(mode.into())
+                }
+                Some(codex_config::PermissionConfig::Named { id }) => {
+                    permissions = Some(id.to_owned());
+                    sandbox = None;
+                }
+                None => {}
             }
-            Some(codex_config::PermissionConfig::Named { id }) => {
-                permissions = Some(id.to_owned());
-                sandbox = None;
-            }
-            None => {}
         }
     }
     Ok(InheritedThreadPermissions {

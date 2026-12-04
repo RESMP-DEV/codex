@@ -7,28 +7,7 @@ use codex_app_server_client::RemoteAppServerConnectArgs;
 use codex_app_server_client::RemoteAppServerEndpoint;
 
 pub(super) async fn run(cli: Cli, endpoint: RemoteAppServerEndpoint) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !cli.trust
-            && !cli.ignore_user_config
-            && !cli.ignore_rules
-            && !cli.strict_config
-            && !cli.ephemeral
-            && cli.thread_source.is_none()
-            && cli.cyber_access_program.is_none()
-            && cli.output_schema.is_none()
-            && cli.images.is_empty()
-            && !cli.oss
-            && cli.oss_provider.is_none()
-            && cli.config_profile_v2.is_none()
-            && cli.sandbox_mode.is_none()
-            && !cli.auto_review
-            && !cli.dangerously_bypass_approvals_and_sandbox
-            && !cli.bypass_hook_trust
-            && cli.cwd.is_none()
-            && !cli.worktree
-            && cli.add_dir.is_empty(),
-        "--remote supports prompt, resume by UUID, model, reasoning effort, and output options; configure other agent settings on the server"
-    );
+    ensure_supported_flags(&cli)?;
     let mut model = None;
     let mut effort = None;
     for (key, value) in cli
@@ -185,4 +164,35 @@ pub(super) async fn run(cli: Cli, endpoint: RemoteAppServerEndpoint) -> anyhow::
         interrupt_rx,
     )
     .await
+}
+
+/// Reject flags a remote server cannot honor, before any connection is made.
+///
+/// A permission profile is a local sandbox policy; silently dropping it would
+/// run the turn with the server's inherited permissions instead.
+pub(super) fn ensure_supported_flags(cli: &Cli) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !cli.trust
+            && !cli.ignore_user_config
+            && !cli.ignore_rules
+            && !cli.strict_config
+            && !cli.ephemeral
+            && cli.thread_source.is_none()
+            && cli.cyber_access_program.is_none()
+            && cli.output_schema.is_none()
+            && cli.images.is_empty()
+            && !cli.oss
+            && cli.oss_provider.is_none()
+            && cli.config_profile_v2.is_none()
+            && cli.sandbox_mode.is_none()
+            && cli.permission_profile.is_none()
+            && !cli.auto_review
+            && !cli.dangerously_bypass_approvals_and_sandbox
+            && !cli.bypass_hook_trust
+            && cli.cwd.is_none()
+            && !cli.worktree
+            && cli.add_dir.is_empty(),
+        "--remote supports prompt, resume by UUID, model, reasoning effort, and output options; configure other agent settings on the server"
+    );
+    Ok(())
 }

@@ -185,3 +185,26 @@ fn worktree_flag_is_accepted_before_fork_subcommand() {
     assert!(cli.worktree);
     assert!(matches!(cli.command, Some(Command::Fork(_))));
 }
+
+#[test]
+fn remote_rejects_a_permission_profile_instead_of_dropping_it() {
+    let cli = Cli::parse_from([
+        "codex-exec",
+        "--remote",
+        "ws://127.0.0.1:1",
+        "--permission-profile",
+        "team-task",
+        "hello",
+    ]);
+
+    let error = crate::remote::ensure_supported_flags(&cli)
+        .expect_err("--remote must reject a permission profile it cannot honor");
+    assert!(error.to_string().contains("--remote supports"));
+}
+
+#[test]
+fn remote_accepts_a_turn_without_a_permission_profile() {
+    let cli = Cli::parse_from(["codex-exec", "--remote", "ws://127.0.0.1:1", "hello"]);
+
+    assert!(crate::remote::ensure_supported_flags(&cli).is_ok());
+}

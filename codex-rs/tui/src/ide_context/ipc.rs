@@ -25,9 +25,15 @@ pub(crate) enum IdeContextEndpoint {
 
 impl IdeContextEndpoint {
     pub(crate) fn from_environment() -> Self {
-        match std::env::var_os("CODEX_TUI_IDE_CONTEXT_SOCKET") {
-            Some(path) => Self::Explicit(PathBuf::from(path)),
-            None => Self::Discover,
+        Self::from_env_value(std::env::var_os("CODEX_TUI_IDE_CONTEXT_SOCKET"))
+    }
+
+    fn from_env_value(value: Option<std::ffi::OsString>) -> Self {
+        match value {
+            // An empty value means "unset" in Unix convention; treating it as an
+            // explicit empty path would fail every IDE context request.
+            Some(path) if !path.is_empty() => Self::Explicit(PathBuf::from(path)),
+            _ => Self::Discover,
         }
     }
 }

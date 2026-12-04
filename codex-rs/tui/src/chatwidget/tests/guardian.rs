@@ -320,9 +320,7 @@ async fn guardian_denied_exec_renders_warning_and_denied_request() {
 
     assert_chatwidget_snapshot!(
         "guardian_denied_exec_renders_warning_and_denied_request",
-        normalize_snapshot_paths(strip_racy_status_lines(
-            term.backend().vt100().screen().contents(),
-        ))
+        normalize_working_snapshot(term.backend().vt100().screen().contents())
     );
 }
 
@@ -464,9 +462,7 @@ async fn guardian_approved_request_permissions_clears_status_without_history() {
 
     assert_chatwidget_snapshot!(
         "guardian_approved_request_permissions_clears_status_without_history",
-        normalize_snapshot_paths(strip_racy_status_lines(
-            term.backend().vt100().screen().contents(),
-        ))
+        normalize_working_snapshot(term.backend().vt100().screen().contents())
     );
 }
 
@@ -540,9 +536,7 @@ async fn guardian_timed_out_exec_renders_warning_and_timed_out_request() {
 
     assert_chatwidget_snapshot!(
         "guardian_timed_out_exec_renders_warning_and_timed_out_request",
-        normalize_snapshot_paths(strip_racy_status_lines(
-            term.backend().vt100().screen().contents(),
-        ))
+        normalize_working_snapshot(term.backend().vt100().screen().contents())
     );
 }
 
@@ -661,9 +655,7 @@ async fn app_server_guardian_review_denied_renders_denied_request_snapshot() {
 
     assert_chatwidget_snapshot!(
         "app_server_guardian_review_denied_renders_denied_request",
-        normalize_snapshot_paths(strip_racy_status_lines(
-            term.backend().vt100().screen().contents(),
-        ))
+        normalize_working_snapshot(term.backend().vt100().screen().contents())
     );
 }
 
@@ -744,9 +736,7 @@ async fn app_server_guardian_review_timed_out_renders_timed_out_request_snapshot
 
     assert_chatwidget_snapshot!(
         "app_server_guardian_review_timed_out_renders_timed_out_request",
-        normalize_snapshot_paths(strip_racy_status_lines(
-            term.backend().vt100().screen().contents(),
-        ))
+        normalize_working_snapshot(term.backend().vt100().screen().contents())
     );
 }
 

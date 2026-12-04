@@ -8,6 +8,7 @@ use codex_app_server_protocol::SkillMetadata;
 use codex_app_server_protocol::SkillScope;
 use codex_app_server_protocol::SkillsListEntry;
 use codex_config::types::HistoryPersistence;
+use codex_utils_path_uri::PathUri;
 use core_test_support::context_snapshot;
 use core_test_support::context_snapshot::ContextSnapshotOptions;
 use core_test_support::responses;
@@ -551,7 +552,9 @@ async fn switching_to_a_cached_side_chat_clears_the_previous_providers_quota() -
     let child = ThreadId::new();
     let mut session = test_thread_session(child, app.config.cwd.to_path_buf());
     session.model_provider_id = "amazon-bedrock".into();
-    app.side_threads.insert(child, SideThreadState::new(parent));
+    app.threads
+        .side_threads
+        .insert(child, SideThreadState::new(parent));
     app.ensure_thread_channel(child)
         .store
         .lock()
@@ -1446,6 +1449,14 @@ async fn replacement_failure_keeps_current_task_and_restores_input() -> Result<(
             .map_err(std::io::Error::other)?;
             let mut settings = app.backend_settings();
             settings.config.cwd = destination_cwd.path().to_path_buf().abs();
+            let source_policy = Some(RuntimeApprovalPolicyOverride::Explicit(
+                AskForApproval::Never,
+            ));
+            let destination_policy = Some(RuntimeApprovalPolicyOverride::Explicit(
+                AskForApproval::OnRequest,
+            ));
+            app.runtime_approval_policy_override = source_policy;
+            settings.runtime.approval_policy = destination_policy;
             backends.settings.insert(destination, settings.clone());
             backends.set_preference_key(destination, "remote.work");
             let preference_path = app.local_settings.user_config_path.clone();
@@ -1462,6 +1473,11 @@ async fn replacement_failure_keeps_current_task_and_restores_input() -> Result<(
             assert!(error.contains("replacement unavailable"));
             assert_eq!(std::fs::read(&preference_path).ok(), original_preferences);
             assert_eq!(backends.displayed_owner(), source_id);
+            assert_eq!(app.runtime_approval_policy_override, source_policy);
+            assert_eq!(
+                recorded_params(&requests, "thread/start").last().unwrap()["approvalPolicy"],
+                "on-request"
+            );
             assert_eq!(app.config, original_config);
             assert_eq!(app.active_thread_id, Some(current));
             assert!(app.active_thread_rx().is_some());
@@ -1488,7 +1504,14 @@ async fn replacement_failure_keeps_current_task_and_restores_input() -> Result<(
             .await
             .expect("retry switching to the trusted destination");
             assert_eq!(backends.displayed_owner(), retry_id);
-            assert_eq!(recorded_params(&retry_requests, "thread/start").len(), 1);
+            assert_eq!(
+                backends.settings[&source_id].runtime.approval_policy,
+                source_policy
+            );
+            assert_eq!(app.runtime_approval_policy_override, destination_policy);
+            let starts = recorded_params(&retry_requests, "thread/start");
+            assert_eq!(starts.len(), 1);
+            assert_eq!(starts[0]["approvalPolicy"], "on-request");
             assert_eq!(
                 recorded_params(&retry_requests, "hooks/list")[0]["cwds"],
                 serde_json::json!([destination_cwd.path()])
@@ -1676,7 +1699,8 @@ async fn resumed_backend_handoff_detaches_through_the_source_connection() -> Res
         .await?;
     app.backend_registry
         .register_started(destination_id, &resumed)?;
-    app.agents_overview
+    app.threads
+        .overview
         .threads
         .insert(resumed_id, Some(task.clone()));
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -1711,7 +1735,8 @@ async fn resumed_backend_handoff_detaches_through_the_source_connection() -> Res
         approval,
         &destination.request_handle(),
     );
-    app.agents_overview
+    app.threads
+        .overview
         .dispatched_requests
         .insert(resumed_id, vec![buffered]);
     let mut backends = BackendSessions::from_initial(source, vec![destination]);
@@ -1730,10 +1755,35 @@ async fn resumed_backend_handoff_detaches_through_the_source_connection() -> Res
     backends
         .parked_inputs_mut(destination_slot)
         .insert(resumed_id, stale_input);
+    let source_id = backends.displayed_owner();
+    app.app_server_backend_id = Some(source_id);
+    let source_cwd = tempdir()?;
+    app.runtime_working_directory_override = Some(source_cwd.path().to_path_buf());
+    app.runtime_approval_policy_override = Some(RuntimeApprovalPolicyOverride::Explicit(
+        AskForApproval::Never,
+    ));
+    app.runtime_approvals_reviewer_override = Some(ApprovalsReviewer::AutoReview);
+    app.runtime_permission_profile_override =
+        Some(RuntimePermissionProfileOverride::from_config(&app.config));
 
     app.resume_backend_session(&mut tui, &mut backends, target)
         .await?;
 
+    let resumes = recorded_params(&destination_requests, "thread/resume");
+    assert_eq!(resumes.len(), 1);
+    assert_ne!(resumes[0]["cwd"], serde_json::json!(source_cwd.path()));
+    assert!(resumes[0]["approvalPolicy"].is_null());
+    assert!(resumes[0]["approvalsReviewer"].is_null());
+    assert!(resumes[0]["permissions"].is_null());
+    assert!(resumes[0]["sandbox"].is_null());
+    assert_eq!(
+        backends.settings[&source_id]
+            .runtime
+            .working_directory
+            .as_deref(),
+        Some(source_cwd.path())
+    );
+    assert_eq!(app.runtime_working_directory_override, None);
     assert!(app.finish_docked_task_opening(&tui, resumed_id));
     assert!(app.startup_protected_input_boundary);
     while let Ok(event) = app.active_thread_rx_mut().unwrap().try_recv() {
@@ -1837,7 +1887,7 @@ async fn same_backend_reopen_recovers_history_for_a_stale_blank() -> Result<()> 
     let thread_id = blank.session.thread_id;
     app.backend_registry
         .register_started(server.backend_id(), &blank)?;
-    app.agents_overview.blank_sessions.insert(thread_id, blank);
+    app.threads.overview.blank_sessions.insert(thread_id, blank);
 
     // Returning to the backend through another task leaves this cached blank untouched.
     let other = server.start_thread(&app.config).await?;
@@ -1851,7 +1901,7 @@ async fn same_backend_reopen_recovers_history_for_a_stale_blank() -> Result<()> 
     // The helper consumes the turn notifications without delivering them to App.
     let prompt = "Sent while the backend was parked";
     side_chat_policy_tests::ask(&mut server, &model, thread_id, prompt).await?;
-    assert!(app.agents_overview.blank_sessions.contains_key(&thread_id));
+    assert!(app.threads.overview.blank_sessions.contains_key(&thread_id));
     let mut expected_mode = app.chat_widget.effective_collaboration_mode();
     app.chat_widget.set_model("stale-model");
     app.chat_widget.apply_external_edit("saved draft".into());
@@ -1885,7 +1935,7 @@ async fn same_backend_reopen_recovers_history_for_a_stale_blank() -> Result<()> 
         app.chat_widget.effective_collaboration_mode(),
         expected_mode
     );
-    assert!(!app.agents_overview.blank_sessions.contains_key(&thread_id));
+    assert!(!app.threads.overview.blank_sessions.contains_key(&thread_id));
     server.shutdown().await?;
     Ok(())
 }
@@ -1896,6 +1946,12 @@ async fn check_retained_draft_handoff(
     retained_blank: bool,
 ) -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let model = responses::start_mock_server().await;
+    responses::mount_sse_once(&model, responses::sse_completed("ok")).await;
+    app_test_support::MockResponsesConfig::new(&model.uri()).write(&app.config.codex_home)?;
+    app.config = app
+        .rebuild_config_for_cwd(app.config.cwd.to_path_buf())
+        .await?;
     let source = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let (mut destination, requests, proxy) = start_recording_app_server_with_history(
         &app.config,
@@ -1951,10 +2007,10 @@ async fn check_retained_draft_handoff(
     app.backend_registry
         .register_started(destination_id, &blank)?;
     if retained_blank {
-        app.agents_overview.blank_sessions.insert(thread_id, blank);
+        app.threads.overview.blank_sessions.insert(thread_id, blank);
     }
     if !saved_history {
-        app.agents_overview.draft_cloud_environments.insert(
+        app.threads.overview.draft_cloud_environments.insert(
             thread_id,
             (
                 destination_id,
@@ -2005,6 +2061,9 @@ async fn check_retained_draft_handoff(
         .insert(thread_id, retained);
     let outgoing = backends.displayed_owner();
 
+    // Both the live blank and the loaded thread can have newer server permissions.
+    let check_permissions = history_capabilities == HistoryCapabilities::Current;
+    let mut parked_profile = PermissionProfile::workspace_write();
     if collaboration_mode.is_some() || parked_policy.is_some() {
         let destination = backends.session_at_mut(destination_slot);
         let settings = ThreadSettingsUpdateParams {
@@ -2012,10 +2071,28 @@ async fn check_retained_draft_handoff(
             collaboration_mode,
             effort: parked_policy.map(|_| ReasoningEffortConfig::High),
             approval_policy: parked_policy,
+            permissions: check_permissions.then(|| {
+                if retained_blank {
+                    ":read-only"
+                } else {
+                    ":workspace"
+                }
+                .into()
+            }),
+            approvals_reviewer: check_permissions
+                .then_some(codex_app_server_protocol::ApprovalsReviewer::User),
             ..Default::default()
         };
         assert!(destination.thread_settings_update(settings).await?);
         let update = next_thread_settings_updated(destination, thread_id).await;
+        if !retained_blank {
+            // The parked selection was made in a different workspace.
+            let parked_cwd = PathUri::from_abs_path(&app.config.cwd.join("parked"));
+            parked_profile = update
+                .thread_settings
+                .sandbox_policy
+                .permission_profile_for_cwd(&parked_cwd)?;
+        }
         if parked_policy.is_some() {
             let event = AppServerEvent::ServerNotification(Box::new(
                 ServerNotification::ThreadSettingsUpdated(update),
@@ -2038,7 +2115,19 @@ async fn check_retained_draft_handoff(
                 .pending_thread_settings = Some(stale_update);
         }
     }
-    let settings = app.backend_settings();
+    let mut settings = app.backend_settings();
+    if check_permissions {
+        settings.runtime.permission_profile = Some(RuntimePermissionProfileOverride {
+            active_permission_profile: Some(ActivePermissionProfile::new(":workspace")),
+            permission_profile: parked_profile,
+            ..RuntimePermissionProfileOverride::from_config(&settings.config)
+        });
+        if parked_policy.is_some() {
+            settings.runtime.approval_policy =
+                Some(RuntimeApprovalPolicyOverride::Explicit(initial_policy));
+            settings.runtime.approvals_reviewer = Some(ApprovalsReviewer::AutoReview);
+        }
+    }
     backends.settings.insert(destination_id, settings);
     if history_capabilities == HistoryCapabilities::LegacyOnly {
         app.app_server_target = AppServerTarget::Cloud;
@@ -2089,7 +2178,8 @@ async fn check_retained_draft_handoff(
     if !saved_history {
         let draft = app.backend_draft().expect("restored blank draft");
         assert_eq!(
-            app.agents_overview
+            app.threads
+                .overview
                 .draft_cloud_environments
                 .get(&draft)
                 .map(|(_, env)| env.name.as_str()),
@@ -2140,9 +2230,71 @@ async fn check_retained_draft_handoff(
         resume_count + usize::from(saved_history),
     );
     assert_eq!(
-        app.agents_overview.blank_sessions.contains_key(&thread_id),
+        app.threads.overview.blank_sessions.contains_key(&thread_id),
         !saved_history,
     );
+    if check_permissions {
+        let destination = backends.session_at_mut(destination_slot);
+        if !retained_blank {
+            // The loaded thread confirmed the explicit choice. Now deliver a
+            // conflicting update that reached the TUI only after activation.
+            let config = app.chat_widget.config_ref();
+            assert_eq!(
+                config.permissions.active_permission_profile(),
+                Some(ActivePermissionProfile::new(":workspace"))
+            );
+            assert_eq!(
+                app.backend_settings().runtime.permission_profile,
+                Some(RuntimePermissionProfileOverride::from_config(config))
+            );
+            assert!(
+                destination
+                    .thread_settings_update(ThreadSettingsUpdateParams {
+                        thread_id: thread_id.to_string(),
+                        permissions: Some(":read-only".into()),
+                        ..Default::default()
+                    })
+                    .await?
+            );
+            let update = next_thread_settings_updated(destination, thread_id).await;
+            app.enqueue_thread_notification(
+                thread_id,
+                ServerNotification::ThreadSettingsUpdated(update),
+            )
+            .await?;
+        }
+        let widget = app.chat_widget.config_ref();
+        assert_eq!(
+            widget.permissions.active_permission_profile(),
+            Some(ActivePermissionProfile::new(":read-only"))
+        );
+        let saved = app.backend_settings();
+        assert_eq!(saved.runtime.approval_policy, None);
+        assert_eq!(saved.runtime.approvals_reviewer, None);
+        assert_eq!(saved.runtime.permission_profile, None);
+        assert_eq!(
+            saved.config.permissions.active_permission_profile(),
+            widget.permissions.active_permission_profile()
+        );
+        if saved_history {
+            let resumes = recorded_params(&requests, "thread/resume");
+            assert_eq!(resumes.last().unwrap()["permissions"], ":workspace");
+        }
+        let op = app
+            .chat_widget
+            .submit_user_message_as_plain_user_turn("Hello".into())
+            .expect("first turn after switching back");
+        app.submit_thread_op(destination, thread_id, op).await?;
+        let turns = recorded_params(&requests, "turn/start");
+        let turn = turns.last().expect("turn/start");
+        assert!(turn["permissions"].is_null());
+        assert!(turn["sandboxPolicy"].is_null());
+        assert_eq!(
+            turn["approvalPolicy"],
+            serde_json::to_value(parked_policy.unwrap_or(initial_policy))?
+        );
+        assert!(turn["approvalsReviewer"].is_null());
+    }
     backends.shutdown().await?;
     proxy.await??;
     Ok(())

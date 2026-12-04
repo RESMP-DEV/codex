@@ -60,9 +60,24 @@ pub(crate) enum ThreadToolTransport {
 /// Bridge sessions survive interactive pauses; rmcp's 300s default keep-alive
 /// reaps them mid-session, after which the daemon's turn-end hooks fail their
 /// session deletes and thread tool calls hit a dead bridge until the client
-/// re-initializes. 30 minutes still reaps truly abandoned sessions, and the
-/// bridge dies with the TUI process regardless, so nothing leaks long-term.
-const BRIDGE_SESSION_KEEP_ALIVE: Duration = Duration::from_secs(30 * 60);
+/// re-initializes.
+///
+/// `None` disables the idle reaper for this bridge. rmcp 3.6.0 supports it:
+/// `SessionConfig::keep_alive` is an `Option<Duration>`, and the session worker
+/// maps `None` to `Duration::MAX`; tokio's `sleep` saturates that overflow to
+/// `Instant::far_future()` instead of panicking. The bridge is loopback-only,
+/// bearer-token gated, and torn down with the TUI process, so rmcp's stated
+/// reason for keeping the reaper (zombie sessions on long-running servers
+/// behind proxies) does not apply, while any finite keep-alive could still
+/// reap a live session after a long pause, which is exactly the failure this
+/// override prevents.
+const BRIDGE_SESSION_KEEP_ALIVE: Option<Duration> = None;
+
+fn bridge_session_manager() -> LocalSessionManager {
+    let mut session_manager = LocalSessionManager::default();
+    session_manager.session_config.keep_alive = BRIDGE_SESSION_KEEP_ALIVE;
+    session_manager
+}
 
 impl ThreadToolTransport {
     /// Never shadow an existing server when adding the client-owned task tools.
@@ -167,11 +182,9 @@ impl DynamicToolMcpServer {
             sidebar_backend,
             sidebar_pending_slots: Arc::new(Semaphore::new(open_in_codex::MAX_PENDING_DOCUMENTS)),
         };
-        let mut session_manager = LocalSessionManager::default();
-        session_manager.session_config.keep_alive = Some(BRIDGE_SESSION_KEEP_ALIVE);
         let service = StreamableHttpService::new(
             move || Ok(handler.clone()),
-            Arc::new(session_manager),
+            Arc::new(bridge_session_manager()),
             StreamableHttpServerConfig::default(),
         );
         let router =
@@ -391,5 +404,27 @@ impl ServerHandler for DynamicToolMcpHandler {
             CallToolResult::error(content)
         }
         .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_session_manager_disables_idle_reaping() {
+        let manager = bridge_session_manager();
+        assert!(manager.session_config.keep_alive.is_none());
+    }
+
+    #[test]
+    fn bridge_keep_alive_overrides_the_finite_rmcp_default() {
+        // rmcp 3.6.0 defaults to a 300s idle reaper, which reaps live bridge
+        // sessions during interactive pauses; the bridge disables it.
+        assert_eq!(
+            LocalSessionManager::default().session_config.keep_alive,
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(BRIDGE_SESSION_KEEP_ALIVE, None);
     }
 }

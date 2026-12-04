@@ -12,7 +12,7 @@ symlink. Rollback = flip `current` back (scripts/smoke_test_codex.sh does this
 automatically on smoke failure).
 
 Layout:
-  <lib-root>/packages/<yyyymmdd-HHMM>-<gitsha>[-dirty]/   snapshot package dirs
+  <lib-root>/packages/<yyyymmdd-HHMMSS>-<gitsha>[-dirty][-NNN]/   snapshot package dirs
   <lib-root>/current                        -> packages/<newest snapshot>
   <lib-root>/previous-good                  -> packages/<last smoke-verified snapshot>
   ~/.local/bin/codex                        -> <lib-root>/current/bin/codex
@@ -32,6 +32,10 @@ Options:
   --refresh-daemon <mode>    Repin the app-server daemon after publishing:
                              auto (default) refresh when no interactive codex
                              client is running, always, or never.
+  --snapshot-name-only       Print the snapshot name that would be published
+                             and exit without building or changing anything.
+  --check-clients            Print detected interactive codex client command
+                             lines and exit without building or publishing.
   -h, --help                 Show this help text.
 
 Environment:
@@ -46,11 +50,21 @@ install_path="${HOME}/.local/bin/codex"
 lib_root="${CODEX_LIB_ROOT:-${HOME}/.local/lib/resmp/codex}"
 keep_snapshots="${CODEX_KEEP_SNAPSHOTS:-4}"
 refresh_daemon="${CODEX_REFRESH_DAEMON:-auto}"
+snapshot_name_only=0
+check_clients_only=0
 
 while (($# > 0)); do
   case "$1" in
     --no-build)
       do_build=0
+      shift
+      ;;
+    --snapshot-name-only)
+      snapshot_name_only=1
+      shift
+      ;;
+    --check-clients)
+      check_clients_only=1
       shift
       ;;
     --refresh-daemon)
@@ -103,11 +117,69 @@ while (($# > 0)); do
   esac
 done
 
+# --- interactive client detection ----------------------------------------------
+#
+# Match the executable name reported by `ps -o comm=`, never the command line:
+# this script's own path, a grep over `ps`, and the shell running it all have
+# "codex" in their arguments, so a command-line match reports shell artifacts
+# as clients and blocks publish. Only a process whose executable is codex can
+# hold an interactive thread in the shared app-server daemon.
+codex_tui_clients_running() {
+  local pid comm args
+  while IFS=' ' read -r pid comm; do
+    [[ -n "${pid}" && -n "${comm}" ]] || continue
+    [[ "${comm##*/}" == "codex" ]] || continue
+    args="$(ps -p "${pid}" -o args= 2> /dev/null || true)"
+    [[ -n "${args}" ]] || continue
+    # Non-interactive subcommands do not hold an interactive thread in the
+    # shared daemon. Match them as whole words so an ordinary argument cannot
+    # create a false positive.
+    case " ${args} " in
+      *" app-server "* | *" exec "* | *" mcp "* | *" mcp-server "* | *" daemon "* | *" login "* | *" logout "* | *" completion "* | *" features "* | *" debug "* | *" apply "* | *" cloud "* | *" --version "* | *" -V "* | *" -h "* | *" --help "*)
+        continue
+        ;;
+    esac
+    printf '%s\n' "${args}"
+  done < <(ps -axo pid=,comm= 2> /dev/null || true)
+}
+
+if ((check_clients_only)); then
+  clients="$(codex_tui_clients_running)"
+  if [[ -n "${clients}" ]]; then
+    printf 'interactive-clients=running\n%s\n' "${clients}"
+  else
+    printf 'interactive-clients=none\n'
+  fi
+  exit 0
+fi
+
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "${script_dir}/.." && pwd)"
 codex_rs_dir="${repo_root}/codex-rs"
 release_bin="${codex_rs_dir}/target/release/codex"
 packages_root="${lib_root}/packages"
+
+# --- choose a collision-free snapshot name -------------------------------------
+# Seconds keep same-minute publishes distinct; the zero-padded suffix covers a
+# same-second collision and remains lexicographically sortable.
+git_sha="$(git -C "${repo_root}" rev-parse --short=8 HEAD 2> /dev/null || echo nogit)"
+if [[ -n "$(git -C "${repo_root}" status --porcelain 2> /dev/null | head -1)" ]]; then
+  git_sha="${git_sha}-dirty"
+fi
+snapshot_base="$(date +%Y%m%d-%H%M%S)-${git_sha}"
+snapshot_name="${snapshot_base}"
+snapshot_dir="${packages_root}/${snapshot_name}"
+suffix=0
+while [[ -e "${snapshot_dir}" ]]; do
+  suffix=$((suffix + 1))
+  snapshot_name="$(printf '%s-%03d' "${snapshot_base}" "${suffix}")"
+  snapshot_dir="${packages_root}/${snapshot_name}"
+done
+
+if ((snapshot_name_only)); then
+  printf '%s\n' "${snapshot_name}"
+  exit 0
+fi
 
 if ((do_build)); then
   echo "Building optimized codex binary..."
@@ -125,13 +197,6 @@ fi
 mkdir -p "$(dirname "${install_path}")" "${packages_root}"
 
 # --- assemble the snapshot package ---------------------------------------------
-git_sha="$(git -C "${repo_root}" rev-parse --short=8 HEAD 2> /dev/null || echo nogit)"
-if [[ -n "$(git -C "${repo_root}" status --porcelain 2> /dev/null | head -1)" ]]; then
-  git_sha="${git_sha}-dirty"
-fi
-snapshot_name="$(date +%Y%m%d-%H%M)-${git_sha}"
-snapshot_dir="${packages_root}/${snapshot_name}"
-
 package_args=(
   --package-dir "${snapshot_dir}"
   --entrypoint-bin "${release_bin}"
@@ -241,13 +306,6 @@ echo "Release SHA: ${release_sha}"
 # restarts the daemon, which drops attached TUI/resume sessions.
 # Non-TUI commands (app-server, exec, mcp, daemon lifecycle) are excluded from
 # the client check; they do not hold interactive threads in the shared server.
-codex_tui_clients_running() {
-  # shellcheck disable=SC2009  # full command lines are needed for the exclusions below
-  ps -axo command= |
-    grep -E '(^|/)codex( |$)' |
-    grep -vE 'app-server|/exec |exec |mcp |daemon|grep' || true
-}
-
 if [[ -e "${HOME}/.codex/packages/app-server-daemon/current" ]]; then
   case "${refresh_daemon}" in
     never)

@@ -190,6 +190,29 @@ promote_previous_good() {
   fi
 }
 
+# --- assert the last message is exactly one line --------------------------------
+#
+# `grep -qxF` accepts the expected line anywhere in the file, so a multi-line
+# reply that happens to contain the token would pass. Read the file as lines
+# and require exactly one line equal to the expected reply.
+last_message_matches_expected() {
+  local expected="$1"
+  local path="$2"
+  local first=""
+  local second=""
+  local extra=0
+  local ok=0
+  {
+    if IFS= read -r first || [[ -n "${first}" ]]; then
+      ok=1
+    fi
+    if IFS= read -r second || [[ -n "${second}" ]]; then
+      extra=1
+    fi
+  } < "$path"
+  [[ "${ok}" -eq 1 && "${extra}" -eq 0 && "${first}" == "${expected}" ]]
+}
+
 # --- resolve the rollback target BEFORE the probe ------------------------------
 #
 # The rollback target is the previous-good snapshot directory promoted by the
@@ -233,7 +256,7 @@ timeout "$PROBE_TIMEOUT_SECONDS" \
 
 if [[ "$probe_rc" -ne 0 ]]; then
   log "probe FAILED (exit $probe_rc)"
-elif grep -qxF -- "$probe_expected" "$probe_last_message_path"; then
+elif last_message_matches_expected "$probe_expected" "$probe_last_message_path"; then
   log "probe PASSED (last message equals '$probe_expected')"
   log "outcome: SUCCESS — snapshot is good and stays selected"
   promote_previous_good

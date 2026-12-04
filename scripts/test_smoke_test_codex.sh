@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Regression tests for scripts/smoke_test_codex.sh.
+# Regression tests for scripts/smoke_test_codex.sh and the publish-script
+# snapshot-name and interactive-client checks.
 #
 # The smoke test must assert the assistant reply from the file written by
 # `codex exec --output-last-message`, never from merged stdout+stderr: codex
@@ -12,9 +13,14 @@ set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 smoke_script="${script_dir}/smoke_test_codex.sh"
+build_script="${script_dir}/build_and_link_codex.sh"
 
 if [[ ! -x "${smoke_script}" ]]; then
   echo "error: smoke test not found or not executable: ${smoke_script}" >&2
+  exit 1
+fi
+if [[ ! -x "${build_script}" ]]; then
+  echo "error: build script not found or not executable: ${build_script}" >&2
   exit 1
 fi
 
@@ -94,9 +100,70 @@ if [[ -n "${last_message}" ]]; then
     printf 'codex-smoke-ok\n' > "${last_message}"
   elif [[ "${STUB_LAST_MESSAGE:-}" == "custom" ]]; then
     printf 'custom-reply\n' > "${last_message}"
+  elif [[ "${STUB_LAST_MESSAGE:-}" == "multiline" ]]; then
+    printf 'codex-smoke-ok\nextra-line\n' > "${last_message}"
+  elif [[ "${STUB_LAST_MESSAGE:-}" == "multiline-no-newline" ]]; then
+    printf 'codex-smoke-ok\nextra-line' > "${last_message}"
   fi
 fi
 exit 0
+STUB
+  chmod +x "${path}"
+}
+
+make_stub_date() {
+  local path="$1"
+  cat > "${path}" << 'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$*" == "+%Y%m%d-%H%M%S" ]]; then
+  printf '20261203-120000\n'
+  exit 0
+fi
+exec /bin/date "$@"
+STUB
+  chmod +x "${path}"
+}
+
+make_stub_ps() {
+  local path="$1"
+  cat > "${path}" << 'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode="${STUB_PS_MODE:-false}"
+if [[ "$*" == "-axo pid=,comm=" ]]; then
+  case "${mode}" in
+    true)
+      printf '%s\n' \
+        "101 /Users/example/.local/bin/codex" \
+        "102 /usr/bin/grep" \
+        "103 /bin/bash"
+      ;;
+    false)
+      printf '%s\n' \
+        "201 /usr/bin/grep" \
+        "202 /bin/bash" \
+        "203 /Users/example/.local/bin/codex"
+      ;;
+    *)
+      exit 1
+      ;;
+  esac
+  exit 0
+fi
+if [[ "$1" == "-p" ]]; then
+  case "${mode}:${2:-}" in
+    true:101) printf '%s\n' "codex resume abc123" ;;
+    false:201) printf '%s\n' "grep -E codex" ;;
+    false:202) printf '%s\n' "bash scripts/build_and_link_codex.sh" ;;
+    false:203) printf '%s\n' "codex app-server daemon" ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
+exit 1
 STUB
   chmod +x "${path}"
 }
@@ -154,6 +221,32 @@ test_empty_last_message_fails_and_rolls_back() {
   fi
 }
 
+test_multiline_last_message_fails_and_rolls_back() {
+  reset_links
+  run_smoke multiline
+  assert_eq "multiline last-message: smoke exit code" 1 "${smoke_rc}"
+  assert_eq \
+    "multiline last-message: rollback target" \
+    "packages/good" \
+    "$(readlink "${lib_root}/current")"
+  if grep -q "last message does not equal" "${smoke_out}"; then
+    pass "multiline last-message: failure names the last-message assertion"
+  else
+    fail "multiline last-message: failure does not name the last-message assertion"
+    sed -n '1,80p' "${smoke_out}" >&2
+  fi
+}
+
+test_multiline_last_message_without_trailing_newline_fails() {
+  reset_links
+  run_smoke multiline-no-newline
+  assert_eq "multiline no-newline last-message: smoke exit code" 1 "${smoke_rc}"
+  assert_eq \
+    "multiline no-newline last-message: rollback target" \
+    "packages/good" \
+    "$(readlink "${lib_root}/current")"
+}
+
 test_token_last_message_passes_and_promotes() {
   reset_links
   run_smoke token
@@ -168,6 +261,101 @@ test_token_last_message_passes_and_promotes() {
     "$(readlink "${lib_root}/previous-good")"
 }
 
+test_same_minute_publishes_use_distinct_snapshots() {
+  local publish_lib_root="${tmp_root}/publish-lib"
+  local publish_packages="${publish_lib_root}/packages"
+  local stub_bin="${tmp_root}/stub-bin"
+  local name_one
+  local name_two
+
+  mkdir -p "${publish_packages}" "${stub_bin}"
+  make_stub_date "${stub_bin}/date"
+
+  name_one="$(PATH="${stub_bin}:${PATH}" \
+    "${build_script}" --snapshot-name-only --lib-root "${publish_lib_root}")"
+  mkdir -p "${publish_packages}/${name_one}"
+  name_two="$(PATH="${stub_bin}:${PATH}" \
+    "${build_script}" --snapshot-name-only --lib-root "${publish_lib_root}")"
+
+  if [[ "${name_one}" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}(-dirty)?$ ]]; then
+    pass "same-minute publish: first snapshot name is second-granular and sortable"
+  else
+    fail "same-minute publish: unexpected first snapshot name '${name_one}'"
+  fi
+  if [[ "${name_one}" != "${name_two}" ]]; then
+    pass "same-minute publish: collision produced a distinct snapshot"
+  else
+    fail "same-minute publish: second publish reused '${name_one}'"
+  fi
+  assert_eq \
+    "same-minute publish: collision suffix" \
+    "${name_one}-001" \
+    "${name_two}"
+  if [[ "$(printf '%s\n%s\n' "${name_one}" "${name_two}" | sort | head -n 1)" == "${name_one}" ]]; then
+    pass "same-minute publish: names sort chronologically"
+  else
+    fail "same-minute publish: names do not sort chronologically"
+  fi
+}
+
+test_client_detection_true_positive() {
+  local stub_bin="${tmp_root}/stub-bin"
+  local client_out="${tmp_root}/clients-true.out"
+  local client_rc=0
+
+  mkdir -p "${stub_bin}"
+  make_stub_ps "${stub_bin}/ps"
+
+  STUB_PS_MODE=true \
+    PATH="${stub_bin}:${PATH}" \
+    "${build_script}" --check-clients > "${client_out}" 2>&1 || client_rc=$?
+
+  assert_eq "client detection true: exit code" 0 "${client_rc}"
+  if grep -q '^interactive-clients=running$' "${client_out}" &&
+    grep -qxF 'codex resume abc123' "${client_out}"; then
+    pass "client detection true: live TUI client is reported"
+  else
+    fail "client detection true: live TUI client was not reported"
+    sed -n '1,40p' "${client_out}" >&2
+  fi
+  if grep -q 'grep -E codex' "${client_out}"; then
+    fail "client detection true: grep artifact leaked into client list"
+  else
+    pass "client detection true: grep artifact excluded"
+  fi
+  if grep -q 'build_and_link_codex.sh' "${client_out}"; then
+    fail "client detection true: shell artifact leaked into client list"
+  else
+    pass "client detection true: shell artifact excluded"
+  fi
+}
+
+test_client_detection_false_positive() {
+  local stub_bin="${tmp_root}/stub-bin"
+  local client_out="${tmp_root}/clients-false.out"
+  local client_rc=0
+
+  mkdir -p "${stub_bin}"
+  make_stub_ps "${stub_bin}/ps"
+
+  STUB_PS_MODE=false \
+    PATH="${stub_bin}:${PATH}" \
+    "${build_script}" --check-clients > "${client_out}" 2>&1 || client_rc=$?
+
+  assert_eq "client detection false: exit code" 0 "${client_rc}"
+  if grep -q '^interactive-clients=none$' "${client_out}"; then
+    pass "client detection false: no interactive client reported"
+  else
+    fail "client detection false: expected no interactive client"
+    sed -n '1,40p' "${client_out}" >&2
+  fi
+  if grep -q 'app-server' "${client_out}"; then
+    fail "client detection false: app-server process reported as interactive"
+  else
+    pass "client detection false: app-server process excluded"
+  fi
+}
+
 test_custom_probe_with_expect_passes() {
   reset_links
   run_smoke custom --probe 'Reply with exactly: custom-reply' --expect 'custom-reply'
@@ -179,8 +367,13 @@ test_custom_probe_with_expect_passes() {
 }
 
 test_empty_last_message_fails_and_rolls_back
+test_multiline_last_message_fails_and_rolls_back
+test_multiline_last_message_without_trailing_newline_fails
 test_token_last_message_passes_and_promotes
 test_custom_probe_with_expect_passes
+test_same_minute_publishes_use_distinct_snapshots
+test_client_detection_true_positive
+test_client_detection_false_positive
 
 if ((failures > 0)); then
   printf '%s test(s) failed\n' "${failures}" >&2

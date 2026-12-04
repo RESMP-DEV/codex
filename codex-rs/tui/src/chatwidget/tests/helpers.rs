@@ -275,6 +275,8 @@ pub(super) async fn make_chatwidget_manual_with_auth(
         status_line_invalid_items_warned: Arc::new(AtomicBool::new(false)),
         terminal_title_invalid_items_warned: Arc::new(AtomicBool::new(false)),
         session_telemetry,
+        ide_context_endpoint: crate::ide_context::IdeContextEndpoint::Discover,
+        ide_context_enabled: None,
     };
     let mut widget = ChatWidget::new_with_op_target(common, super::CodexOpTarget::Direct(op_tx));
     widget.test_codex_home = Some(codex_home);

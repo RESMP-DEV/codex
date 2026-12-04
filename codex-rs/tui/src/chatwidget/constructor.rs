@@ -34,6 +34,8 @@ impl ChatWidget {
             status_line_invalid_items_warned,
             terminal_title_invalid_items_warned,
             session_telemetry,
+            ide_context_endpoint,
+            ide_context_enabled,
         } = common;
         // Keep asynchronous widget callbacks scoped separately from the app and other widgets.
         let app_event_tx = app_event_tx.new_scope(app_event_tx.app_event_tx.clone());
@@ -234,7 +236,7 @@ impl ChatWidget {
             mcp_startup_status: None,
             mcp_startup_last_diagnostics: HashMap::new(),
             connectors: ConnectorsState::default(),
-            ide_context: IdeContextState::from_environment(),
+            ide_context: IdeContextState::new(ide_context_endpoint, ide_context_enabled),
             plugins_cache: PluginsCacheState::default(),
             plugins_fetch_state: PluginListFetchState::default(),
             plugin_remote_sections_loading: false,

@@ -11,7 +11,7 @@
   },
   "properties": {
     "affected_files": {
-      "description": "File paths affected by this tool call, extracted from `tool_input`. Enables hook scripts to run targeted validation without re-parsing tool input.",
+      "description": "File paths affected by this tool call, extracted from `tool_input`. Only an input that describes a write or a patch contributes paths, so a read-only tool that names a file does not report it as affected. Enables hook scripts to run targeted validation without re-parsing tool input.",
       "items": {
         "type": "string"
       },

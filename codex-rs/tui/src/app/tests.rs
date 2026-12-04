@@ -48,6 +48,8 @@ mod fork_workspace_roots_tests;
 mod fresh_sparkle_tests;
 #[path = "tests/home_cleanup_tests.rs"]
 mod home_cleanup_tests;
+#[path = "tests/ide_context_tests.rs"]
+mod ide_context_tests;
 #[path = "tests/key_chords.rs"]
 mod key_chords;
 #[path = "tests/local_command_scroll_tests.rs"]
@@ -934,6 +936,8 @@ fn set_test_initial_prompt(app: &mut App, initial_prompt: String) {
         status_line_invalid_items_warned: app.status_line_invalid_items_warned.clone(),
         terminal_title_invalid_items_warned: app.terminal_title_invalid_items_warned.clone(),
         session_telemetry: app.session_telemetry.clone(),
+        ide_context_endpoint: crate::ide_context::IdeContextEndpoint::Discover,
+        ide_context_enabled: None,
     });
 }
 
@@ -9128,6 +9132,7 @@ async fn make_test_app() -> Box<App> {
         backend_event_generations: HashMap::new(),
         app_event_tx,
         chat_widget,
+        ide_context_endpoint: Default::default(),
         workspace_command_runner: None,
         backend_preference_context: backend_selection::BackendPreferenceContext::new(
             &config,
@@ -9259,6 +9264,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             backend_event_generations: HashMap::new(),
             app_event_tx,
             chat_widget,
+            ide_context_endpoint: Default::default(),
             workspace_command_runner: None,
             backend_preference_context: backend_selection::BackendPreferenceContext::new(
                 &config,
@@ -12228,6 +12234,8 @@ async fn replace_chat_widget_reseeds_collab_agent_metadata_for_replay() {
         status_line_invalid_items_warned: app.status_line_invalid_items_warned.clone(),
         terminal_title_invalid_items_warned: app.terminal_title_invalid_items_warned.clone(),
         session_telemetry: app.session_telemetry.clone(),
+        ide_context_endpoint: crate::ide_context::IdeContextEndpoint::Discover,
+        ide_context_enabled: None,
     });
     app.replace_chat_widget(replacement);
 

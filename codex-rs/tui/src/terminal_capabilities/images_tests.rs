@@ -373,3 +373,37 @@ fn version_prefix_is_at_least_ignores_prerelease_suffixes() {
         );
     }
 }
+
+#[test]
+fn version_prefix_is_at_least_rejects_malformed_components() {
+    for version in [
+        "beta.7.10",
+        "3.beta.10",
+        "3.7.beta",
+        "99beta1.0.0",
+        "3beta1.7.10",
+        "3.7.10beta1extra",
+        "3.7.10be ta1",
+        "3.7.10.",
+        "3..7",
+        "3.7.10beta1.2",
+        "3.7.10 ",
+    ] {
+        assert_eq!(
+            version_prefix_is_at_least(Some(version), ITERM2_KITTY_MIN_VERSION),
+            false,
+            "version {version:?} is malformed and must not compare as supported"
+        );
+    }
+}
+
+#[test]
+fn version_prefix_is_at_least_accepts_prerelease_tags() {
+    for version in ["3.7.10beta1", "3.7.10beta10", "3.6.0rc1", "3.7.10-beta1"] {
+        assert_eq!(
+            version_prefix_is_at_least(Some(version), ITERM2_KITTY_MIN_VERSION),
+            true,
+            "version {version:?} carries a supported prerelease tag"
+        );
+    }
+}

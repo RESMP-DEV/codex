@@ -68,6 +68,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         backend_registry: Default::default(),
         local_settings: chat_widget.local_settings.clone(),
         chat_widget,
+        ide_context_endpoint: Default::default(),
         workspace_command_runner: None,
         backend_preference_context: backend_selection::BackendPreferenceContext::new(
             &config,

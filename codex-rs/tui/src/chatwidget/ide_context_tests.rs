@@ -17,7 +17,7 @@ async fn private_reads_use_prompt_and_status_thread_identity() {
     let server = spawn_ide_context_server(listener, requests.clone());
     let (mut chat, _rx, _op_rx) =
         crate::chatwidget::tests::helpers::make_chatwidget_manual(/*model_override*/ None).await;
-    chat.ide_context.enabled = true;
+    chat.ide_context.choice = Some(true);
     chat.ide_context.endpoint = crate::ide_context::IdeContextEndpoint::Explicit(socket_path);
     let first_thread_id = ThreadId::new();
     chat.thread_id = Some(first_thread_id);

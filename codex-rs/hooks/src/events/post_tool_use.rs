@@ -180,7 +180,46 @@ fn command_input(request: &PostToolUseRequest) -> Result<Value, serde_json::Erro
     })
 }
 
+/// Tool names whose inputs always describe writes to the paths they name.
+const WRITE_TOOL_NAMES: &[&str] = &["apply_patch", "Edit", "MultiEdit", "NotebookEdit", "Write"];
+
+/// Leading verbs that mark a mutating tool. MCP tool names carry the server and
+/// the tool in `mcp__<server>__<tool>` segments, so the verb is read from the
+/// final segment, as in `mcp__filesystem__write_file`.
+const WRITE_TOOL_VERBS: &[&str] = &[
+    "append", "apply", "create", "delete", "edit", "insert", "modify", "move", "patch", "remove",
+    "rename", "replace", "save", "update", "write",
+];
+
+/// Input keys that carry the content for the paths an input names. Their
+/// presence means the input describes a write even when the tool name does not
+/// say so.
+const WRITE_PAYLOAD_KEYS: &[&str] = &[
+    "body",
+    "content",
+    "contents",
+    "edits",
+    "new_content",
+    "new_str",
+    "new_string",
+    "new_text",
+    "old_str",
+    "old_string",
+    "replacement",
+    "replacements",
+];
+
+/// Git diff header lines that can sit between a file's `diff --git` line and its
+/// `---`/`+++` pair. An empty file has no hunk header, so these lines are the
+/// only evidence that the pair starts a file header.
+const DIFF_HEADER_PREFIXES: &[&str] = &["deleted file mode ", "index ", "new file mode "];
+
 /// Extract file paths affected by a tool call from its input JSON.
+///
+/// Only an input that describes a write or a patch contributes paths, so a
+/// read-only tool that names a file, such as `mcp__filesystem__read_file`, never
+/// reports that file as affected. [`tool_input_describes_write`] decides whether
+/// an input describes a write.
 ///
 /// Handles common tool input shapes:
 /// - `{ "file_path": "..." }` or `{ "path": "..." }` — direct file tools
@@ -190,12 +229,14 @@ fn extract_affected_files(tool_name: &str, tool_input: &Value) -> Option<Vec<Str
     let obj = tool_input.as_object()?;
     let mut files: Vec<String> = Vec::new();
 
-    // Direct file path fields used by file-writing tools.
-    for key in ["file_path", "path", "filePath"] {
-        if let Some(Value::String(p)) = obj.get(key)
-            && !p.is_empty()
-        {
-            files.push(p.clone());
+    // Direct file path fields, but only when the input describes a write.
+    if tool_input_describes_write(tool_name, obj) {
+        for key in ["file_path", "path", "filePath"] {
+            if let Some(Value::String(p)) = obj.get(key)
+                && !p.is_empty()
+            {
+                files.push(p.clone());
+            }
         }
     }
 
@@ -224,6 +265,9 @@ fn extract_affected_files(tool_name: &str, tool_input: &Value) -> Option<Vec<Str
                     || lines[index - 1].starts_with("diff --git ")
                     || lines[index - 1].starts_with("+++ b/")
                     || lines[index - 1].starts_with("+++ /dev/null")
+                    || DIFF_HEADER_PREFIXES
+                        .iter()
+                        .any(|prefix| lines[index - 1].starts_with(prefix))
                     || lines
                         .get(index + 2)
                         .is_some_and(|line| line.starts_with("@@"));
@@ -269,6 +313,29 @@ fn extract_affected_files(tool_name: &str, tool_input: &Value) -> Option<Vec<Str
     files.sort();
     files.dedup();
     if files.is_empty() { None } else { Some(files) }
+}
+
+/// Reports whether a tool input describes a write to the paths it names.
+///
+/// A path field on its own is ambiguous: a read-only tool such as
+/// `mcp__filesystem__read_file` names a file it only reads. An input describes
+/// a write when the tool is known to mutate files, when its name marks it as a
+/// mutating tool, or when it carries the content for the paths it names.
+fn tool_input_describes_write(tool_name: &str, input: &serde_json::Map<String, Value>) -> bool {
+    if WRITE_TOOL_NAMES.contains(&tool_name) || is_mutating_tool_name(tool_name) {
+        return true;
+    }
+
+    input
+        .keys()
+        .any(|key| WRITE_PAYLOAD_KEYS.contains(&key.as_str()))
+}
+
+/// Reports whether the final segment of a tool name marks a mutating tool.
+fn is_mutating_tool_name(tool_name: &str) -> bool {
+    let segment = tool_name.rsplit("__").next().unwrap_or(tool_name);
+    let verb = segment.split('_').next().unwrap_or("");
+    WRITE_TOOL_VERBS.contains(&verb)
 }
 
 fn parse_completed(
@@ -533,6 +600,92 @@ mod tests {
             extract_affected_files("Edit", &tool_input),
             Some(vec!["src/one.rs".to_string(), "src/two.rs".to_string()])
         );
+    }
+
+    #[test]
+    fn affected_files_exclude_read_only_tool_paths() {
+        for tool_name in [
+            "Read",
+            "Grep",
+            "mcp__filesystem__read_file",
+            "mcp__filesystem__read_media_file",
+            "mcp__github__get_file_contents",
+        ] {
+            let tool_input = json!({
+                "file_path": "src/lib.rs",
+                "path": "src/lib.rs",
+                "filePath": "src/lib.rs"
+            });
+
+            assert_eq!(
+                extract_affected_files(tool_name, &tool_input),
+                None,
+                "{tool_name} only reads the named path"
+            );
+        }
+    }
+
+    #[test]
+    fn affected_files_include_write_tool_paths() {
+        for tool_name in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            let tool_input = json!({ "file_path": "src/lib.rs", "content": "fn main() {}" });
+
+            assert_eq!(
+                extract_affected_files(tool_name, &tool_input),
+                Some(vec!["src/lib.rs".to_string()]),
+                "{tool_name} writes the named path"
+            );
+        }
+
+        // A mutating MCP tool name is enough even when its input only names the path.
+        for tool_name in ["mcp__filesystem__write_file", "mcp__filesystem__edit_file"] {
+            let tool_input = json!({ "path": "src/lib.rs" });
+
+            assert_eq!(
+                extract_affected_files(tool_name, &tool_input),
+                Some(vec!["src/lib.rs".to_string()]),
+                "{tool_name} is a mutating MCP tool"
+            );
+        }
+    }
+
+    #[test]
+    fn affected_files_include_paths_from_write_content() {
+        // Content for the named path marks an otherwise unknown tool as a write.
+        let tool_input = json!({ "path": "src/lib.rs", "content": "fn main() {}" });
+
+        assert_eq!(
+            extract_affected_files("mcp__notes__store_note", &tool_input),
+            Some(vec!["src/lib.rs".to_string()])
+        );
+    }
+
+    #[test]
+    fn affected_files_include_empty_file_diff_paths() {
+        for (key, diff, expected) in [
+            (
+                "diff",
+                "diff --git a/src/created.rs b/src/created.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/created.rs\n",
+                "src/created.rs",
+            ),
+            (
+                "patch",
+                "diff --git a/src/created.rs b/src/created.rs\nindex 0000000..e69de29\n--- /dev/null\n+++ b/src/created.rs\n",
+                "src/created.rs",
+            ),
+            (
+                "diff",
+                "diff --git a/src/deleted.rs b/src/deleted.rs\ndeleted file mode 100644\n--- a/src/deleted.rs\n+++ /dev/null\n",
+                "src/deleted.rs",
+            ),
+        ] {
+            let tool_input = json!({ key: diff });
+            assert_eq!(
+                extract_affected_files("Edit", &tool_input),
+                Some(vec![expected.to_string()]),
+                "empty-file diff {diff:?} should name {expected}"
+            );
+        }
     }
 
     #[test]

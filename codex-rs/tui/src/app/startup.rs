@@ -675,6 +675,9 @@ impl App {
 
         let status_line_invalid_items_warned = Arc::new(AtomicBool::new(false));
         let terminal_title_invalid_items_warned = Arc::new(AtomicBool::new(false));
+        // Resolve the IDE context route once for the whole TUI process. ChatWidget construction
+        // receives it through ChatWidgetInit instead of reading the ambient environment again.
+        let ide_context_endpoint = crate::ide_context::IdeContextEndpoint::from_environment();
         let workspace_command_runner: WorkspaceCommandRunner = Arc::new(
             AppServerWorkspaceCommandRunner::new(app_server.request_handle()),
         );
@@ -763,6 +766,8 @@ impl App {
                     terminal_title_invalid_items_warned: terminal_title_invalid_items_warned
                         .clone(),
                     session_telemetry: session_telemetry.clone(),
+                    ide_context_endpoint: ide_context_endpoint.clone(),
+                    ide_context_enabled: None,
                 };
                 let mut chat_widget = ChatWidget::new_with_app_event(init);
                 chat_widget.set_queue_submissions_until_session_configured(
@@ -928,6 +933,8 @@ impl App {
                     terminal_title_invalid_items_warned: terminal_title_invalid_items_warned
                         .clone(),
                     session_telemetry: session_telemetry.clone(),
+                    ide_context_endpoint: ide_context_endpoint.clone(),
+                    ide_context_enabled: None,
                 };
                 (ChatWidget::new_with_app_event(init), resumed)
             }
@@ -1040,6 +1047,8 @@ impl App {
                     terminal_title_invalid_items_warned: terminal_title_invalid_items_warned
                         .clone(),
                     session_telemetry: session_telemetry.clone(),
+                    ide_context_endpoint: ide_context_endpoint.clone(),
+                    ide_context_enabled: None,
                 };
                 (ChatWidget::new_with_app_event(init), forked)
             }
@@ -1128,6 +1137,7 @@ See the Codex keymap documentation for supported actions and examples."
                 initial_generation,
             )]),
             chat_widget,
+            ide_context_endpoint,
             workspace_command_runner: Some(workspace_command_runner),
             backend_preference_context,
             config,

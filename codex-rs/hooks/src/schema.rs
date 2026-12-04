@@ -356,6 +356,8 @@ pub(crate) struct PostToolUseCommandInput {
     pub tool_response: Value,
     pub tool_use_id: String,
     /// File paths affected by this tool call, extracted from `tool_input`.
+    /// Only an input that describes a write or a patch contributes paths, so a
+    /// read-only tool that names a file does not report it as affected.
     /// Enables hook scripts to run targeted validation without re-parsing tool input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub affected_files: Option<Vec<String>>,

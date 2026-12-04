@@ -66,6 +66,7 @@ pub struct EventProcessorWithJsonOutput {
     last_total_token_usage: Option<ThreadTokenUsage>,
     last_critical_error: Option<ThreadErrorEvent>,
     final_message: Option<String>,
+    last_agent_message_id: Option<String>,
     emit_final_message_on_shutdown: bool,
 }
 
@@ -92,6 +93,7 @@ impl EventProcessorWithJsonOutput {
             last_total_token_usage: None,
             last_critical_error: None,
             final_message: None,
+            last_agent_message_id: None,
             emit_final_message_on_shutdown: false,
         }
     }
@@ -145,9 +147,9 @@ impl EventProcessorWithJsonOutput {
         make_id: impl FnOnce() -> String,
     ) -> Option<ExecThreadItem> {
         match item {
-            ThreadItemPayload::AgentMessage { text, .. } => Some(ExecThreadItem {
+            ThreadItemPayload::AgentMessage { text, phase, .. } => Some(ExecThreadItem {
                 id: make_id(),
-                details: ThreadItemDetails::AgentMessage(AgentMessageItem { text }),
+                details: ThreadItemDetails::AgentMessage(AgentMessageItem { text, phase }),
             }),
             ThreadItemPayload::Reasoning { summary, .. } => {
                 let text = summary.join("\n");
@@ -356,6 +358,9 @@ impl EventProcessorWithJsonOutput {
         {
             return None;
         }
+        if let ThreadItemPayload::AgentMessage { id, .. } = &item {
+            self.last_agent_message_id = Some(id.clone());
+        }
         match &item {
             ThreadItemPayload::AgentMessage { .. } | ThreadItemPayload::Reasoning { .. } => {
                 Self::map_item_with_id(item, || self.next_item_id())
@@ -384,14 +389,23 @@ impl EventProcessorWithJsonOutput {
             .collect()
     }
 
-    fn final_message_from_turn_items(
+    fn recover_final_message(
+        &mut self,
+        events: &mut Vec<ThreadEvent>,
         items: &[impl std::borrow::Borrow<ThreadItemPayload>],
     ) -> Option<String> {
         items
             .iter()
             .rev()
             .find_map(|item| match item.borrow() {
-                ThreadItemPayload::AgentMessage { text, .. } => Some(text.clone()),
+                ThreadItemPayload::AgentMessage { id, text, .. } => {
+                    if self.last_agent_message_id.as_ref() != Some(id)
+                        && let Some(item) = self.map_completed_item_mut(item.borrow().clone())
+                    {
+                        events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent { item }));
+                    }
+                    Some(text.clone())
+                }
                 _ => None,
             })
             .or_else(|| {
@@ -484,10 +498,8 @@ impl EventProcessorWithJsonOutput {
             }
             ServerNotification::ItemCompleted(notification) => {
                 if let Some(item) = self.map_completed_item_mut(notification.item.payload) {
-                    if let ThreadItemDetails::AgentMessage(AgentMessageItem { text }) =
-                        &item.details
-                    {
-                        self.final_message = Some(text.clone());
+                    if let ThreadItemDetails::AgentMessage(message) = &item.details {
+                        self.final_message = Some(message.text.clone());
                     }
                     events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent { item }));
                 }
@@ -527,7 +539,7 @@ impl EventProcessorWithJsonOutput {
                 match notification.turn.status {
                     TurnStatus::Completed => {
                         if let Some(final_message) =
-                            Self::final_message_from_turn_items(notification.turn.items.as_slice())
+                            self.recover_final_message(&mut events, &notification.turn.items)
                         {
                             self.final_message = Some(final_message);
                         }

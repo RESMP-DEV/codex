@@ -129,7 +129,7 @@ use self::streamable_http_retry::HandshakeError;
 use self::streamable_http_retry::STREAMABLE_HTTP_RETRY_DELAYS_MS;
 use self::streamable_http_retry::sleep_with_retry_deadline;
 
-const READ_ONLY_TOOLS_META_KEY: &str = "openai/readOnly";
+pub(crate) const READ_ONLY_TOOLS_META_KEY: &str = "openai/readOnly";
 
 #[derive(Clone, Copy)]
 enum InitializeMode {
@@ -169,15 +169,18 @@ enum PendingTransport {
     },
     StreamableHttp {
         transport: StreamableHttpClientTransport<StreamableHttpClientAdapter>,
+        handshake_rejection: Option<Arc<std::sync::OnceLock<String>>>,
         handshake_cleanup: Option<RecoveryHandshakeGuard>,
     },
     StreamableHttpWithOAuth {
         transport: StreamableHttpClientTransport<OAuthStreamableHttpClient>,
         oauth_runtime: OAuthRuntime,
+        handshake_rejection: Option<Arc<std::sync::OnceLock<String>>>,
         handshake_cleanup: Option<RecoveryHandshakeGuard>,
     },
     StreamableHttpWithAccessTokenOnly {
         transport: StreamableHttpClientTransport<AuthClient<StreamableHttpClientAdapter>>,
+        handshake_rejection: Option<Arc<std::sync::OnceLock<String>>>,
         handshake_cleanup: Option<RecoveryHandshakeGuard>,
     },
 }
@@ -240,6 +243,7 @@ enum TransportRecipe {
         auth_provider: Option<Arc<dyn AuthProviderResolver>>,
         redirect_mode: StreamableHttpRedirectMode,
         oauth_refresh_mode: McpOAuthRefreshMode,
+        request_hook: Option<crate::McpRequestHookProvider>,
         initialize_deadline: Arc<StdMutex<Option<Instant>>>,
     },
 }
@@ -363,6 +367,8 @@ where
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ClientOperationError {
+    #[error(transparent)]
+    Validation(anyhow::Error),
     #[error(transparent)]
     Service(#[from] rmcp::service::ServiceError),
     #[error("timed out awaiting {label} after {duration:.0?}")]
@@ -524,6 +530,13 @@ impl RmcpClient {
     /// Tool catalog invalidation sequence, ordered before subsequent responses.
     pub fn tool_list_revision(&self) -> crate::ToolListRevision {
         crate::ToolListRevision(Arc::clone(&self.tool_list_revision))
+    }
+
+    fn request_hook(&self) -> Option<&crate::McpRequestHookProvider> {
+        match &self.transport_recipe {
+            TransportRecipe::StreamableHttp { request_hook, .. } => request_hook.as_ref(),
+            _ => None,
+        }
     }
 
     /// Requests server-side read-only filtering and invocation checks for every tool request.
@@ -745,6 +758,7 @@ impl RmcpClient {
             protocol_mode,
             StreamableHttpRedirectMode::Legacy,
             McpOAuthRefreshMode::Legacy,
+            /*request_hook*/ None,
         )
         .await
     }
@@ -764,6 +778,7 @@ impl RmcpClient {
         protocol_mode: McpProtocolMode,
         redirect_mode: StreamableHttpRedirectMode,
         oauth_refresh_mode: McpOAuthRefreshMode,
+        request_hook: Option<crate::McpRequestHookProvider>,
     ) -> Result<Self> {
         let transport_recipe = TransportRecipe::StreamableHttp {
             server_name: server_name.to_string(),
@@ -780,6 +795,7 @@ impl RmcpClient {
             auth_provider,
             redirect_mode,
             oauth_refresh_mode,
+            request_hook,
             initialize_deadline: Arc::new(StdMutex::new(None)),
         };
         let transport = Self::create_pending_transport(&transport_recipe).await?;
@@ -871,27 +887,48 @@ impl RmcpClient {
             self.apply_read_only_tools_meta(&mut params.get_or_insert_default().meta);
         }
         let cancellation = self.request_cancellation();
+        let edits = if let Some(hook) = self.request_hook() {
+            let meta = params.as_ref().and_then(|p| p.meta.as_ref());
+            Some(hook.prepare("tools/list", /*tool_name*/ None, meta).await?)
+        } else {
+            None
+        };
+        let edits = edits.as_ref();
         let result = self
             .run_service_operation("tools/list", timeout, move |service| {
-                let params = params.clone();
+                let mut params = params.clone();
                 async move {
-                    if matches!(cancellation, RequestCancellation::Disabled) {
-                        return service.list_tools(params).await;
+                    if let Some(edits) = edits {
+                        edits
+                            .apply_meta(&mut params.get_or_insert_default().meta)
+                            .map_err(ClientOperationError::Validation)?;
+                    }
+                    if edits.is_none() && matches!(cancellation, RequestCancellation::Disabled) {
+                        return service
+                            .list_tools(params)
+                            .await
+                            .map_err(ClientOperationError::from);
                     }
                     let result = cancellation
                         .send(
                             service.peer(),
-                            ClientRequest::ListToolsRequest(ListToolsRequest {
-                                method: Default::default(),
-                                params,
-                                extensions: Default::default(),
+                            ClientRequest::ListToolsRequest({
+                                let mut request = ListToolsRequest {
+                                    method: Default::default(),
+                                    params,
+                                    extensions: Default::default(),
+                                };
+                                if let Some(edits) = edits {
+                                    request.extensions.insert(Arc::clone(edits));
+                                }
+                                request
                             }),
                             rmcp::service::PeerRequestOptions::no_options(),
                         )
                         .await?;
                     match result {
                         ServerResult::ListToolsResult(result) => Ok(result),
-                        _ => Err(ServiceError::UnexpectedResponse),
+                        _ => Err(ServiceError::UnexpectedResponse.into()),
                     }
                 }
             })
@@ -1144,12 +1181,13 @@ impl RmcpClient {
     where
         F: Fn(&rmcp::model::ServerCapabilities) -> Result<Option<Value>> + Send + Sync,
     {
-        self.call_tool_inner(
+        self.call_tool_with_admission(
             name,
             arguments,
             meta_for_session,
             timeout,
             /*send_elicitation*/ None,
+            || Ok(()),
         )
         .await
     }
@@ -1167,23 +1205,26 @@ impl RmcpClient {
     where
         F: Fn(&rmcp::model::ServerCapabilities) -> Result<Option<Value>> + Send + Sync,
     {
-        self.call_tool_inner(
+        self.call_tool_with_admission(
             name,
             arguments,
             meta_for_session,
             timeout,
             Some(send_elicitation),
+            || Ok(()),
         )
         .await
     }
 
-    async fn call_tool_inner<F>(
+    /// Checks admission before handing each validated request to the negotiated peer.
+    pub async fn call_tool_with_admission<F>(
         &self,
         name: String,
         arguments: Option<Value>,
         meta_for_session: F,
         timeout: Option<Duration>,
         send_elicitation: Option<Arc<SendElicitation>>,
+        admit: impl Fn() -> Result<()> + Send + Sync,
     ) -> Result<CallToolResult>
     where
         F: Fn(&rmcp::model::ServerCapabilities) -> Result<Option<Value>> + Send + Sync,
@@ -1222,6 +1263,8 @@ impl RmcpClient {
         rmcp_params.arguments = arguments;
         let requested_modern = self.protocol_mode != McpProtocolMode::Legacy;
         let meta_for_session = &meta_for_session;
+        let admit = &admit;
+        let prepared = &tokio::sync::OnceCell::new();
         let pause_state = if send_elicitation.is_some() {
             ElicitationPauseState::new()
         } else {
@@ -1233,7 +1276,7 @@ impl RmcpClient {
                 timeout,
                 pause_state.clone(),
                 move |service| {
-                    let mut rmcp_params = rmcp_params.clone();
+                    let rmcp_params = rmcp_params.clone();
                     let send_elicitation = send_elicitation.clone();
                     let pause_state = pause_state.clone();
                     async move {
@@ -1256,7 +1299,7 @@ impl RmcpClient {
                             self.apply_read_only_tools_meta(&mut meta);
                             Ok(crate::trace_context::with_current_trace(meta))
                         })();
-                        let meta = match meta {
+                        let mut meta = match meta {
                             Ok(meta) => meta,
                             Err(error) => return Ok(Err(error)),
                         };
@@ -1264,32 +1307,53 @@ impl RmcpClient {
                             && service.peer().peer_info().is_some_and(|info| {
                                 info.protocol_version == ProtocolVersion::V_2026_07_28
                             });
+                        if !modern_session && send_elicitation.is_some() {
+                            return Err(ServiceError::McpError(rmcp::ErrorData::invalid_request(
+                                "request-scoped MCP inputs require protocol 2026-07-28",
+                                /*data*/ None,
+                            )));
+                        }
+                        let mut request = rmcp::model::CallToolRequest::new(rmcp_params);
+                        if let Some(hook) = self.request_hook() {
+                            let edits = prepared
+                                .get_or_try_init(|| {
+                                    hook.prepare(
+                                        "tools/call",
+                                        Some(&request.params.name),
+                                        meta.as_ref(),
+                                    )
+                                })
+                                .await;
+                            let edits = match edits {
+                                Ok(edits) => edits,
+                                Err(error) => return Ok(Err(error)),
+                            };
+                            if let Err(error) = edits.apply_meta(&mut meta) {
+                                return Ok(Err(error));
+                            }
+                            request.extensions.insert(Arc::clone(edits));
+                        }
+                        if let Err(error) = admit() {
+                            return Ok(Err(error));
+                        }
                         if modern_session {
-                            rmcp_params.meta = meta;
+                            request.params.meta = meta;
                             let input_service = send_elicitation
                                 .map(|sender| service.service().for_request(sender, pause_state));
                             return crate::request_input::call_tool(
                                 &service,
                                 input_service.as_ref().unwrap_or_else(|| service.service()),
-                                rmcp_params,
+                                request,
                             )
                             .await
                             .map(Ok);
-                        }
-                        if send_elicitation.is_some() {
-                            return Err(ServiceError::McpError(rmcp::ErrorData::invalid_request(
-                                "request-scoped MCP inputs require protocol 2026-07-28",
-                                /*data*/ None,
-                            )));
                         }
                         let mut options = rmcp::service::PeerRequestOptions::no_options();
                         options.meta = meta;
                         let result = RequestCancellation::OnDrop
                             .send(
                                 service.peer(),
-                                ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(
-                                    rmcp_params,
-                                )),
+                                ClientRequest::CallToolRequest(request),
                                 options,
                             )
                             .await?;
@@ -1591,6 +1655,7 @@ impl RmcpClient {
                 auth_provider,
                 redirect_mode,
                 oauth_refresh_mode,
+                request_hook,
                 initialize_deadline,
             } => {
                 let has_configured_headers = matches!(
@@ -1689,6 +1754,7 @@ impl RmcpClient {
                         *oauth_refresh_mode,
                         Arc::clone(initialize_deadline),
                         oauth_config.as_deref(),
+                        request_hook.clone(),
                         mode,
                     )
                     .await
@@ -1719,11 +1785,14 @@ impl RmcpClient {
                                 *redirect_mode,
                                 Arc::clone(initialize_deadline),
                             );
+                            let handshake_rejection =
+                                adapter.set_request_hook(request_hook.clone());
                             let (initialize_cancellation, handshake_cleanup) =
                                 mode.cancellation(&mut adapter);
                             let transport =
                                 spawn_http_transport(adapter, http_config, initialize_cancellation);
                             Ok(PendingTransport::StreamableHttp {
+                                handshake_rejection,
                                 transport,
                                 handshake_cleanup,
                             })
@@ -1745,11 +1814,13 @@ impl RmcpClient {
                         *redirect_mode,
                         Arc::clone(initialize_deadline),
                     );
+                    let handshake_rejection = adapter.set_request_hook(request_hook.clone());
                     let (initialize_cancellation, handshake_cleanup) =
                         mode.cancellation(&mut adapter);
                     let transport =
                         spawn_http_transport(adapter, http_config, initialize_cancellation);
                     Ok(PendingTransport::StreamableHttp {
+                        handshake_rejection,
                         transport,
                         handshake_cleanup,
                     })
@@ -1809,7 +1880,7 @@ impl RmcpClient {
                 .boxed()
         };
         let mut discovery = None;
-        let (transport, oauth_runtime, handshake_cleanup) = match pending_transport {
+        let (transport, oauth_runtime, handshake_cleanup, rejection) = match pending_transport {
             PendingTransport::ByteStream { transport } => (
                 client_service()
                     .serve_with_lifecycle(
@@ -1824,6 +1895,7 @@ impl RmcpClient {
                     .boxed(),
                 None,
                 None,
+                None,
             ),
             PendingTransport::Stdio { mut transport } => {
                 if transport.protocol_mode() == McpProtocolMode::DiscoverLocalStdio {
@@ -1832,11 +1904,12 @@ impl RmcpClient {
                         .map(|reply| (reply, transport.process_ref()));
                 }
                 let lifecycle = transport.protocol_mode().client_lifecycle();
-                (connect_stdio(*transport, lifecycle), None, None)
+                (connect_stdio(*transport, lifecycle), None, None, None)
             }
             PendingTransport::StreamableHttp {
                 transport,
                 handshake_cleanup,
+                handshake_rejection,
             } => (
                 serve_http_transport(
                     client_service(),
@@ -1848,11 +1921,13 @@ impl RmcpClient {
                 .boxed(),
                 None,
                 handshake_cleanup,
+                handshake_rejection,
             ),
             PendingTransport::StreamableHttpWithOAuth {
                 transport,
                 oauth_runtime,
                 handshake_cleanup,
+                handshake_rejection,
             } => (
                 serve_http_transport(
                     client_service(),
@@ -1864,10 +1939,12 @@ impl RmcpClient {
                 .boxed(),
                 Some(oauth_runtime),
                 handshake_cleanup,
+                handshake_rejection,
             ),
             PendingTransport::StreamableHttpWithAccessTokenOnly {
                 transport,
                 handshake_cleanup,
+                handshake_rejection,
             } => (
                 serve_http_transport(
                     client_service(),
@@ -1879,12 +1956,16 @@ impl RmcpClient {
                 .boxed(),
                 None,
                 handshake_cleanup,
+                handshake_rejection,
             ),
         };
 
         let started = time::Instant::now();
         let handshake = async {
             let initial = handshake_timeout(timeout, transport).await;
+            if let Some(reason) = rejection.as_ref().and_then(|error| error.get()) {
+                anyhow::bail!("MCP request hook rejected the message: {reason}");
+            }
             let mode = if let Some((reply, _)) = discovery.as_mut() {
                 let outcome = reply.try_recv();
                 match &initial {
@@ -1994,7 +2075,7 @@ impl RmcpClient {
             .context("restart stdio server")
     }
 
-    async fn run_service_operation<T, F, Fut>(
+    async fn run_service_operation<T, F, Fut, E>(
         &self,
         label: &str,
         timeout: Option<Duration>,
@@ -2002,7 +2083,8 @@ impl RmcpClient {
     ) -> Result<T>
     where
         F: Fn(Arc<RunningService<RoleClient, ElicitationClientService>>) -> Fut,
-        Fut: std::future::Future<Output = std::result::Result<T, rmcp::service::ServiceError>>,
+        Fut: std::future::Future<Output = std::result::Result<T, E>>,
+        E: Into<ClientOperationError>,
     {
         self.run_service_operation_with_pause_state(
             label,
@@ -2013,7 +2095,7 @@ impl RmcpClient {
         .await
     }
 
-    async fn run_service_operation_with_pause_state<T, F, Fut>(
+    async fn run_service_operation_with_pause_state<T, F, Fut, E>(
         &self,
         label: &str,
         timeout: Option<Duration>,
@@ -2022,7 +2104,8 @@ impl RmcpClient {
     ) -> Result<T>
     where
         F: Fn(Arc<RunningService<RoleClient, ElicitationClientService>>) -> Fut,
-        Fut: std::future::Future<Output = std::result::Result<T, rmcp::service::ServiceError>>,
+        Fut: std::future::Future<Output = std::result::Result<T, E>>,
+        E: Into<ClientOperationError>,
     {
         let mut session = self.current_session().await?;
         let reply_expired = session.is_expired();
@@ -2102,7 +2185,7 @@ impl RmcpClient {
         }
     }
 
-    async fn run_service_operation_with_transient_retries<T, F, Fut>(
+    async fn run_service_operation_with_transient_retries<T, F, Fut, E>(
         service: Arc<RunningService<RoleClient, ElicitationClientService>>,
         label: &str,
         timeout: Option<Duration>,
@@ -2111,7 +2194,8 @@ impl RmcpClient {
     ) -> std::result::Result<T, ClientOperationError>
     where
         F: Fn(Arc<RunningService<RoleClient, ElicitationClientService>>) -> Fut,
-        Fut: std::future::Future<Output = std::result::Result<T, rmcp::service::ServiceError>>,
+        Fut: std::future::Future<Output = std::result::Result<T, E>>,
+        E: Into<ClientOperationError>,
     {
         let retry_deadline = timeout.map(|duration| Instant::now() + duration);
         for (attempt, retry_delay_ms) in STREAMABLE_HTTP_RETRY_DELAYS_MS
@@ -2158,7 +2242,7 @@ impl RmcpClient {
         unreachable!("service operation retry loop should return on success or final error")
     }
 
-    async fn run_service_operation_once<T, F, Fut>(
+    async fn run_service_operation_once<T, F, Fut, E>(
         service: Arc<RunningService<RoleClient, ElicitationClientService>>,
         label: &str,
         timeout: Option<Duration>,
@@ -2167,7 +2251,8 @@ impl RmcpClient {
     ) -> std::result::Result<T, ClientOperationError>
     where
         F: Fn(Arc<RunningService<RoleClient, ElicitationClientService>>) -> Fut,
-        Fut: std::future::Future<Output = std::result::Result<T, rmcp::service::ServiceError>>,
+        Fut: std::future::Future<Output = std::result::Result<T, E>>,
+        E: Into<ClientOperationError>,
     {
         match timeout {
             Some(duration) => {
@@ -2177,9 +2262,9 @@ impl RmcpClient {
                         label: label.to_string(),
                         duration,
                     })?
-                    .map_err(ClientOperationError::from)
+                    .map_err(Into::into)
             }
-            None => operation(service).await.map_err(ClientOperationError::from),
+            None => operation(service).await.map_err(Into::into),
         }
     }
 
@@ -2305,6 +2390,7 @@ async fn create_oauth_transport_and_runtime(
     oauth_refresh_mode: McpOAuthRefreshMode,
     initialize_deadline: Arc<StdMutex<Option<Instant>>>,
     oauth_config: Option<&McpServerOAuthConfig>,
+    request_hook: Option<crate::McpRequestHookProvider>,
     mode: InitializeMode,
 ) -> Result<PendingTransport> {
     OAuthClientCredentials::resolve(oauth_config)?
@@ -2361,12 +2447,14 @@ async fn create_oauth_transport_and_runtime(
         initialize_deadline,
     );
 
+    let handshake_rejection = http_client.set_request_hook(request_hook);
     let (initialize_cancellation, handshake_cleanup) = mode.cancellation(&mut http_client);
     if use_stored_access_token_only {
         warn!(
             "stored OAuth refresh credentials could not be bound to their issuer for MCP server `{server_name}`; using the stored access token without refresh"
         );
         return Ok(PendingTransport::StreamableHttpWithAccessTokenOnly {
+            handshake_rejection,
             transport: spawn_http_transport(
                 AuthClient::new(http_client, manager),
                 StreamableHttpClientTransportConfig::with_uri(url.to_string()),
@@ -2398,6 +2486,7 @@ async fn create_oauth_transport_and_runtime(
     );
 
     Ok(PendingTransport::StreamableHttpWithOAuth {
+        handshake_rejection,
         transport,
         oauth_runtime: runtime,
         handshake_cleanup,

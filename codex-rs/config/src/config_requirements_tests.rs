@@ -179,132 +179,11 @@ tracestate = { managed = { tenant = "enterprise", region = "us" }, other = { kee
     Ok(())
 }
 
+/// Apply normal single-layer merging, including normalization of blank Guardian overrides.
 fn with_unknown_source(toml: ConfigRequirementsToml) -> ConfigRequirementsWithSources {
-    let ConfigRequirementsToml {
-        gateway: _,
-        config_server,
-        allowed_login_methods,
-        allowed_chatgpt_workspaces,
-        cli_auth_credentials_store,
-        chatgpt_base_url,
-        sqlite_home,
-        unsafe_enforce_sqlite_journal_mode,
-        log_dir,
-        model_catalog_json,
-        model_provider,
-        model_providers,
-        check_for_update_on_startup,
-        allow_login_shell,
-        feedback,
-        allowed_approval_policies,
-        allowed_approvals_reviewers,
-        allowed_sandbox_modes,
-        allowed_permission_profiles,
-        default_permissions,
-        remote_sandbox_config: _,
-        allowed_web_search_modes,
-        allow_managed_hooks_only,
-        allow_browser_and_computer_use,
-        allow_appshots,
-        allow_local,
-        allow_remote_control,
-        computer_use,
-        browser_use,
-        in_app_browser,
-        windows,
-        feature_requirements,
-        hooks,
-        mcp_servers,
-        plugins,
-        marketplaces,
-        otel,
-        apps,
-        rules,
-        enforce_residency,
-        network,
-        application,
-        permissions,
-        auto_review,
-        models,
-        additional_developer_instructions,
-        guardian_policy_config,
-        guardian_extra_policy,
-    } = toml;
-    let mut permissions = permissions;
-    let permissions_network = PermissionsRequirementsToml::take_network(&mut permissions)
-        .map(|network| Box::new(Sourced::new(*network, RequirementSource::Unknown)));
-    ConfigRequirementsWithSources {
-        config_server: config_server.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        allowed_login_methods: allowed_login_methods
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        allowed_chatgpt_workspaces: allowed_chatgpt_workspaces
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        cli_auth_credentials_store: cli_auth_credentials_store
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        chatgpt_base_url: chatgpt_base_url
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        sqlite_home: sqlite_home.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        unsafe_enforce_sqlite_journal_mode: unsafe_enforce_sqlite_journal_mode
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        log_dir: log_dir.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        model_catalog_json: model_catalog_json
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        model_provider: model_provider.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        model_providers: model_providers
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        check_for_update_on_startup: check_for_update_on_startup
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        allow_login_shell: allow_login_shell
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        feedback: feedback.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        allowed_approval_policies: allowed_approval_policies
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        allowed_approvals_reviewers: allowed_approvals_reviewers
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        allowed_sandbox_modes: allowed_sandbox_modes
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        allowed_permission_profiles: allowed_permission_profiles
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        default_permissions: default_permissions
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        allowed_web_search_modes: allowed_web_search_modes
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        allow_managed_hooks_only: allow_managed_hooks_only
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        allow_browser_and_computer_use: allow_browser_and_computer_use
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        allow_appshots: allow_appshots.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        allow_local: allow_local.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        allow_remote_control: allow_remote_control
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        computer_use: computer_use.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        browser_use: browser_use.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        in_app_browser: in_app_browser.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        windows: windows.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        feature_requirements: feature_requirements
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        hooks: hooks.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        mcp_servers: mcp_servers.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        plugins: plugins.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        marketplaces: marketplaces.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        otel: otel.map(|value| Box::new(Sourced::new(*value, RequirementSource::Unknown))),
-        apps: apps.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        rules: rules.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        enforce_residency: enforce_residency
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        network: network.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        application: application.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        permissions: permissions.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        permissions_network,
-        auto_review: auto_review.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        models: models.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        additional_developer_instructions: additional_developer_instructions
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        guardian_policy_config: guardian_policy_config
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        guardian_extra_policy: guardian_extra_policy
-            .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-    }
+    let mut requirements = ConfigRequirementsWithSources::default();
+    requirements.merge_unset_fields(RequirementSource::Unknown, toml);
+    requirements
 }
 
 #[test]
@@ -1252,125 +1131,39 @@ fn remote_sandbox_config_does_not_override_higher_precedence_sandbox_modes() -> 
     Ok(())
 }
 
-#[test]
-fn deserialize_allowed_web_search_modes() -> Result<()> {
-    let toml_str = r#"
-            allowed_web_search_modes = ["cached"]
-        "#;
-    let config: ConfigRequirementsToml = from_str(toml_str)?;
-    let requirements: ConfigRequirements = with_unknown_source(config).try_into()?;
+#[test_case::test_case(r#"["cached"]"#, WebSearchMode::Cached, "[Disabled, Cached]"; "cached")]
+#[test_case::test_case(r#"["indexed"]"#, WebSearchMode::Indexed, "[Disabled, Indexed]"; "indexed")]
+#[test_case::test_case(r#"["disabled"]"#, WebSearchMode::Disabled, "[Disabled]"; "disabled")]
+#[test_case::test_case("[]", WebSearchMode::Disabled, "[Disabled]"; "empty")]
+fn single_or_empty_web_search_allowlist(
+    modes: &str,
+    expected_default: WebSearchMode,
+    allowed: &str,
+) -> Result<()> {
+    let config = from_str(&format!("allowed_web_search_modes = {modes}"))?;
+    let requirements = ConfigRequirements::try_from(with_unknown_source(config))?;
+    let mode = requirements.web_search_mode;
 
-    assert_eq!(requirements.web_search_mode.value(), WebSearchMode::Cached);
-    assert!(
-        requirements
-            .web_search_mode
-            .can_set(&WebSearchMode::Disabled)
-            .is_ok()
-    );
-    assert_eq!(
-        requirements.web_search_mode.can_set(&WebSearchMode::Live),
-        Err(ConstraintError::InvalidValue {
-            field_name: "web_search_mode",
-            candidate: "Live".into(),
-            allowed: "[Disabled, Cached]".into(),
-            requirement_source: RequirementSource::Unknown,
-        })
-    );
-    assert!(
-        requirements
-            .web_search_mode
-            .can_set(&WebSearchMode::Cached)
-            .is_ok()
-    );
-
-    Ok(())
-}
-
-#[test]
-fn allowed_web_search_modes_supports_indexed() -> Result<()> {
-    let config: ConfigRequirementsToml = from_str(
-        r#"
-                allowed_web_search_modes = ["indexed"]
-            "#,
-    )?;
-    let requirements: ConfigRequirements = with_unknown_source(config).try_into()?;
-
-    assert_eq!(requirements.web_search_mode.value(), WebSearchMode::Indexed);
-    for mode in [WebSearchMode::Disabled, WebSearchMode::Indexed] {
-        assert!(requirements.web_search_mode.can_set(&mode).is_ok());
-    }
-    for mode in [WebSearchMode::Cached, WebSearchMode::Live] {
-        assert_eq!(
-            requirements.web_search_mode.can_set(&mode),
+    assert_eq!(mode.value(), expected_default);
+    // With at most one configured mode, only the default and Disabled are allowed.
+    assert_eq!(mode.can_set(&WebSearchMode::Disabled), Ok(()));
+    for (candidate, name) in [
+        (WebSearchMode::Cached, "Cached"),
+        (WebSearchMode::Indexed, "Indexed"),
+        (WebSearchMode::Live, "Live"),
+    ] {
+        let expected = if candidate == expected_default {
+            Ok(())
+        } else {
             Err(ConstraintError::InvalidValue {
                 field_name: "web_search_mode",
-                candidate: format!("{mode:?}"),
-                allowed: "[Disabled, Indexed]".into(),
+                candidate: name.into(),
+                allowed: allowed.into(),
                 requirement_source: RequirementSource::Unknown,
             })
-        );
+        };
+        assert_eq!(mode.can_set(&candidate), expected, "{name}");
     }
-
-    Ok(())
-}
-
-#[test]
-fn allowed_web_search_modes_allows_disabled() -> Result<()> {
-    let toml_str = r#"
-            allowed_web_search_modes = ["disabled"]
-        "#;
-    let config: ConfigRequirementsToml = from_str(toml_str)?;
-    let requirements: ConfigRequirements = with_unknown_source(config).try_into()?;
-
-    assert_eq!(
-        requirements.web_search_mode.value(),
-        WebSearchMode::Disabled
-    );
-    assert!(
-        requirements
-            .web_search_mode
-            .can_set(&WebSearchMode::Disabled)
-            .is_ok()
-    );
-    assert_eq!(
-        requirements.web_search_mode.can_set(&WebSearchMode::Cached),
-        Err(ConstraintError::InvalidValue {
-            field_name: "web_search_mode",
-            candidate: "Cached".into(),
-            allowed: "[Disabled]".into(),
-            requirement_source: RequirementSource::Unknown,
-        })
-    );
-    Ok(())
-}
-
-#[test]
-fn allowed_web_search_modes_empty_restricts_to_disabled() -> Result<()> {
-    let toml_str = r#"
-            allowed_web_search_modes = []
-        "#;
-    let config: ConfigRequirementsToml = from_str(toml_str)?;
-    let requirements: ConfigRequirements = with_unknown_source(config).try_into()?;
-
-    assert_eq!(
-        requirements.web_search_mode.value(),
-        WebSearchMode::Disabled
-    );
-    assert!(
-        requirements
-            .web_search_mode
-            .can_set(&WebSearchMode::Disabled)
-            .is_ok()
-    );
-    assert_eq!(
-        requirements.web_search_mode.can_set(&WebSearchMode::Cached),
-        Err(ConstraintError::InvalidValue {
-            field_name: "web_search_mode",
-            candidate: "Cached".into(),
-            allowed: "[Disabled]".into(),
-            requirement_source: RequirementSource::Unknown,
-        })
-    );
     Ok(())
 }
 

@@ -250,10 +250,7 @@ pub(crate) async fn run(engine: &ClaudeHooksEngine, request: StopRequest) -> Sto
 /// clean repository yields `Some([])`.
 async fn collect_changed_files(cwd: &std::path::Path) -> Option<Vec<String>> {
     let (diff_output, untracked_output) = tokio::join!(
-        run_changed_files_git_query(
-            cwd,
-            &["diff", "--no-relative", "--name-only", "-z", "HEAD"],
-        ),
+        run_changed_files_git_query(cwd, &["diff", "--no-relative", "--name-only", "-z", "HEAD"],),
         run_changed_files_git_query(
             cwd,
             &[

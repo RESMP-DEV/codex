@@ -800,18 +800,14 @@ async fn reconnect_exhaustion_and_unknown_initial_thread_stay_offline() -> Resul
     app.reconnect.presentation = ReconnectPresentation::Overview;
     app.chat_widget.reconnect_failed(app.can_retry_reconnect());
     app.reconnect.presentation = ReconnectPresentation::Conversation;
-    // `•/◦ Reconnect failed … (0s)` 的帧字符随 ticker 竞态（上游 2026-10 动画节奏
-    // 调整），捕获前经历了 tokio::time 暂停推进，帧不稳定；剥离后再断言。
     assert_snapshot!(
         "reconnect_failed",
         format!(
             "{error}\n{}",
-            crate::chatwidget::tests::helpers::strip_racy_status_lines(
-                super::disconnect::normalize_reconnect_status(&render_bottom_popup(
-                    &app.chat_widget,
-                    /*width*/ 80
-                ))
-            )
+            super::disconnect::normalize_reconnect_status(&render_bottom_popup(
+                &app.chat_widget,
+                /*width*/ 80
+            ))
         )
     );
     tokio::time::resume();

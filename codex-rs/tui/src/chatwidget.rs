@@ -513,6 +513,12 @@ pub(crate) struct ChatWidgetInit {
     // Shared latch so we only warn once about invalid terminal-title item IDs.
     pub(crate) terminal_title_invalid_items_warned: Arc<AtomicBool>,
     pub(crate) session_telemetry: SessionTelemetry,
+    /// IDE context route, resolved once at TUI process startup.
+    pub(crate) ide_context_endpoint: crate::ide_context::IdeContextEndpoint,
+    /// Explicit `/ide on|off` choice inherited from the widget this one replaces.
+    ///
+    /// `None` means the user has not chosen yet, so the endpoint decides the effective state.
+    pub(crate) ide_context_enabled: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

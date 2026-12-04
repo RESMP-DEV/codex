@@ -584,6 +584,9 @@ pub(crate) struct App {
     backend_event_generations: HashMap<crate::backend_id::BackendId, uuid::Uuid>,
     backend_registry: backend_registry::BackendRegistry,
     pub(crate) chat_widget: ChatWidget,
+    /// IDE context route resolved once at TUI process startup and reused by every widget
+    /// replacement, so `/ide` never re-reads the ambient environment.
+    ide_context_endpoint: crate::ide_context::IdeContextEndpoint,
     workspace_command_runner: Option<WorkspaceCommandRunner>,
     /// Legacy bootstrap and server-setting inputs; local preferences live in `local_settings`.
     pub(crate) config: Config,
@@ -855,6 +858,10 @@ impl App {
             status_line_invalid_items_warned: self.status_line_invalid_items_warned.clone(),
             terminal_title_invalid_items_warned: self.terminal_title_invalid_items_warned.clone(),
             session_telemetry: self.session_telemetry.clone(),
+            ide_context_endpoint: self.ide_context_endpoint.clone(),
+            // Preserve an explicit `/ide on` or `/ide off` choice across thread switches,
+            // reconnects, and other widget replacements.
+            ide_context_enabled: self.chat_widget.ide_context_enabled_choice(),
         }
     }
 

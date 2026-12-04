@@ -781,6 +781,8 @@ async fn configured_pet_load_is_deferred_until_after_construction() {
         status_line_invalid_items_warned: Arc::new(AtomicBool::new(false)),
         terminal_title_invalid_items_warned: Arc::new(AtomicBool::new(false)),
         session_telemetry,
+        ide_context_endpoint: crate::ide_context::IdeContextEndpoint::Discover,
+        ide_context_enabled: None,
     };
 
     let chat = ChatWidget::new_with_app_event(init);

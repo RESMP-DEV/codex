@@ -7,34 +7,46 @@ use super::ChatWidget;
 #[derive(Default)]
 pub(super) struct IdeContextState {
     endpoint: crate::ide_context::IdeContextEndpoint,
-    enabled: bool,
+    /// Explicit `/ide on|off` choice. `None` means the user has not chosen, so the effective
+    /// state follows the endpoint.
+    choice: Option<bool>,
     prompt_fetch_warned: bool,
 }
 
 impl IdeContextState {
-    pub(super) fn from_environment() -> Self {
-        let endpoint = crate::ide_context::IdeContextEndpoint::from_environment();
+    /// Builds the state from an already-resolved endpoint and an optional explicit choice.
+    ///
+    /// The endpoint is resolved once at TUI process startup, so widgets never read the ambient
+    /// environment themselves.
+    pub(super) fn new(
+        endpoint: crate::ide_context::IdeContextEndpoint,
+        choice: Option<bool>,
+    ) -> Self {
         Self {
-            enabled: matches!(
-                endpoint,
-                crate::ide_context::IdeContextEndpoint::Explicit(_)
-            ),
             endpoint,
+            choice,
             prompt_fetch_warned: false,
         }
     }
 
+    /// Effective state: an explicit user choice wins, otherwise an explicit route turns the
+    /// context on and discovery leaves it off.
     pub(super) fn is_enabled(&self) -> bool {
-        self.enabled
+        self.choice.unwrap_or_else(|| {
+            matches!(
+                self.endpoint,
+                crate::ide_context::IdeContextEndpoint::Explicit(_)
+            )
+        })
     }
 
     fn enable(&mut self) {
-        self.enabled = true;
+        self.choice = Some(true);
         self.prompt_fetch_warned = false;
     }
 
     fn disable(&mut self) {
-        self.enabled = false;
+        self.choice = Some(false);
         self.prompt_fetch_warned = false;
     }
 
@@ -151,6 +163,16 @@ impl ChatWidget {
     pub(super) fn sync_ide_context_status_indicator(&mut self) {
         self.bottom_pane
             .set_ide_context_active(self.ide_context.is_enabled());
+    }
+
+    /// Effective IDE-context state of this widget.
+    pub(crate) fn ide_context_enabled(&self) -> bool {
+        self.ide_context.is_enabled()
+    }
+
+    /// Explicit `/ide on|off` choice of this widget, carried across widget replacement.
+    pub(crate) fn ide_context_enabled_choice(&self) -> Option<bool> {
+        self.ide_context.choice
     }
 }
 

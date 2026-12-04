@@ -4,6 +4,7 @@ mod declarations;
 mod engine;
 mod environment;
 pub(crate) mod events;
+mod identity;
 mod legacy_notify;
 mod mcp;
 pub use environment::EnvironmentHookOutput;
@@ -86,6 +87,10 @@ pub use events::stop::StopOutcome;
 pub use events::stop::StopRequest;
 pub use events::user_prompt_submit::UserPromptSubmitOutcome;
 pub use events::user_prompt_submit::UserPromptSubmitRequest;
+pub use identity::hook_declaration_hash;
+pub use identity::hook_event_key_label;
+pub use identity::legacy_hook_key;
+pub use identity::stable_hook_key;
 pub use legacy_notify::legacy_notify_json;
 pub use mcp::HookMcpCall;
 pub use mcp::HookMcpExecutor;
@@ -102,37 +107,17 @@ pub use types::HookPayload;
 pub use types::HookResponse;
 pub use types::HookResult;
 
-/// Returns the hook event label used in persisted hook-state keys.
-pub fn hook_event_key_label(event_name: HookEventName) -> &'static str {
-    match event_name {
-        HookEventName::PreToolUse => "pre_tool_use",
-        HookEventName::PermissionRequest => "permission_request",
-        HookEventName::PostToolUse => "post_tool_use",
-        HookEventName::PreCompact => "pre_compact",
-        HookEventName::PostCompact => "post_compact",
-        HookEventName::PreModelRequest => "pre_model_request",
-        HookEventName::PostModelRequest => "post_model_request",
-        HookEventName::SessionStart => "session_start",
-        HookEventName::SessionEnd => "session_end",
-        HookEventName::UserPromptSubmit => "user_prompt_submit",
-        HookEventName::SubagentStart => "subagent_start",
-        HookEventName::SubagentStop => "subagent_stop",
-        HookEventName::Stop => "stop",
-        HookEventName::Interrupt => "interrupt",
-    }
-}
-
-/// Builds the persisted config-state key for one discovered hook handler.
+/// Builds the legacy positional config-state key for one discovered hook handler.
+///
+/// Compatibility alias for [`legacy_hook_key`]; new state is written under
+/// [`stable_hook_key`].
 pub fn hook_key(
     key_source: &str,
     event_name: HookEventName,
     group_index: usize,
     handler_index: usize,
 ) -> String {
-    format!(
-        "{key_source}:{}:{group_index}:{handler_index}",
-        hook_event_key_label(event_name)
-    )
+    legacy_hook_key(key_source, event_name, group_index, handler_index)
 }
 
 pub use events::model_request::HookCharge;

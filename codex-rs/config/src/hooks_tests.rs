@@ -197,7 +197,7 @@ additionalContextLimit = 4096
 fn hooks_toml_deserializes_inline_events_and_state_map() {
     let parsed: HooksToml = toml::from_str(
         r#"
-[state."/tmp/hooks.json:pre_tool_use:0:0"]
+[state."/tmp/hooks.json:pre_tool_use:sha256:abc123#0"]
 enabled = false
 trusted_hash = "sha256:abc123"
 
@@ -230,7 +230,7 @@ command = "python3 /tmp/pre.py"
                 ..Default::default()
             },
             state: BTreeMap::from([(
-                "/tmp/hooks.json:pre_tool_use:0:0".to_string(),
+                "/tmp/hooks.json:pre_tool_use:sha256:abc123#0".to_string(),
                 super::HookStateToml {
                     enabled: Some(false),
                     trusted_hash: Some("sha256:abc123".to_string()),

@@ -947,6 +947,32 @@ fn user_disablement_filters_non_managed_hooks_but_not_managed_hooks() {
         AbsolutePathBuf::try_from(temp.path().join("config.toml")).expect("absolute path");
     let managed_disabled_key = format!("{}:pre_tool_use:0:0", managed_dir.display());
     let user_disabled_key = format!("{}:pre_tool_use:0:0", config_path.display());
+    let managed_stable_key = stable_pre_tool_use_key(
+        &managed_dir.display().to_string(),
+        Some("^Bash$"),
+        &HookHandlerConfig::Command {
+            command: "python3 /tmp/managed.py".to_string(),
+            command_windows: None,
+            timeout_sec: Some(10),
+            r#async: false,
+            status_message: Some("checking".to_string()),
+            on_failure: None,
+            additional_context_limit: None,
+        },
+    );
+    let user_stable_key = stable_pre_tool_use_key(
+        &config_path.display().to_string(),
+        None,
+        &HookHandlerConfig::Command {
+            command: "python3 /tmp/user.py".to_string(),
+            command_windows: None,
+            timeout_sec: None,
+            r#async: false,
+            status_message: None,
+            on_failure: None,
+            additional_context_limit: None,
+        },
+    );
     let user_config = config_with_pre_tool_use_hook_and_states(
         "python3 /tmp/user.py",
         [&managed_disabled_key, &user_disabled_key],
@@ -999,14 +1025,14 @@ fn user_disablement_filters_non_managed_hooks_but_not_managed_hooks() {
         DiscoveryMode::Listing,
     );
     assert_eq!(discovered.hook_entries.len(), 2);
-    assert_eq!(discovered.hook_entries[0].key, managed_disabled_key);
+    assert_eq!(discovered.hook_entries[0].key, managed_stable_key);
     assert_eq!(discovered.hook_entries[0].enabled, true);
     assert!(discovered.hook_entries[0].is_managed);
     assert_eq!(
         discovered.hook_entries[0].trust_status,
         HookTrustStatus::Managed
     );
-    assert_eq!(discovered.hook_entries[1].key, user_disabled_key);
+    assert_eq!(discovered.hook_entries[1].key, user_stable_key);
     assert_eq!(discovered.hook_entries[1].enabled, false);
     assert!(!discovered.hook_entries[1].is_managed);
 }
@@ -1019,6 +1045,19 @@ fn user_disablement_does_not_filter_managed_layer_hooks() {
     let user_config_path =
         AbsolutePathBuf::try_from(temp.path().join("config.toml")).expect("absolute path");
     let managed_key = format!("{}:pre_tool_use:0:0", managed_config_path.display());
+    let managed_stable_key = stable_pre_tool_use_key(
+        &managed_config_path.display().to_string(),
+        None,
+        &HookHandlerConfig::Command {
+            command: "python3 /tmp/managed-layer.py".to_string(),
+            command_windows: None,
+            timeout_sec: None,
+            r#async: false,
+            status_message: None,
+            on_failure: None,
+            additional_context_limit: None,
+        },
+    );
 
     let config_layer_stack = ConfigLayerStack::new(
         vec![
@@ -1067,13 +1106,23 @@ fn user_disablement_does_not_filter_managed_layer_hooks() {
         DiscoveryMode::Listing,
     );
     assert_eq!(discovered.hook_entries.len(), 1);
-    assert_eq!(discovered.hook_entries[0].key, managed_key);
+    assert_eq!(discovered.hook_entries[0].key, managed_stable_key);
     assert_eq!(discovered.hook_entries[0].enabled, true);
     assert!(discovered.hook_entries[0].is_managed);
     assert_eq!(
         discovered.hook_entries[0].trust_status,
         HookTrustStatus::Managed
     );
+}
+
+fn stable_pre_tool_use_key(
+    key_source: &str,
+    matcher: Option<&str>,
+    handler: &HookHandlerConfig,
+) -> String {
+    let config = crate::identity::canonical_handler_config(HookEventName::PreToolUse, handler);
+    let hash = crate::hook_declaration_hash(HookEventName::PreToolUse, matcher, &config);
+    crate::stable_hook_key(key_source, HookEventName::PreToolUse, &hash, 0)
 }
 
 fn config_with_hook_state(key: &str, enabled: bool) -> TomlValue {

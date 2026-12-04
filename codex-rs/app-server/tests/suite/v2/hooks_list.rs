@@ -77,6 +77,54 @@ fn command_hook_hash(
     codex_config::version_for_toml(&value)
 }
 
+fn canonical_command_handler(
+    command: &str,
+    timeout_sec: Option<u64>,
+    r#async: bool,
+    status_message: Option<&str>,
+    additional_context_limit: Option<usize>,
+) -> codex_config::HookHandlerConfig {
+    codex_config::HookHandlerConfig::Command {
+        command: command.to_string(),
+        command_windows: None,
+        timeout_sec: Some(timeout_sec.unwrap_or(600).max(1)),
+        r#async,
+        status_message: status_message.map(str::to_owned),
+        on_failure: None,
+        additional_context_limit,
+    }
+}
+
+fn canonical_mcp_tool_handler(
+    server: &str,
+    tool: &str,
+    input: serde_json::Map<String, serde_json::Value>,
+    timeout_sec: Option<u64>,
+    status_message: Option<&str>,
+    additional_context_limit: Option<usize>,
+) -> codex_config::HookHandlerConfig {
+    codex_config::HookHandlerConfig::McpTool {
+        server: server.to_string(),
+        tool: tool.to_string(),
+        input,
+        timeout_sec: Some(timeout_sec.unwrap_or(600).max(1)),
+        status_message: status_message.map(str::to_owned),
+        on_failure: None,
+        additional_context_limit,
+    }
+}
+
+fn stable_hook_key_for_handler(
+    key_source: &str,
+    event_name: HookEventName,
+    matcher: Option<&str>,
+    handler: codex_config::HookHandlerConfig,
+) -> String {
+    let core_event_name = event_name.to_core();
+    let declaration_hash = codex_hooks::hook_declaration_hash(core_event_name, matcher, &handler);
+    codex_hooks::stable_hook_key(key_source, core_event_name, &declaration_hash, 0)
+}
+
 fn write_user_hook_config(codex_home: &std::path::Path) -> Result<()> {
     std::fs::write(
         codex_home.join("config.toml"),
@@ -214,7 +262,18 @@ async fn hooks_list_shows_discovered_hook() -> Result<()> {
         vec![HooksListEntry {
             cwd: cwd.path().to_path_buf(),
             hooks: vec![HookMetadata {
-                key: format!("{}:pre_tool_use:0:0", config_path.as_path().display()),
+                key: stable_hook_key_for_handler(
+                    &config_path.as_path().display().to_string(),
+                    HookEventName::PreToolUse,
+                    Some("Bash"),
+                    canonical_command_handler(
+                        "python3 /tmp/listed-hook.py",
+                        Some(5),
+                        true,
+                        Some("running listed hook"),
+                        Some(4_096),
+                    ),
+                ),
                 event_name: HookEventName::PreToolUse,
                 handler: HookHandlerMetadata::Command {
                     command: "python3 /tmp/listed-hook.py".to_string(),
@@ -299,7 +358,18 @@ async fn hooks_list_shows_discovered_plugin_hook() -> Result<()> {
         vec![HooksListEntry {
             cwd: cwd.path().to_path_buf(),
             hooks: vec![HookMetadata {
-                key: "demo@test:hooks/hooks.json:pre_tool_use:0:0".to_string(),
+                key: stable_hook_key_for_handler(
+                    "demo@test:hooks/hooks.json",
+                    HookEventName::PreToolUse,
+                    Some("Bash"),
+                    canonical_command_handler(
+                        "echo plugin hook",
+                        Some(7),
+                        false,
+                        Some("running plugin hook"),
+                        None,
+                    ),
+                ),
                 event_name: HookEventName::PreToolUse,
                 handler: HookHandlerMetadata::Command {
                     command: "echo plugin hook".to_string(),
@@ -944,7 +1014,22 @@ async fn hooks_list_shows_discovered_plugin_mcp_tool_hook() -> Result<()> {
         vec![HooksListEntry {
             cwd: cwd.path().to_path_buf(),
             hooks: vec![HookMetadata {
-                key: "demo@test:hooks/hooks.json:pre_tool_use:0:0".to_string(),
+                key: stable_hook_key_for_handler(
+                    "demo@test:hooks/hooks.json",
+                    HookEventName::PreToolUse,
+                    Some("Bash"),
+                    canonical_mcp_tool_handler(
+                        "security",
+                        "inspect",
+                        serde_json::Map::from_iter([(
+                            "path".to_string(),
+                            serde_json::json!("${tool_input.path}"),
+                        )]),
+                        Some(9),
+                        Some("checking security policy"),
+                        Some(4_096),
+                    ),
+                ),
                 event_name: HookEventName::PreToolUse,
                 handler: HookHandlerMetadata::McpTool {
                     server: "security".to_string(),
@@ -1047,7 +1132,12 @@ enabled = false
         vec![HooksListEntry {
             cwd: cwd.path().to_path_buf(),
             hooks: vec![HookMetadata {
-                key: format!("{plugin_id}:hooks/hooks.json:{event_key}:0:1"),
+                key: stable_hook_key_for_handler(
+                    &format!("{plugin_id}:hooks/hooks.json"),
+                    event_name,
+                    matcher,
+                    canonical_command_handler(ordinary_command, Some(5), false, None, None),
+                ),
                 event_name,
                 handler: HookHandlerMetadata::Command {
                     command: ordinary_command.to_string(),
@@ -1239,9 +1329,11 @@ timeout = 5
             HooksListEntry {
                 cwd: workspace.path().to_path_buf(),
                 hooks: vec![HookMetadata {
-                    key: format!(
-                        "{}:pre_tool_use:0:0",
-                        project_config_path.as_path().display()
+                    key: stable_hook_key_for_handler(
+                        &project_config_path.as_path().display().to_string(),
+                        HookEventName::PreToolUse,
+                        Some("Bash"),
+                        canonical_command_handler("echo project hook", Some(5), false, None, None),
                     ),
                     event_name: HookEventName::PreToolUse,
                     handler: HookHandlerMetadata::Command {
@@ -1629,9 +1721,9 @@ command = "python3 {}"
     let HooksListResponse { data } =
         timeout(DEFAULT_TIMEOUT, mcp.read_response(hook_list_id)).await??;
     let modified_hook = &data[0].hooks[0];
-    assert_eq!(modified_hook.key, hook.key);
+    assert_ne!(modified_hook.key, hook.key);
     assert_ne!(modified_hook.current_hash, hook.current_hash);
-    assert_eq!(modified_hook.trust_status, HookTrustStatus::Modified);
+    assert_eq!(modified_hook.trust_status, HookTrustStatus::Untrusted);
 
     let third_turn_id = mcp
         .send_turn_start_request(TurnStartParams {

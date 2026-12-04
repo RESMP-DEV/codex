@@ -93,9 +93,22 @@ impl Renderable for WarningsView {
             .filter_map(list)
             .collect::<Vec<_>>()
             .join("/");
-        let mut items = Vec::new();
-        for (hint, label) in [
-            (Some("k".to_string()), "keep & next"),
+        // Lower priority hints are dropped first when the footer is narrow; `s suppress`
+        // has the highest priority so it stays visible for every non-empty warning list.
+        let mut items: Vec<(String, String, u8)> = Vec::new();
+        let pairs = |items: &[(String, String, u8)]| -> Vec<(String, String)> {
+            items
+                .iter()
+                .map(|(hint, label, _)| (hint.clone(), label.clone()))
+                .collect()
+        };
+        for (hint, label, priority) in [
+            (
+                (!self.entries.is_empty()).then_some("s".to_string()),
+                "suppress",
+                100,
+            ),
+            (Some("k".to_string()), "keep & next", 90),
             (
                 Some(
                     hint(KeymapContext::List, "cancel")
@@ -103,15 +116,18 @@ impl Renderable for WarningsView {
                         .display_label(),
                 ),
                 "dismiss & close",
+                80,
             ),
             (
                 hint(KeymapContext::Global, "copy")
                     .map(crate::key_hint::ShortcutHint::display_label),
                 "copy",
+                60,
             ),
             (
-                (self.entries.len() > 1 && !navigation.is_empty()).then_some(navigation),
+                (self.entries.len() > 1 && !navigation.is_empty()).then_some(navigation.clone()),
                 "warning",
+                50,
             ),
             (
                 crate::footer_hint::scroll_keys(
@@ -121,30 +137,43 @@ impl Renderable for WarningsView {
                     list("move_down"),
                 ),
                 "scroll",
+                70,
             ),
             (
                 (self.entries.len() > 1).then_some("d".to_string()),
                 "dismiss all",
-            ),
-            (
-                (self.entries.len() > 1).then_some("s".to_string()),
-                "suppress",
+                40,
             ),
         ] {
             if let Some(hint) = hint {
-                items.push((hint, label.to_string()));
-                if footer_hint_items_line(&items).width() > usize::from(footer.width) {
-                    items.pop();
-                }
+                items.push((hint, label.to_string(), priority));
             }
         }
+        // Drop the least useful hint first so `s suppress` survives a narrow footer
+        // instead of being clipped off the end of the line.
+        let mut kept = items;
+        while footer_hint_items_line(&pairs(&kept)).width() > usize::from(footer.width)
+            && kept.len() > 1
+        {
+            let Some(lowest) = kept.iter().map(|item| item.2).min() else {
+                break;
+            };
+            let Some(index) = kept.iter().rposition(|item| item.2 == lowest) else {
+                break;
+            };
+            kept.remove(index);
+        }
+        let items = pairs(&kept);
         if let Some((line, expires_at)) = &self.flash
             && std::time::Instant::now() < *expires_at
         {
             line.clone().render(footer, buf);
         } else {
-            footer_hint_items_line(self.pending_hint.as_ref().unwrap_or(&items))
-                .render(footer, buf);
+            crate::line_truncation::truncate_line_with_ellipsis_if_overflow(
+                footer_hint_items_line(self.pending_hint.as_ref().unwrap_or(&items)),
+                usize::from(footer.width),
+            )
+            .render(footer, buf);
         }
     }
 }

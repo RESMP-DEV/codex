@@ -12,21 +12,35 @@ use sha2::Digest;
 use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::fs::File;
 use std::fs::OpenOptions;
+use std::fs::TryLockError;
+use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
 const RULES_FILENAME: &str = "warning-triage.toml";
 const STATE_FILENAME: &str = "warning-triage-state.json";
+const STATE_LOCK_FILENAME: &str = "warning-triage-state.lock";
 const LOG_FILENAME: &str = "warnings.jsonl";
 const LOG_ROTATED_FILENAME: &str = "warnings.jsonl.1";
 const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const LOG_CHANNEL_CAPACITY: usize = 256;
+const MAX_LOGGED_HASHES: usize = 4096;
 const STATE_RELOAD_INTERVAL: Duration = Duration::from_secs(2);
+const STATE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const GROUP_ID_PREFIX: &str = "triage-group:";
 const MAX_COLLAPSED_SAMPLES: usize = 8;
 
@@ -57,6 +71,8 @@ pub(crate) struct TriageDecision {
     pub(crate) template: String,
     pub(crate) disposition: TriageDisposition,
     pub(crate) rule: String,
+    /// True when a user `surface` rule matched. Explicit keeps outrank suppression.
+    pub(crate) user_surface: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -118,18 +134,49 @@ fn default_schema_version() -> u32 {
 }
 
 #[derive(Serialize)]
-struct WarningLogRecord<'a> {
+struct WarningLogRecord {
     ts: String,
     pid: u32,
-    cwd: Option<&'a str>,
-    source: &'a str,
-    category: &'a str,
-    pattern_id: &'a str,
-    exact_hash: &'a str,
-    template: &'a str,
-    disposition: &'a str,
-    rule: &'a str,
-    details: &'a str,
+    cwd: Option<String>,
+    source: String,
+    category: String,
+    pattern_id: String,
+    exact_hash: String,
+    template: String,
+    disposition: String,
+    rule: String,
+    details: String,
+}
+
+#[derive(Clone)]
+struct ActivePattern {
+    pattern_id: String,
+    category: String,
+    template: String,
+    user_surface: bool,
+}
+
+enum PersistenceOp {
+    AppendLog(WarningLogRecord),
+    FlushState,
+    #[cfg(test)]
+    Barrier(std::sync::mpsc::Sender<()>),
+}
+
+struct TriageSnapshot {
+    rules: Vec<CompiledUserRule>,
+    state: TriageStateFile,
+}
+
+#[derive(Default)]
+struct SharedSnapshot {
+    snapshot: Mutex<Option<TriageSnapshot>>,
+}
+
+struct TriageWorkerHandle {
+    op_tx: SyncSender<PersistenceOp>,
+    snapshot: Arc<SharedSnapshot>,
+    pending_state: Arc<Mutex<Option<TriageStateFile>>>,
 }
 
 #[derive(Default)]
@@ -138,31 +185,43 @@ pub(crate) struct WarningTriageEngine {
     cwd: Option<PathBuf>,
     user_rules: Vec<CompiledUserRule>,
     state: TriageStateFile,
-    rules_mtime: Option<SystemTime>,
-    state_mtime: Option<SystemTime>,
     last_reload_check: Option<Instant>,
     logged_hashes: HashSet<String>,
-    /// Maps rendered entry ID -> (pattern_id, category, template) so `s` persists accurately.
-    active_patterns: BTreeMap<WarningId, (String, String, String)>,
+    /// Maps rendered entry ID -> classification so `s` persists accurately.
+    active_patterns: BTreeMap<WarningId, ActivePattern>,
+    worker: Option<TriageWorkerHandle>,
 }
 
 impl WarningTriageEngine {
     pub(crate) fn for_codex_home(codex_home: PathBuf, cwd: PathBuf) -> Self {
-        let mut engine = Self {
+        let worker = spawn_default_worker(codex_home.clone(), cwd.clone());
+        Self {
             codex_home: Some(codex_home),
             cwd: Some(cwd),
+            worker,
+            ..Self::default()
+        }
+    }
+
+    /// Test-only constructor that performs the initial load synchronously and then
+    /// exercises the same background persistence worker as production.
+    #[cfg(test)]
+    pub(crate) fn for_codex_home_blocking(codex_home: PathBuf, cwd: PathBuf) -> Self {
+        let mut engine = Self {
+            codex_home: Some(codex_home.clone()),
+            cwd: Some(cwd.clone()),
             ..Self::default()
         };
-        engine.force_reload();
+        if let Ok(snapshot) = load_snapshot_from_disk(&codex_home) {
+            engine.user_rules = snapshot.rules;
+            engine.state = snapshot.state;
+        }
+        engine.worker = spawn_triage_worker(codex_home);
         engine
     }
 
-    /// Reloads `warning-triage.toml` and `warning-triage-state.json` if their mtime changed.
-    /// Returns `true` when rules or persisted suppressions changed.
+    /// Applies the latest snapshot produced by the background worker, if any.
     pub(crate) fn reload_if_changed(&mut self) -> bool {
-        if self.codex_home.is_none() {
-            return false;
-        }
         let now = Instant::now();
         if self
             .last_reload_check
@@ -170,38 +229,49 @@ impl WarningTriageEngine {
         {
             return false;
         }
-        self.last_reload_check = Some(now);
-        self.reload_from_disk()
+        if self.apply_pending_snapshot() {
+            self.last_reload_check = Some(now);
+            true
+        } else {
+            // Keep checking on the next frame until the worker's first snapshot lands.
+            false
+        }
     }
 
-    pub(crate) fn force_reload(&mut self) -> bool {
-        self.last_reload_check = Some(Instant::now());
-        self.reload_from_disk()
-    }
-
-    fn reload_from_disk(&mut self) -> bool {
-        let Some(codex_home) = &self.codex_home else {
+    fn apply_pending_snapshot(&mut self) -> bool {
+        let snapshot = {
+            let Some(worker) = &self.worker else {
+                return false;
+            };
+            let mut pending = worker
+                .snapshot
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.take()
+        };
+        let Some(snapshot) = snapshot else {
             return false;
         };
-        let mut changed = false;
+        self.user_rules = snapshot.rules;
+        self.state = snapshot.state;
+        true
+    }
 
-        let rules_path = codex_home.join(RULES_FILENAME);
-        let rules_mtime = file_mtime(&rules_path);
-        if rules_mtime != self.rules_mtime {
-            self.rules_mtime = rules_mtime;
-            self.user_rules = load_user_rules(&rules_path);
-            changed = true;
+    /// Waits for queued persistence operations, for tests that inspect the log or state file.
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if worker
+            .op_tx
+            .try_send(PersistenceOp::Barrier(reply_tx))
+            .is_ok()
+        {
+            let _ = reply_rx.recv_timeout(Duration::from_secs(5));
         }
-
-        let state_path = codex_home.join(STATE_FILENAME);
-        let state_mtime = file_mtime(&state_path);
-        if state_mtime != self.state_mtime {
-            self.state_mtime = state_mtime;
-            self.state = load_state_file(&state_path);
-            changed = true;
-        }
-
-        changed
     }
 
     /// Applies deterministic triage, persistent suppression, grouping, and JSONL telemetry
@@ -225,19 +295,34 @@ impl WarningTriageEngine {
                     continue;
                 }
                 TriageDisposition::Surface => {
-                    if session_dismissed.get(&entry.id) == Some(&entry.details) {
+                    // A user `surface` rule is an explicit keep: it outranks both persisted
+                    // suppression and an in-session `s`/dismissal decision.
+                    if !decision.user_surface
+                        && session_dismissed.get(&entry.id) == Some(&entry.details)
+                    {
                         continue;
                     }
                     self.active_patterns.insert(
                         entry.id.clone(),
-                        (decision.pattern_id, decision.category, decision.template),
+                        ActivePattern {
+                            pattern_id: decision.pattern_id,
+                            category: decision.category,
+                            template: decision.template,
+                            user_surface: decision.user_surface,
+                        },
                     );
                     out.push(entry);
                 }
                 TriageDisposition::Collapse { group_key, title } => {
                     let group_pattern_id = group_pattern_id(group_key);
-                    if self.state.suppressed_patterns.contains_key(&group_pattern_id)
-                        || self.state.suppressed_patterns.contains_key(&decision.pattern_id)
+                    if self
+                        .state
+                        .suppressed_patterns
+                        .contains_key(&group_pattern_id)
+                        || self
+                            .state
+                            .suppressed_patterns
+                            .contains_key(&decision.pattern_id)
                     {
                         continue;
                     }
@@ -277,7 +362,12 @@ impl WarningTriageEngine {
                 }
                 self.active_patterns.insert(
                     entry.id.clone(),
-                    (decision.pattern_id, decision.category, decision.template),
+                    ActivePattern {
+                        pattern_id: decision.pattern_id,
+                        category: decision.category,
+                        template: decision.template,
+                        user_surface: decision.user_surface,
+                    },
                 );
                 out.push(entry);
             } else {
@@ -288,11 +378,12 @@ impl WarningTriageEngine {
                 let pid = group_pattern_id(&group_key);
                 self.active_patterns.insert(
                     grouped.id.clone(),
-                    (
-                        pid,
-                        group_key.clone(),
-                        format!("Collapsed group: {}", grouped.source),
-                    ),
+                    ActivePattern {
+                        pattern_id: pid,
+                        category: group_key.clone(),
+                        template: format!("Collapsed group: {}", grouped.source),
+                        user_surface: false,
+                    },
                 );
                 out.push(grouped);
             }
@@ -302,13 +393,21 @@ impl WarningTriageEngine {
     }
 
     /// Persists suppression for the supplied entries (triggered by `s` in `WarningsView`).
-    pub(crate) fn suppress_entries(&mut self, entries: &[WarningEntry], origin: &str, reason: &str) {
+    /// Returns the entries that were actually suppressed; a user `surface` rule is an
+    /// explicit keep and never gets a dead suppression record.
+    pub(crate) fn suppress_entries(
+        &mut self,
+        entries: &[WarningEntry],
+        origin: &str,
+        reason: &str,
+    ) -> Vec<WarningEntry> {
+        let mut suppressed = Vec::new();
         if entries.is_empty() {
-            return;
+            return suppressed;
         }
         let now = Utc::now().to_rfc3339();
         for entry in entries {
-            let (pattern_id, category, template) = self
+            let active = self
                 .active_patterns
                 .get(&entry.id)
                 .cloned()
@@ -316,27 +415,42 @@ impl WarningTriageEngine {
                     if let WarningId::Message(id) = &entry.id
                         && let Some(group_key) = id.strip_prefix(GROUP_ID_PREFIX)
                     {
-                        return (
-                            group_pattern_id(group_key),
-                            group_key.to_string(),
-                            format!("Collapsed group: {}", entry.source),
-                        );
+                        return ActivePattern {
+                            pattern_id: group_pattern_id(group_key),
+                            category: group_key.to_string(),
+                            template: format!("Collapsed group: {}", entry.source),
+                            user_surface: false,
+                        };
                     }
                     let decision = self.classify(entry);
-                    (decision.pattern_id, decision.category, decision.template)
+                    ActivePattern {
+                        pattern_id: decision.pattern_id,
+                        category: decision.category,
+                        template: decision.template,
+                        user_surface: decision.user_surface,
+                    }
                 });
+            if active.user_surface {
+                // A user `surface` rule is authoritative; persisting a suppression that
+                // cannot take effect would leave a dead record in the shared state file.
+                continue;
+            }
             self.state.suppressed_patterns.insert(
-                pattern_id,
+                active.pattern_id,
                 SuppressedPatternRecord {
-                    category,
-                    template,
+                    category: active.category,
+                    template: active.template,
                     origin: origin.to_string(),
                     reason: reason.to_string(),
                     updated_at: now.clone(),
                 },
             );
+            suppressed.push(entry.clone());
         }
-        self.save_state_file();
+        if !suppressed.is_empty() {
+            self.save_state_file();
+        }
+        suppressed
     }
 
     pub(crate) fn classify(&self, entry: &WarningEntry) -> TriageDecision {
@@ -382,6 +496,7 @@ impl WarningTriageEngine {
                 template,
                 disposition,
                 rule: format!("user:{}", rule.name),
+                user_surface: matches!(rule.action, UserRuleAction::Surface),
             };
         }
 
@@ -421,58 +536,55 @@ impl WarningTriageEngine {
             template,
             disposition,
             rule: rule.to_string(),
+            user_surface: false,
         }
     }
 
     fn record_observation(&mut self, entry: &WarningEntry, decision: &TriageDecision) {
-        let Some(codex_home) = &self.codex_home else {
+        if self.codex_home.is_none() {
             return;
-        };
+        }
+        if self.logged_hashes.len() >= MAX_LOGGED_HASHES {
+            // Bound telemetry memory; a fresh window may re-log a pattern, which is acceptable.
+            self.logged_hashes.clear();
+        }
         let dedup_key = format!("{}:{}", decision.exact_hash, decision.disposition.as_str());
         if !self.logged_hashes.insert(dedup_key) {
             return;
         }
-        let log_path = codex_home.join(LOG_FILENAME);
-        if let Ok(meta) = std::fs::metadata(&log_path)
-            && meta.len() >= LOG_MAX_BYTES
-        {
-            let rotated = codex_home.join(LOG_ROTATED_FILENAME);
-            let _ = std::fs::rename(&log_path, rotated);
-        }
+        let Some(worker) = &self.worker else {
+            return;
+        };
         let record = WarningLogRecord {
             ts: Utc::now().to_rfc3339(),
             pid: std::process::id(),
-            cwd: self.cwd.as_deref().and_then(Path::to_str),
-            source: &entry.source,
-            category: &decision.category,
-            pattern_id: &decision.pattern_id,
-            exact_hash: &decision.exact_hash,
-            template: &decision.template,
-            disposition: decision.disposition.as_str(),
-            rule: &decision.rule,
-            details: &entry.details,
+            cwd: self
+                .cwd
+                .as_deref()
+                .and_then(Path::to_str)
+                .map(str::to_string),
+            source: entry.source.clone(),
+            category: decision.category.clone(),
+            pattern_id: decision.pattern_id.clone(),
+            exact_hash: decision.exact_hash.clone(),
+            template: decision.template.clone(),
+            disposition: decision.disposition.as_str().to_string(),
+            rule: decision.rule.clone(),
+            details: entry.details.clone(),
         };
-        if let Ok(line) = serde_json::to_string(&record)
-            && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path)
-        {
-            let _ = writeln!(file, "{line}");
-        }
+        // Telemetry is best-effort: never block the UI when the bounded queue is full.
+        let _ = worker.op_tx.try_send(PersistenceOp::AppendLog(record));
     }
 
     fn save_state_file(&mut self) {
-        let Some(codex_home) = &self.codex_home else {
+        let Some(worker) = &self.worker else {
             return;
         };
-        let state_path = codex_home.join(STATE_FILENAME);
-        let tmp_path = codex_home.join(format!("{STATE_FILENAME}.tmp.{}", std::process::id()));
-        if let Ok(payload) = serde_json::to_string_pretty(&self.state)
-            && std::fs::write(&tmp_path, payload).is_ok()
-            && std::fs::rename(&tmp_path, &state_path).is_ok()
-        {
-            self.state_mtime = file_mtime(&state_path);
-        } else {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
+        *worker
+            .pending_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.state.clone());
+        let _ = worker.op_tx.try_send(PersistenceOp::FlushState);
     }
 }
 
@@ -756,11 +868,283 @@ fn load_user_rules(path: &Path) -> Vec<CompiledUserRule> {
         .collect()
 }
 
-fn load_state_file(path: &Path) -> TriageStateFile {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return TriageStateFile::default();
+fn load_state_file(path: &Path) -> std::io::Result<TriageStateFile> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(TriageStateFile::default());
+        }
+        Err(err) => return Err(err),
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    serde_json::from_str(&raw).map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))
+}
+
+fn load_snapshot_from_disk(codex_home: &Path) -> std::io::Result<TriageSnapshot> {
+    let rules_path = codex_home.join(RULES_FILENAME);
+    let state_path = codex_home.join(STATE_FILENAME);
+    Ok(TriageSnapshot {
+        rules: load_user_rules(&rules_path),
+        state: load_state_file(&state_path)?,
+    })
+}
+
+#[cfg(not(test))]
+fn spawn_default_worker(codex_home: PathBuf, _cwd: PathBuf) -> Option<TriageWorkerHandle> {
+    spawn_triage_worker(codex_home)
+}
+
+#[cfg(test)]
+fn spawn_default_worker(_codex_home: PathBuf, _cwd: PathBuf) -> Option<TriageWorkerHandle> {
+    // The TUI test suite constructs many ChatWidgets. Keep their constructors free of
+    // background disk I/O; warning-triage tests opt in via `for_codex_home_blocking`.
+    None
+}
+
+fn spawn_triage_worker(codex_home: PathBuf) -> Option<TriageWorkerHandle> {
+    let (op_tx, op_rx) = sync_channel::<PersistenceOp>(LOG_CHANNEL_CAPACITY);
+    let snapshot = Arc::new(SharedSnapshot::default());
+    let pending_state = Arc::new(Mutex::new(None));
+    let worker_snapshot = Arc::clone(&snapshot);
+    let worker_pending_state = Arc::clone(&pending_state);
+    let spawned = std::thread::Builder::new()
+        .name("warning-triage".into())
+        .spawn(move || {
+            run_triage_worker(codex_home, op_rx, worker_snapshot, worker_pending_state);
+        });
+    match spawned {
+        Ok(_) => Some(TriageWorkerHandle {
+            op_tx,
+            snapshot,
+            pending_state,
+        }),
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to spawn warning-triage worker");
+            None
+        }
+    }
+}
+
+fn run_triage_worker(
+    codex_home: PathBuf,
+    op_rx: Receiver<PersistenceOp>,
+    snapshot: Arc<SharedSnapshot>,
+    pending_state: Arc<Mutex<Option<TriageStateFile>>>,
+) {
+    let rules_path = codex_home.join(RULES_FILENAME);
+    let state_path = codex_home.join(STATE_FILENAME);
+    let mut rules_mtime: Option<SystemTime> = None;
+    let mut state_mtime: Option<SystemTime> = None;
+    let mut last_poll = Instant::now();
+
+    // Publish the initial snapshot before entering the event loop so the first frame
+    // after construction can use persisted rules and suppressions.
+    poll_and_publish(
+        &codex_home,
+        &rules_path,
+        &state_path,
+        &mut rules_mtime,
+        &mut state_mtime,
+        &snapshot,
+    );
+
+    loop {
+        match op_rx.recv_timeout(WORKER_POLL_INTERVAL) {
+            Ok(op) => match op {
+                PersistenceOp::AppendLog(record) => append_log_record(&codex_home, record),
+                PersistenceOp::FlushState => {
+                    if let Some(state) = pending_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        if let Err(err) = save_state_file_locked(&codex_home, &state) {
+                            tracing::warn!(path = %codex_home.display(), error = %err, "Failed to save warning-triage-state.json");
+                        }
+                    }
+                }
+                #[cfg(test)]
+                PersistenceOp::Barrier(reply) => {
+                    if let Some(state) = pending_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        let _ = save_state_file_locked(&codex_home, &state);
+                    }
+                    let _ = reply.send(());
+                }
+            },
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+
+        if last_poll.elapsed() >= STATE_RELOAD_INTERVAL {
+            poll_and_publish(
+                &codex_home,
+                &rules_path,
+                &state_path,
+                &mut rules_mtime,
+                &mut state_mtime,
+                &snapshot,
+            );
+            last_poll = Instant::now();
+        }
+    }
+
+    // The engine dropped its sender; persist anything still queued before exiting.
+    if let Some(state) = pending_state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        let _ = save_state_file_locked(&codex_home, &state);
+    }
+}
+
+fn poll_and_publish(
+    codex_home: &Path,
+    rules_path: &Path,
+    state_path: &Path,
+    rules_mtime: &mut Option<SystemTime>,
+    state_mtime: &mut Option<SystemTime>,
+    snapshot: &SharedSnapshot,
+) {
+    let next_rules_mtime = file_mtime(rules_path);
+    let next_state_mtime = file_mtime(state_path);
+    if next_rules_mtime == *rules_mtime && next_state_mtime == *state_mtime {
+        return;
+    }
+    let loaded = match load_snapshot_from_disk(codex_home) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            tracing::warn!(
+                path = %state_path.display(),
+                error = %err,
+                "Failed to load warning-triage-state.json; keeping prior state"
+            );
+            return;
+        }
+    };
+    *rules_mtime = next_rules_mtime;
+    *state_mtime = next_state_mtime;
+    let mut pending = snapshot
+        .snapshot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *pending = Some(loaded);
+}
+
+fn append_log_record(codex_home: &Path, record: WarningLogRecord) {
+    if let Err(err) = std::fs::create_dir_all(codex_home) {
+        tracing::warn!(path = %codex_home.display(), error = %err, "Failed to create warning log directory");
+        return;
+    }
+    let log_path = codex_home.join(LOG_FILENAME);
+    if let Ok(meta) = std::fs::metadata(&log_path)
+        && meta.len() >= LOG_MAX_BYTES
+    {
+        let rotated = codex_home.join(LOG_ROTATED_FILENAME);
+        if let Err(err) = std::fs::rename(&log_path, rotated) {
+            tracing::warn!(path = %log_path.display(), error = %err, "Failed to rotate warning log");
+        }
+    }
+    let line = match serde_json::to_string(&record) {
+        Ok(line) => line,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to serialize warning log record");
+            return;
+        }
+    };
+    match OpenOptions::new().create(true).append(true).open(&log_path) {
+        Ok(mut file) => {
+            if let Err(err) = writeln!(file, "{line}") {
+                tracing::warn!(path = %log_path.display(), error = %err, "Failed to append warning log record");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(path = %log_path.display(), error = %err, "Failed to open warning log");
+        }
+    }
+}
+
+fn save_state_file_locked(codex_home: &Path, state: &TriageStateFile) -> std::io::Result<()> {
+    std::fs::create_dir_all(codex_home)?;
+    let lock_path = codex_home.join(STATE_LOCK_FILENAME);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&lock_path)?;
+    let _lock = FileLockGuard::acquire(lock_file, STATE_LOCK_TIMEOUT)?;
+
+    let state_path = codex_home.join(STATE_FILENAME);
+    // Read-merge-write under the lock so a concurrent Codex session's suppressions
+    // are preserved instead of being overwritten by this session's stale snapshot.
+    let mut disk = load_state_file(&state_path)?;
+    merge_state(&mut disk, state);
+    let payload = serde_json::to_string_pretty(&disk)
+        .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))?;
+    let tmp_path = codex_home.join(format!("{STATE_FILENAME}.tmp.{}", std::process::id()));
+    let result = (|| {
+        std::fs::write(&tmp_path, payload)?;
+        if let Ok(file) = File::open(&tmp_path) {
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, &state_path)?;
+        Ok::<(), std::io::Error>(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+fn merge_state(disk: &mut TriageStateFile, new: &TriageStateFile) {
+    disk.schema_version = disk.schema_version.max(new.schema_version);
+    for (key, record) in &new.suppressed_patterns {
+        let replace = disk
+            .suppressed_patterns
+            .get(key)
+            .is_none_or(|existing| existing.updated_at <= record.updated_at);
+        if replace {
+            disk.suppressed_patterns.insert(key.clone(), record.clone());
+        }
+    }
+    for (key, value) in &new.classifications {
+        disk.classifications
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
+    }
+}
+
+struct FileLockGuard {
+    file: File,
+}
+
+impl FileLockGuard {
+    fn acquire(file: File, timeout: Duration) -> std::io::Result<Self> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { file }),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "warning triage state lock timed out",
+                    ));
+                }
+                Err(TryLockError::Error(err)) => return Err(err),
+            }
+        }
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 #[cfg(test)]

@@ -10,4 +10,4 @@ expression: "draw(&view, 40, 9)"
   remediation instructions.
   Details retained in full, including
 
-  k keep & next · esc dismiss & close
+  s suppress · k keep & next

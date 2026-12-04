@@ -25,4 +25,4 @@ expression: screen(&tui)
 
 
 
-  k keep & next · esc dismiss & close · ⌃o copy
+  s suppress · k keep & next · esc dismiss & close · ⌃o copy

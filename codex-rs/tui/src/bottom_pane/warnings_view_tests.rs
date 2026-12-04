@@ -73,6 +73,45 @@ fn warning_pages_copy_only_the_current_diagnostic() {
 }
 
 #[test]
+fn warnings_show_suppress_hint_for_a_single_collapsed_group_at_80_columns() {
+    let (tx, _) = unbounded_channel();
+    let data = vec![WarningEntry {
+        id: WarningId::Message("triage-group:skill_load_error".into()),
+        source: "Startup · Skills (×20)".into(),
+        details: "Collapsed 20 warnings in `skill_load_error` (Skills). Press `d` to dismiss all, `s` to suppress this category persistently, or Ctrl+T for full transcript.".into(),
+    }];
+    let view = WarningsView::new(
+        data,
+        Arc::default(),
+        RuntimeKeymap::defaults(),
+        AppEventSender::new(tx),
+    );
+    let screen = draw(&view, /*width*/ 80, /*height*/ 12);
+    assert!(
+        screen.contains("s suppress"),
+        "single collapsed group must advertise suppress at 80 columns: {screen}"
+    );
+}
+
+#[test]
+fn warnings_footer_truncates_cleanly_when_narrow() {
+    let (tx, _) = unbounded_channel();
+    let view = WarningsView::new(
+        entries(),
+        Arc::default(),
+        RuntimeKeymap::defaults(),
+        AppEventSender::new(tx),
+    );
+    let screen = draw(&view, /*width*/ 40, /*height*/ 12);
+    assert!(
+        screen
+            .lines()
+            .all(|line| crate::width::display_width(line) <= /*width*/ 40),
+        "footer must truncate cleanly at 40 columns: {screen}"
+    );
+}
+
+#[test]
 fn warning_pages_wrap_and_scroll_long_diagnostics() {
     let (tx, _) = unbounded_channel();
     let mut data = entries();
@@ -293,7 +332,12 @@ fn warnings_suppress_emits_persistent_suppress_event() {
         AppEventSender::new(tx),
     );
     assert!(!key(&mut view, KeyCode::Char('s')));
-    assert!(draw(&view, /*width*/ 80, /*height*/ 12).contains("2 of 2"));
+    let screen = draw(&view, /*width*/ 80, /*height*/ 12);
+    assert!(screen.contains("2 of 2"));
+    assert!(
+        screen.contains("s suppress"),
+        "suppress hint must remain visible at 80 columns: {screen}"
+    );
     assert!(key(&mut view, KeyCode::Esc));
     view.close();
     let mut got_suppressed = Vec::new();

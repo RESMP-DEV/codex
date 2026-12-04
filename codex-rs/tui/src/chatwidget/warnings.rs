@@ -53,10 +53,13 @@ impl WarningDisplayState {
     }
 
     pub(crate) fn suppress_entries(&mut self, entries: &[WarningEntry]) {
-        self.triage
-            .suppress_entries(entries, "user_suppress", "suppressed via warnings viewer");
+        let suppressed = self.triage.suppress_entries(
+            entries,
+            "user_suppress",
+            "suppressed via warnings viewer",
+        );
         self.dismissed
-            .extend(entries.iter().map(|e| (e.id.clone(), e.details.clone())));
+            .extend(suppressed.iter().map(|e| (e.id.clone(), e.details.clone())));
         self.synced_cells = None;
     }
 
@@ -147,6 +150,9 @@ impl super::ChatWidget {
         });
         state.count = state.visible_entries(cells).len();
         state.synced_cells = Some(cells.to_vec());
+        if triage_changed {
+            self.request_redraw();
+        }
     }
 
     pub(crate) fn warning_notice_at(

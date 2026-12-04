@@ -1711,20 +1711,27 @@ fn inherited_thread_permissions(
     // must validate the original selector with the saved approval policy. Sending
     // the fallback would hide a disallowed full-access request paired with Never.
     if explicit_permissions && sandbox == Some(codex_app_server_protocol::SandboxMode::ReadOnly) {
-        let layers = &config.config_layer_stack;
-        let toml = codex_core::config::deserialize_config_toml_with_base(
-            layers.effective_config(),
-            config.codex_home.as_path(),
-        )?;
-        match codex_config::resolve_permission_config(layers, &toml, overrides.sandbox_mode) {
-            Some(codex_config::PermissionConfig::Legacy { mode, .. }) => {
-                sandbox = Some(mode.into())
+        if let Some(id) = overrides.default_permissions.as_deref() {
+            // A named profile is the explicit selector; do not let the managed
+            // downgrade resolve it back to the thread's legacy sandbox mode.
+            permissions = Some(id.to_owned());
+            sandbox = None;
+        } else {
+            let layers = &config.config_layer_stack;
+            let toml = codex_core::config::deserialize_config_toml_with_base(
+                layers.effective_config(),
+                config.codex_home.as_path(),
+            )?;
+            match codex_config::resolve_permission_config(layers, &toml, overrides.sandbox_mode) {
+                Some(codex_config::PermissionConfig::Legacy { mode, .. }) => {
+                    sandbox = Some(mode.into())
+                }
+                Some(codex_config::PermissionConfig::Named { id }) => {
+                    permissions = Some(id.to_owned());
+                    sandbox = None;
+                }
+                None => {}
             }
-            Some(codex_config::PermissionConfig::Named { id }) => {
-                permissions = Some(id.to_owned());
-                sandbox = None;
-            }
-            None => {}
         }
     }
     Ok(InheritedThreadPermissions {

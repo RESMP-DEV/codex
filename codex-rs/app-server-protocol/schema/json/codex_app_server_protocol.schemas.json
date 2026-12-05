@@ -10817,6 +10817,16 @@
               "null"
             ]
           },
+          "allowedModelProviders": {
+            "description": "Permitted inference provider IDs. An empty list permits no inference.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "allowedPermissionProfiles": {
             "additionalProperties": {
               "type": "boolean"
@@ -16384,6 +16394,13 @@
           },
           "httpOrigin": {
             "description": "HTTP origin of the effective configured endpoint, including plugin servers. Excludes credentials, path, query, and fragment; null for non-HTTP transports.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "httpUrl": {
+            "description": "Full configured HTTP endpoint URL, including any path and query. Null for stdio. Older servers omit this field.",
             "type": [
               "string",
               "null"

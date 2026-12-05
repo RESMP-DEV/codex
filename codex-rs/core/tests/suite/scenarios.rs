@@ -196,6 +196,9 @@ mod code_mode_settled_helpers;
 #[path = "scenarios_command_sessions_tests.rs"]
 mod command_sessions;
 
+#[path = "scenarios_config_tools_tests.rs"]
+mod config_tools;
+
 #[path = "scenarios_strict_3p_cache.rs"]
 mod strict_3p_cache;
 
@@ -1670,10 +1673,14 @@ async fn astra_kickoff_with_skills_plugins_and_remote_compaction() -> Result<()>
     Ok(())
 }
 
-#[test_case::test_case(false; "descriptions")]
-#[test_case::test_case(true; "omit_descriptions")]
+#[test_case::test_case(false, false; "descriptions")]
+#[test_case::test_case(true, false; "omit_descriptions")]
+#[test_case::test_case(true, true; "compress_paths")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn astra_plugin_policy_limits_visible_skills(omit_descriptions: bool) -> Result<()> {
+async fn astra_plugin_policy_limits_visible_skills(
+    omit_descriptions: bool,
+    compress_paths: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -1735,6 +1742,10 @@ enabled = true
                 .features
                 .set_enabled(Feature::OmitSkillDescriptions, omit_descriptions)
                 .expect("set omit_skill_descriptions feature");
+            config
+                .features
+                .set_enabled(Feature::CompressSkillPaths, compress_paths)
+                .expect("set compress_skill_paths feature");
             config.chatgpt_base_url = chatgpt_base_url;
             config.workspace_roots = vec![config.cwd.clone()];
         })
@@ -1750,7 +1761,9 @@ enabled = true
 
     let requests = mock.requests();
     insta::assert_snapshot!(
-        if omit_descriptions {
+        if compress_paths {
+            "astra_plugin_policy_with_compressed_skill_paths"
+        } else if omit_descriptions {
             "astra_plugin_policy_without_skill_descriptions"
         } else {
             "astra_plugin_policy_limits_visible_skills"
@@ -3959,6 +3972,157 @@ async fn guardian_checkpoint_migration_request_history() -> Result<()> {
             .into_owned();
     }
     insta::assert_snapshot!("guardian_checkpoint_migration", snapshot);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_mcp_provider_choice_tool_history() -> Result<()> {
+    use codex_config::test_support::CloudConfigBundleFixture;
+    use codex_protocol::config_types::WebSearchMode;
+    use core_test_support::apps_test_server::AppsTestServer;
+    use core_test_support::apps_test_server::search_capable_apps_builder;
+    use core_test_support::responses::ev_tool_search_call;
+    use core_test_support::responses::namespace_child_tool;
+    use core_test_support::responses::sse_completed;
+
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    const CONNECTOR: &str = "connector_openai_search_service";
+    let tools = ["web_run", "legal_search"]
+        .into_iter()
+        .map(|action| {
+            json!({
+                "name": format!("search_service.{action}"),
+                "title": action,
+                "description": "Search",
+                "inputSchema": {"type": "object"},
+                "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": true},
+                "_meta": {
+                    "connector_id": CONNECTOR,
+                    "connector_name": "Search",
+                    "_codex_apps": {
+                        "resource_uri": format!("/{CONNECTOR}/link_search_service/{action}"),
+                        "contains_mcp_source": true,
+                        "connector_id": CONNECTOR,
+                    },
+                },
+            })
+        })
+        .collect();
+    let apps =
+        AppsTestServer::mount_with_tools(&server, Arc::new(std::sync::Mutex::new(tools))).await?;
+    let cases = [
+        (
+            "MCP selected",
+            Some(true),
+            WebSearchMode::Live,
+            false,
+            (false, true, false),
+        ),
+        (
+            "Native selected",
+            Some(false),
+            WebSearchMode::Live,
+            false,
+            (true, false, false),
+        ),
+        (
+            "MCP selected with search off",
+            Some(true),
+            WebSearchMode::Disabled,
+            false,
+            (false, false, false),
+        ),
+        (
+            "Legacy handoff with native search off",
+            None,
+            WebSearchMode::Disabled,
+            false,
+            (false, false, true),
+        ),
+        (
+            "Legacy client with managed search off",
+            None,
+            WebSearchMode::Disabled,
+            true,
+            (false, false, false),
+        ),
+    ];
+    let mock = mount_sse_sequence(
+        &server,
+        (0..cases.len())
+            .flat_map(|index| {
+                [
+                    sse(vec![
+                        ev_tool_search_call("find-search", &serde_json::json!({"query":"Search"})),
+                        ev_completed(&format!("find-search-{index}")),
+                    ]),
+                    sse_completed(&format!("search-plan-{index}")),
+                ]
+            })
+            .collect(),
+    )
+    .await;
+    for (label, choice, mode, managed, _) in cases {
+        let mut builder =
+            search_capable_apps_builder(apps.chatgpt_base_url.clone()).with_config(move |config| {
+                config.use_search_mcp = choice;
+                config.web_search_mode.set(mode).unwrap();
+                config
+                    .features
+                    .disable(Feature::StandaloneWebSearch)
+                    .unwrap();
+            });
+        if managed {
+            builder = builder.with_cloud_config_bundle(
+                CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                    r#"allowed_web_search_modes = ["disabled"]"#,
+                ),
+            );
+        }
+        let test = builder.build_with_auto_env(&server).await?;
+        core_test_support::wait_for_mcp_server(&test.codex, "codex_apps").await?;
+        test.submit_turn(label).await?;
+    }
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), cases.len() * 2);
+    for (pair, (label, _, _, _, expected)) in requests.as_chunks::<2>().0.iter().zip(cases) {
+        let namespace = "mcp__codex_apps__search";
+        let direct = |action| pair[0].tool_by_name(namespace, action).is_some();
+        let discovery = pair[1].tool_search_output("find-search");
+        let deferred = |action| namespace_child_tool(&discovery, namespace, action).is_some();
+        let body = pair[0].body_json();
+        let hosted = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["type"] == "web_search");
+        assert_eq!(
+            (
+                hosted,
+                direct("_service_web_run"),
+                deferred("_service_web_run")
+            ),
+            expected,
+            "{label}"
+        );
+        assert_eq!(
+            (
+                direct("_service_legal_search"),
+                deferred("_service_legal_search")
+            ),
+            (false, true),
+            "{label}"
+        );
+    }
+    insta::assert_snapshot!(context_snapshot::format_request_history_snapshot(
+        "The launch choice selects ordinary search while Legal Search keeps its Apps exposure.",
+        &requests,
+        &ContextSnapshotOptions::default()
+            .rewrite_known_segments()
+            .include_request_settings(),
+    ));
     Ok(())
 }
 

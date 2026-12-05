@@ -12,6 +12,7 @@ use codex_history::RetainedContextEvent;
 use codex_history::RetainedUserMessage;
 use codex_history::RolloutItem;
 use codex_history::UserInputOrigin;
+use codex_message_board::AgentMessageBoard;
 use codex_message_board::SubscriptionChange;
 use codex_message_board::UpsertChannelRequest;
 use codex_protocol::config_types::ApprovalsReviewer;
@@ -236,7 +237,7 @@ async fn activity_routes_committed_posts_in_source_order(in_memory: bool) -> any
     let binding = thread
         .get::<crate::ActorReviewer>()
         .context("attached reviewer")?
-        .binding(Arc::clone(board))?;
+        .binding(board.clone())?;
     let inbox = &binding.inbox;
     for channel in ["release", "releases-copy"] {
         inbox
@@ -278,6 +279,16 @@ async fn activity_routes_committed_posts_in_source_order(in_memory: bool) -> any
     host.release.notify_one();
     routed.next().await?;
     routed.next().await?;
+    if in_memory {
+        let bytes = crate::feedback_board(&test.thread_manager, root)
+            .await
+            .context("live board")?;
+        let export: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let release = &export["channels"][0];
+        assert_eq!(release["name"], "release");
+        assert_eq!(release["description"], "Release policy");
+        assert_eq!(release["posts"][0]["evidence"]["original"], second_original);
+    }
     // Either channel's copy of the first original is valid. Resolve the IDs the worker selected.
     let mut queued_originals = Vec::new();
     for (ordinal, message_id) in inbox.queued_posts() {
@@ -362,7 +373,9 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     )
     .await?;
     let reader = writer.read_only_handle();
-    for channel in ["release", "audit"] {
+    // A 512-byte destination whose JSON encoding would overflow the board's retry key.
+    let release = "release\\".repeat(64);
+    for channel in [release.as_str(), "audit"] {
         writer
             .upsert_channel(
                 root,
@@ -377,7 +390,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     let inbox = delivery.register(subscriber);
     let subscribe = async |inbox: &Arc<ActorInbox>| {
         inbox
-            .set_subscription("release".into(), SubscriptionChange::Subscribe)
+            .set_subscription(release.clone(), SubscriptionChange::Subscribe)
             .await
     };
     let cancellation = CancellationToken::new();
@@ -387,7 +400,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
             .append(
                 &writer,
                 AppendRequest {
-                    request_id: id.request_id(channel)?,
+                    request_id: id.request_id(channel),
                     destination: PostDestination::Channel(channel.into()),
                     text: serde_json::to_string(
                         &json!({"id":{"ordinal":ordinal}, "original":text}),
@@ -400,10 +413,10 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
             .await
     };
 
-    append(/*ordinal*/ 1, "release", "before subscription").await?;
+    append(/*ordinal*/ 1, &release, "before subscription").await?;
     subscribe(&inbox).await?;
     let large = "é".repeat(20_010);
-    append(/*ordinal*/ 2, "release", &large).await?;
+    append(/*ordinal*/ 2, &release, &large).await?;
     let through = inbox.len();
     assert_eq!(through, 1);
     let audit_only = delivery.register(ThreadId::new());
@@ -416,7 +429,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     let root_inbox = delivery.register(root);
     subscribe(&root_inbox).await?;
     let revoke = async |channel: &str| append(/*ordinal*/ 3, channel, "stop the release").await;
-    revoke("release").await?;
+    revoke(&release).await?;
     host.fail_clock.store(true, Ordering::SeqCst);
     assert!(revoke("audit").await.is_err());
     assert!(audit_only.queued_posts().is_empty());
@@ -435,7 +448,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
             .is_empty()
     );
     subscribe(&reloaded_inbox).await?;
-    revoke("release").await?;
+    revoke(&release).await?;
     assert!(audit_only.queued_posts().is_empty());
     revoke("audit").await?;
     assert!(matches!(audit_only.queued_posts().as_slice(), [(3, _)]));
@@ -443,9 +456,9 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     assert_eq!(root_inbox.len(), 0);
     assert_eq!(reloaded_inbox.len(), 0);
     inbox
-        .set_subscription("release".into(), SubscriptionChange::Unsubscribe)
+        .set_subscription(release.clone(), SubscriptionChange::Unsubscribe)
         .await?;
-    append(/*ordinal*/ 4, "release", "after reload").await?;
+    append(/*ordinal*/ 4, &release, "after reload").await?;
     assert_eq!(reloaded_inbox.len(), 1);
     assert!(host.notifications.lock().unwrap().is_empty());
 
@@ -559,7 +572,6 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots(
     use codex_core::config::Config;
     use codex_core::config::LoaderOverrides;
     use codex_core::guardian_review::AttachedReviewer;
-    use codex_core::guardian_review::ShadowIntake;
     use codex_core::guardian_review::ShadowReviewer;
     use codex_extension_api::ExtensionData;
     use codex_extension_api::ExtensionRegistryBuilder;
@@ -717,6 +729,14 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots(
         .thread_extension_init
         .insert(InheritedSessionId(root.into()));
     let child = test.thread_manager.start_thread(options).await?.thread;
+    let child_id = child.startup_metadata().thread_id;
+    if overflow.is_none() {
+        assert!(
+            crate::feedback_board(&test.thread_manager, child_id)
+                .await
+                .is_none()
+        );
+    }
     let child_store = child.thread_extension_data();
     let source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
         parent_thread_id: root,
@@ -818,13 +838,11 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots(
             ]),
         ).await;
         append(/*order*/ 2, message_kib).await?;
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            old_reviewer.cancellation.cancelled(),
-        )
+        tokio::time::timeout(Duration::from_secs(10), async {
+            old_reviewer.cancellation.cancelled().await;
+            child_reviewer.cancellation.cancelled().await;
+        })
         .await?;
-        let intake = child_store.get::<ShadowIntake>().context("child intake")?;
-        assert!(intake.is_stopped());
         assert_eq!(route.requests().len(), expected_calls);
         // Channel summaries include post counts and the last message ID.
         assert_eq!(board.list_channels(root, query).await?, before);
@@ -909,6 +927,11 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots(
     let new_reviewer = thread.get::<ShadowReviewer>().context("fresh reviewer")?;
     assert!(!Arc::ptr_eq(&old_reviewer.reviewer, &new_reviewer.reviewer));
     assert!(!new_reviewer.cancellation.is_cancelled());
+    assert!(
+        crate::feedback_board(&test.thread_manager, child_id)
+            .await
+            .is_none()
+    );
 
     // The same child rejoins the fresh board on its next turn.
     turns
@@ -921,11 +944,17 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots(
         .get::<ShadowReviewer>()
         .context("fresh child reviewer")?;
     assert!(!new_child.cancellation.is_cancelled());
+    let export = crate::feedback_board(&test.thread_manager, child_id)
+        .await
+        .context("re-enrolled child's shadow board")?;
+    let export: serde_json::Value = serde_json::from_slice(&export)?;
+    assert_eq!(export["root_thread_id"], serde_json::json!(root));
+    assert_eq!(export["shadow"], true);
     let reader = Arc::downgrade(&new_worker.reader);
     let binding = child_store
         .get::<crate::ActorReviewer>()
         .context("child actor")?
-        .binding(Arc::clone(&new_worker.reader))?;
+        .binding(new_worker.reader.clone())?;
     let inbox = Arc::downgrade(&binding.inbox);
     drop(binding);
     drop(new_worker);
@@ -954,7 +983,7 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots(
     assert!(reader.upgrade().is_none());
     assert!(inbox.upgrade().is_none());
 
-    // Both a surviving actor and one that never had a reviewer report the root's failure.
+    // Surviving and newly created children stay detached after the root's failure.
     turns
         .on_turn_start(codex_extension_api::TurnStartInput {
             thread_store: child_store,
@@ -972,20 +1001,13 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots(
             thread_store: &late_child,
         })
         .await;
-    let actors = [thread, child_store, &late_child];
-    for actor in actors {
+    for actor in [thread, child_store, &late_child] {
         assert!(actor.get::<ShadowReviewer>().is_none());
         assert!(actor.get::<crate::ActorReviewer>().is_none());
-        let intake = actor.get::<ShadowIntake>().context("intake status")?;
-        assert!(intake.is_stopped());
     }
 
     // Re-enroll after failure so thread shutdown still exercises a running board.
     settings.on_config_changed(&session, thread, &config, &disabled);
-    for actor in actors {
-        let intake = actor.get::<ShadowIntake>().context("intake status")?;
-        assert!(!intake.is_stopped());
-    }
     settings.on_config_changed(&session, thread, &disabled, &config);
     turns.on_turn_start(start()).await;
     enrollment.drain().await;

@@ -10,6 +10,7 @@ use crate::tools::effective_tool_mode;
 use crate::tools::handlers::ApplyPatchHandler;
 use crate::tools::handlers::CodeModeExecuteHandler;
 use crate::tools::handlers::CodeModeWaitHandler;
+use crate::tools::handlers::ConfigTool;
 use crate::tools::handlers::CurrentTimeHandler;
 use crate::tools::handlers::DynamicToolHandler;
 use crate::tools::handlers::ENVIRONMENT_ID_DESCRIPTION;
@@ -197,13 +198,27 @@ pub(crate) fn build_tool_router(
         standalone_web_search_tool.as_slice(),
     );
 
-    finalize_tool_router(
+    let router = finalize_tool_router(
         turn_context,
         model_info,
         registry,
         hosted_specs,
         &session.services.tool_search_handler_cache,
-    )
+    )?;
+    // The skill calls both tools by their Code Mode names. Check what those
+    // names resolve to after exclusions and collisions.
+    let exposes = |tool: ConfigTool| {
+        let name = tool.tool_name();
+        let key = codex_tools::code_mode_name_for_tool_name(&name);
+        router.code_mode_tool_names().get(&key) == Some(&name)
+    };
+    if turn_context.config.features.enabled(Feature::ConfigTools)
+        && exposes(ConfigTool::List)
+        && exposes(ConfigTool::Update)
+    {
+        step_store.insert(codex_skills_extension::ShowSettingsSkill);
+    }
+    Ok(router)
 }
 
 /// Use the effective mode because the model can override the thread's configured mode.
@@ -224,13 +239,15 @@ fn apply_mcp_tool_exposure_policy(
 ) {
     let mut omitted_exposures_by_tool = HashMap::new();
     let apps_config = apps_config_from_layer_stack(&turn_context.config.config_layer_stack);
+    let catalog = &mcp.config().mcp_server_catalog;
+    let strict = code_mode_only_strict_3p_tools(turn_context, model_info);
     for tool in mcp.tools() {
         let tool_name = tool.canonical_tool_name();
         // Disabled, denied, app-only and over-budget MCP tools are absent from this set.
         if !registered_mcp_tools.contains(&tool_name) {
             continue;
         }
-        let Some(server) = mcp.config().mcp_server_catalog.server(tool.server_key()) else {
+        let Some(server) = catalog.server(tool.server_key()) else {
             continue;
         };
         omitted_exposures_by_tool
@@ -242,7 +259,7 @@ fn apply_mcp_tool_exposure_policy(
                     .and_then(|id| apps_config.as_ref()?.apps.get(id))
                     .and_then(|app| app.omit_tools_from.as_deref())
                     .unwrap_or_default();
-                server
+                let mut omitted = server
                     .config()
                     .omit_tools_from
                     .as_deref()
@@ -250,7 +267,16 @@ fn apply_mcp_tool_exposure_policy(
                     .iter()
                     .chain(connector_omissions)
                     .copied()
-                    .collect::<ToolExposures>()
+                    .collect::<ToolExposures>();
+
+                if !strict
+                    && turn_context.config.use_search_mcp == Some(true)
+                    && crate::mcp_tool_exposure::is_search_web_run(tool, catalog)
+                    && !omitted.contains(ToolExposures::DIRECT)
+                {
+                    omitted.insert(ToolExposures::DEFERRED);
+                }
+                omitted
             });
     }
 
@@ -259,7 +285,7 @@ fn apply_mcp_tool_exposure_policy(
         let Some(omitted_exposures) = omitted_exposures_by_tool.get(&tool_name) else {
             continue;
         };
-        if code_mode_only_strict_3p_tools(turn_context, model_info) {
+        if strict {
             // Ignore MCP/app omit_tools_from; eligible tools must stay deferred in exec.
             // Log conflicts without adding a warning to the model's prompt.
             if omitted_exposures.intersects(ToolExposures::DEFERRED | ToolExposures::CODE_MODE) {
@@ -576,15 +602,15 @@ pub(crate) fn finalize_tool_router(
         && turn_context.session_source.get_agent_path().is_some()
         && !agents.disable_native_tools
     {
-        for name in ["send_message", "stop_agent"] {
+        for name in [v3_report_tool(turn_context), "stop_agent"] {
             let tool = ToolName::new(agents.tool_namespace.clone(), name);
             if !router.exposes_tool(&tool)
                 || !router
                     .registered_tool(&tool)
-                    .is_some_and(|tool| tool.is_trusted)
+                    .is_some_and(|tool| is_native_agent_tool(tool, turn_context))
             {
                 return Err(CodexErrorDetails::InvalidRequest(format!(
-                    "V3 worker needs {tool}. Check the model and tool policy."
+                    "V3 worker needs `{name}`. Check the multi-agent configuration, model and tool policy."
                 ))
                 .into());
             }
@@ -743,7 +769,8 @@ fn hosted_model_tool_specs(
         && registered_extension_tool_names.contains(&ToolName::namespaced("web", "run"));
     // `Some(Cached/Live/Disabled)` are the options for mode when standalone search is unavailable
     // and the provider supports hosted search. `None` prevents emitting a hosted search tool.
-    let web_search_mode = (!standalone_web_search_available
+    let web_search_mode = (turn_context.config.use_search_mcp != Some(true)
+        && !standalone_web_search_available
         && turn_context.provider.capabilities().web_search)
         .then_some(turn_context.config.web_search_mode.value());
     let web_search_config = web_search_mode
@@ -797,6 +824,21 @@ fn collab_tools_enabled(turn_context: &TurnContext, model_info: &ModelInfo) -> b
     }
 }
 
+pub(super) fn is_native_agent_tool(tool: &RegisteredTool, turn: &TurnContext) -> bool {
+    let name = tool.runtime.tool_name();
+    // The board registers post as a built-in extension. Client and MCP tools can share its name.
+    name.namespace == turn.config.multi_agent_v2.tool_namespace
+        && (tool.is_trusted || (name.name == "post" && !tool.runtime.is_third_party_tool()))
+}
+
+fn v3_report_tool(turn_context: &TurnContext) -> &'static str {
+    if turn_context.config.multi_agent_v2.disable_direct_message {
+        "post"
+    } else {
+        "send_message"
+    }
+}
+
 fn required_child_management_tool_names(
     turn_context: &TurnContext,
     model_info: &ModelInfo,
@@ -813,7 +855,7 @@ fn required_child_management_tool_names(
         ),
         MultiAgentVersion::V3 => (
             turn_context.config.multi_agent_v2.tool_namespace.as_deref(),
-            &["send_message", "stop_agent", "list_agents"],
+            &[v3_report_tool(turn_context), "stop_agent", "list_agents"],
         ),
         MultiAgentVersion::V2 => (
             turn_context.config.multi_agent_v2.tool_namespace.as_deref(),
@@ -1398,6 +1440,25 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
         });
     }
 
+    let code_mode = &turn_context.config.code_mode;
+    if features.enabled(Feature::ConfigTools)
+        && !turn_context.root_capabilities_restricted
+        && !code_mode
+            .excluded_tool_namespaces
+            .iter()
+            .chain(&code_mode.direct_only_tool_namespaces)
+            .any(|name| name == ConfigTool::NAMESPACE)
+        && matches!(
+            effective_tool_mode(turn_context, context.model_info),
+            ToolMode::CodeMode | ToolMode::CodeModeOnly
+        )
+    {
+        registry.add_with_exposure(ConfigTool::List, ToolExposure::Deferred);
+        if turn_context.supports_elicitation() {
+            registry.add_with_exposure(ConfigTool::Update, ToolExposure::Deferred);
+        }
+    }
+
     if features.enabled(Feature::TokenBudget) {
         let messages = model_messages.context_management();
         registry.add_with_exposure(
@@ -1439,8 +1500,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
         registry.add(SleepHandler);
     }
 
-    // Exec cancels every elicitation, so it cannot fulfill plugin or connector install requests.
-    if turn_context.app_server_client_name.as_deref() != Some("codex_exec")
+    if turn_context.supports_elicitation()
         && tool_suggest_enabled(turn_context)
         && let Some(candidates) = context
             .tool_suggest_candidates
@@ -1496,6 +1556,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
         if multi_agent_v2_enabled(turn_context) {
             let model_messages = ResolvedModelMessages::from_model(context.model_info);
             let v3 = turn_context.multi_agent_version == MultiAgentVersion::V3;
+            let disable_direct_message = turn_context.config.multi_agent_v2.disable_direct_message;
             // The catalog's V2 descriptions promise automatic results and queue-only messages.
             // V3 shares argument schemas, but selects descriptions for its own delivery rules.
             let description = |tool_name| {
@@ -1507,6 +1568,15 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                     return catalog;
                 }
                 match tool_name {
+                    "spawn_agent" if disable_direct_message => Some(
+                        "Spawn a worker. Its canonical path is your path followed by its task name. Subscribe to a channel and tell the worker to post results there. Use fork_turns to choose how much history it inherits.",
+                    ),
+                    "wait_agent" if disable_direct_message => Some(
+                        "Wait for a notification, new user input or timeout. Read the agreed channel for worker results.",
+                    ),
+                    "stop_agent" if disable_direct_message && catalog.is_none() => Some(
+                        "Stop a worker's current turn and release its slot. Before stopping yourself, post your result and include your parent in agents_to_notify. A failed post in the same batch or pending input keeps your turn running. Posts do not resume stopped workers.",
+                    ),
                     "spawn_agent" => Some(
                         "Spawn a worker to handle the specified task. Its canonical path is your path followed by its task name. Workers report results using send_message. Use fork_turns to choose how much history they inherit.",
                     ),
@@ -1575,7 +1645,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                 );
                 registry.register_trusted_with_native_review(spawn, exposure, native_review);
             }
-            if v3 || !turn_context.config.multi_agent_v2.disable_direct_message {
+            if !disable_direct_message {
                 registry.register_trusted_with_native_review(
                     multi_agent_v2_handler(
                         SendMessageHandlerV2,
@@ -1619,7 +1689,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                 multi_agent_v2_handler(
                     stop,
                     tool_namespace,
-                    model_messages.multi_agent_tool_description_override(stop.name()),
+                    description(stop.name()),
                     model_messages.multi_agent_tool_parameters_override(stop.name()),
                 ),
                 exposure,
@@ -1727,7 +1797,8 @@ fn append_extension_tool_executors(
     executors: impl IntoIterator<Item = Arc<dyn ToolExecutor>>,
     registry: &mut ToolRegistry,
 ) -> Option<ToolName> {
-    let standalone_web_search_enabled = standalone_web_search_enabled(turn_context, model_info);
+    let standalone_web_search_enabled = turn_context.config.use_search_mcp != Some(true)
+        && standalone_web_search_enabled(turn_context, model_info);
     let web_search_mode_on = turn_context.config.web_search_mode.value() != WebSearchMode::Disabled;
     let mut standalone_web_search_tool = None;
 

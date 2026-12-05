@@ -2211,6 +2211,7 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
     let reason =
         crate::experimental_api::ExperimentalApi::experimental_reason(&ConfigRequirements {
             model_provider: None,
+            allowed_model_providers: None,
             model_providers: None,
             allowed_login_methods: None,
             application: None,
@@ -2717,6 +2718,7 @@ fn mcp_server_status_serializes_absent_server_info_as_null() {
             runtime_status: None,
             plugin_id: None,
             http_origin: None,
+            http_url: None,
             server_info: None,
             tools: HashMap::new(),
             resources: Vec::new(),
@@ -2735,6 +2737,7 @@ fn mcp_server_status_serializes_absent_server_info_as_null() {
                 "runtimeStatus": null,
                 "pluginId": null,
                 "httpOrigin": null,
+                "httpUrl": null,
                 "serverInfo": null,
                 "serverCapabilities": null,
                 "toolListMeta": null,
@@ -2772,6 +2775,7 @@ fn mcp_server_status_accepts_older_inventory_without_runtime_status() {
             runtime_status: None,
             plugin_id: None,
             http_origin: None,
+            http_url: None,
             server_info: None,
             tools: HashMap::new(),
             resources: Vec::new(),
@@ -2856,6 +2860,7 @@ fn mcp_server_status_serializes_absent_server_info_metadata_as_null() {
             runtime_status: None,
             plugin_id: Some("lookup@test".to_string()),
             http_origin: None,
+            http_url: None,
             server_info: Some(McpServerInfo {
                 name: "lookup-server".to_string(),
                 title: None,
@@ -2881,6 +2886,7 @@ fn mcp_server_status_serializes_absent_server_info_metadata_as_null() {
                 "runtimeStatus": null,
                 "pluginId": "lookup@test",
                 "httpOrigin": null,
+                "httpUrl": null,
                 "serverCapabilities": null,
                 "toolListMeta": null,
                 "serverInfo": {

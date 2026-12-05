@@ -212,11 +212,22 @@ impl Session {
             String::new()
         };
         let mut world_state = WorldState::default();
-        let mut sessions =
-            crate::unified_exec::command_sessions_state(&self.services.unified_exec_manager).await;
-        sessions.polling_unavailable = !step_context
-            .tool_router
-            .exposes_tool(&ToolName::plain("write_stdin"));
+        let sessions = if turn_context
+            .config
+            .features
+            .enabled(Feature::CommandSessionsWorldState)
+        {
+            let mut sessions =
+                crate::unified_exec::command_sessions_state(&self.services.unified_exec_manager)
+                    .await;
+            sessions.polling_unavailable = !step_context
+                .tool_router
+                .exposes_tool(&ToolName::plain("write_stdin"));
+            sessions
+        } else {
+            // Clear any handles already shown before the feature was disabled.
+            Default::default()
+        };
         world_state.add_section(sessions);
         let extension_metrics = super::extension_metrics::from_session_telemetry(
             step_context.session_telemetry.clone(),
@@ -524,7 +535,10 @@ impl Session {
             super::multi_agents::effective_multi_agent_mode(step_context),
         )
         .with_namespace(v2_namespace.clone());
-        if let Some(usage_hint_text) = super::multi_agents::usage_hint_text(step_context) {
+        if let Some(usage_hint_text) = super::multi_agents::usage_hint_text(
+            step_context,
+            self.services.local_agent_runtime.subagent_limit_override(),
+        ) {
             let usage_hint =
                 MultiAgentUsageHintState::new(usage_hint_text).with_namespace(v2_namespace.clone());
             multi_agent_mode = multi_agent_mode.with_usage_hint(&usage_hint);

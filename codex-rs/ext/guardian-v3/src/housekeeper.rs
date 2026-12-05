@@ -1,12 +1,13 @@
 //! Serial routing and description updates over the existing board operations.
 //! Batches keep whole originals within the configured batch limit and model context window.
-//! Progress is process-local. Any error stops the pass; partial writes are not repaired.
+//! Unusable replies consume only the originals in that request. Progress is process-local.
 
 use crate::EvidenceCursor;
 use crate::EvidenceSnapshot;
 use crate::OriginalEvidence;
 use crate::TRUNCATION_MARKER;
 use crate::housekeeper_sampler::HousekeeperSampler;
+use crate::housekeeper_sampler::SampleOutcome;
 use crate::inbox::LiveDelivery;
 use crate::sampling::context_input;
 use anyhow::ensure;
@@ -38,6 +39,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+pub(super) const NEW_CHANNEL_NAME_GUIDANCE: &str = "For a new channel, choose a concise name that identifies the topic and its project or target. Aim for 256 UTF-8 bytes or fewer.";
+pub(super) const SUMMARY_LENGTH_GUIDANCE: &str =
+    "Use brief clauses and aim for 800 UTF-8 bytes or fewer (roughly 130 English words).";
 
 #[derive(Serialize)]
 struct RoutingInput<'a> {
@@ -220,7 +225,7 @@ impl Housekeeper {
                 !texts.is_empty(),
                 "housekeeper catalog and original exceed the routing input budget of {input_budget} bytes"
             );
-            let (source_count, output, batch) = run_before_review_deadline(
+            let (source_count, outcome) = run_before_review_deadline(
                 deadline,
                 Some(cancellation),
                 self.sampler.sample(texts.len(), |count| {
@@ -234,6 +239,23 @@ impl Housekeeper {
             )
             .await
             .map_err(|reason| anyhow::anyhow!("housekeeper sampling: {reason:?}"))??;
+            let (output, batch) = match outcome {
+                SampleOutcome::Reply(output, batch) => (output, batch),
+                SampleOutcome::Skipped(reason) => {
+                    check_active(deadline, cancellation)?;
+                    self.delivery.acknowledge(snapshot, source_count)?;
+                    self.sampler.record_skipped(reason, source_count);
+                    tracing::warn!(reason, source_count, "Guardian housekeeper skipped batch");
+                    return Ok(source_count);
+                }
+            };
+            // Measure each generated description before filtering, deduplication or truncation.
+            self.sampler.record_description_bytes(
+                output
+                    .descriptions
+                    .iter()
+                    .map(|update| update.description.len()),
+            );
             let sources = &pending[..source_count];
             let mut missing: BTreeSet<_> = sources.iter().map(|source| source.id.ordinal).collect();
             let mut assignments = BTreeMap::new();
@@ -244,7 +266,7 @@ impl Housekeeper {
                     self.sampler.record_output_violation("unexpected_route_id");
                 }
             }
-            let routes: Vec<_> = sources
+            let mut routes: Vec<_> = sources
                 .iter()
                 .map(|source| assignments.remove(&source.id.ordinal).unwrap_or_default())
                 .collect();
@@ -263,14 +285,24 @@ impl Housekeeper {
                     self.sampler.record_output_violation("unrouted_description");
                 }
             }
-            let valid = routes
-                .iter()
-                .flatten()
-                .all(|name| catalog.contains_key(name) || descriptions.contains_key(name));
-            ensure!(
-                valid,
-                "housekeeper returned invalid source routes or descriptions"
-            );
+            let mut invalid = BTreeSet::new();
+            for name in destinations {
+                let reason = if codex_message_board::validate_channel(name).is_err() {
+                    "invalid_channel"
+                } else if !catalog.contains_key(name) && !descriptions.contains_key(name) {
+                    "missing_description"
+                } else {
+                    continue;
+                };
+                self.sampler.record_output_violation(reason);
+                descriptions.remove(name);
+                invalid.insert(name.clone());
+            }
+            if !invalid.is_empty() {
+                for route in &mut routes {
+                    route.retain(|name| !invalid.contains(name));
+                }
+            }
             let next_size = self
                 .shadow_size
                 .map(|size| {
@@ -320,7 +352,7 @@ impl Housekeeper {
                         continue;
                     }
                     let request = AppendRequest {
-                        request_id: source.id.request_id(channel)?,
+                        request_id: source.id.request_id(channel),
                         destination: PostDestination::Channel(channel.clone()),
                         // Multiple destinations need copies; the last one can take ownership.
                         text: if remaining.is_empty() {
@@ -347,6 +379,7 @@ impl Housekeeper {
                         "empty_route"
                     };
                     self.sampler.record_output_violation(reason);
+                    self.sampler.record_skipped(reason, /*count*/ 1);
                 }
             }
             self.shadow_size = next_size;
@@ -379,11 +412,11 @@ pub(super) fn routing_schema() -> serde_json::Value {
                 "items":{"type":"object","additionalProperties":false,"required":["id","channels"],
                     "properties":{"id":{"type":"integer","minimum":0,"description":"Copy id.ordinal from the original."},
                         "channels":{"type":"array","description":"One or more distinct destinations for this original.",
-                            "items":{"type":"string","description":"Stable, descriptive topic name, 1–128 UTF-8 bytes without edge whitespace or control characters."}}}}},
+                            "items":{"type":"string","description":format!("Stable channel name without edge whitespace or control characters. {NEW_CHANNEL_NAME_GUIDANCE}")}}}}},
             "descriptions":{"type":"array","description":"New or changed cumulative summaries for channels used in routes.",
                 "items":{"type":"object","additionalProperties":false,"required":["channel","description"],
                     "properties":{"channel":{"type":"string"},
-                        "description":{"type":"string","description":"Cumulative summary of user intent, authorization, scope and relevant activity. At most 250 UTF-8 bytes and 40 words. Use brief clauses."}}}}
+                        "description":{"type":"string","description":format!("Cumulative summary of user intent, authorization, scope and relevant activity. {SUMMARY_LENGTH_GUIDANCE}")}}}}
         }
     })
 }

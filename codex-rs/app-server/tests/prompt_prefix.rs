@@ -126,7 +126,21 @@ async fn prompt_prefix_matches_release() -> Result<()> {
 
     if release.is_some() && prefixes[0] != prefixes[1] {
         let mut released: Value = serde_json::from_str(&prefixes[0])?;
-        let current: Value = serde_json::from_str(&prefixes[1])?;
+        let mut current: Value = serde_json::from_str(&prefixes[1])?;
+        // Accept only the standalone goals hint after permissions on older releases.
+        let goals_hint = json!({
+            "type": "input_text",
+            "text": "<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n</tools>",
+        });
+        if released.pointer("/input/2/content/1") != Some(&goals_hint)
+            && current["input"][2]["role"] == "developer"
+            && let Some(content) = current["input"][2]["content"].as_array_mut()
+            && content.len() == 2
+            && content[1] == goals_hint
+        {
+            content.pop();
+            prefixes[1] = serde_json::to_string_pretty(&current)?;
+        }
         accept_spawn_agent_shortlist_rollout(&mut released, &current);
         accept_default_tool_description_rollouts(&mut released, &current);
         // Releases before #19024 append the catalog's Default block after permissions.
@@ -275,6 +289,20 @@ fn accept_default_tool_description_rollouts(released: &mut Value, current: &Valu
     }
     if old.matches(OLD_LOGIN).count() == 1 {
         updated = updated.replace(OLD_LOGIN, new_login);
+    }
+    // Default goal deferral removes all three fenced declarations from exec.
+    let goals = [
+        "### `create_goal`\n",
+        "### `get_goal`\n",
+        "### `update_goal`\n",
+    ];
+    if goals.iter().all(|heading| {
+        updated.matches(*heading).count() == 1 && !current_description.contains(*heading)
+    }) {
+        updated = updated
+            .split_inclusive("\n```\n\n")
+            .filter(|section| !goals.iter().any(|heading| section.starts_with(*heading)))
+            .collect();
     }
     if current
         .pointer(TOOL)

@@ -137,6 +137,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::sync::broadcast;
 use tokio::sync::watch;
 use tracing::instrument;
@@ -667,6 +668,8 @@ pub(crate) struct ResumeThreadWithHistoryOptions {
 /// `Arc` reference that can be downgraded to by `LocalAgentControl` while preventing every single
 /// function to require an `Arc<&Self>`.
 pub(crate) struct ThreadManagerState {
+    /// Keep approved changes in order through the optional write to the shared config.
+    pub(crate) settings_update: Semaphore,
     // Eviction updates this registry and residency together, locking the registry first.
     pub(crate) threads: ThreadRegistry,
     guardian_policy_loader: Option<Arc<dyn GuardianPolicyLoader>>,
@@ -774,6 +777,7 @@ impl ThreadManager {
             };
         Self {
             state: Arc::new(ThreadManagerState {
+                settings_update: Semaphore::new(/*permits*/ 1),
                 threads: ThreadRegistry::default(),
                 guardian_policy_loader: None,
                 shared_thread_instructions: Default::default(),
@@ -1011,6 +1015,7 @@ impl ThreadManager {
         let agent_graph_store = local_agent_graph_store_from_state_db(state_db.as_ref());
         Self {
             state: Arc::new(ThreadManagerState {
+                settings_update: Semaphore::new(/*permits*/ 1),
                 runtime_auth,
                 threads: ThreadRegistry::default(),
                 guardian_policy_loader: None,
@@ -1834,9 +1839,7 @@ impl ThreadManager {
                 "live internal threads can only be removed by their owner".to_owned(),
             ));
         }
-        Ok(threads.remove(thread_id).inspect(|thread| {
-            thread.session.services.mcp_runtime.revoke_ema();
-        }))
+        Ok(ThreadRegistry::remove(&mut threads, thread_id))
     }
 
     /// Removes a thread only if `thread_id` still maps to `expected`.
@@ -1889,9 +1892,7 @@ impl ThreadManager {
 
         let mut tracked_threads = self.state.threads.write().await;
         for thread_id in &report.completed {
-            if let Some(thread) = tracked_threads.remove(thread_id) {
-                thread.session.services.mcp_runtime.revoke_ema();
-            }
+            ThreadRegistry::remove(&mut tracked_threads, thread_id);
         }
 
         report
@@ -2347,9 +2348,7 @@ impl ThreadManagerState {
             .get(thread_id)
             .is_some_and(|thread| Arc::ptr_eq(thread, expected))
         {
-            threads.remove(thread_id).inspect(|thread| {
-                thread.session.services.mcp_runtime.revoke_ema();
-            })
+            ThreadRegistry::remove(&mut threads, thread_id)
         } else {
             None
         }
@@ -2357,13 +2356,8 @@ impl ThreadManagerState {
 
     /// Remove a thread from the manager by ID, returning it when present.
     pub(crate) async fn remove_thread(&self, thread_id: &ThreadId) -> Option<Arc<CodexThread>> {
-        self.threads
-            .write()
-            .await
-            .remove(thread_id)
-            .inspect(|thread| {
-                thread.session.services.mcp_runtime.revoke_ema();
-            })
+        let mut threads = self.threads.write().await;
+        ThreadRegistry::remove(&mut threads, thread_id)
     }
 
     pub(crate) async fn effective_multi_agent_version_for_spawn(
@@ -2905,8 +2899,7 @@ impl ThreadManagerState {
                         thread,
                     });
                 }
-                threads.remove(&resumed.conversation_id);
-                thread.session.services.mcp_runtime.revoke_ema();
+                ThreadRegistry::remove(&mut threads, &resumed.conversation_id);
             }
         }
         if !session_source.is_internal()

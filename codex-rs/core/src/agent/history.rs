@@ -231,7 +231,10 @@ impl LocalAgentRuntime {
                 retain_in_children: parent_metadata.retain_in_children,
                 retained_source: parent_metadata.retained_source,
                 history_truncation_token_limit: parent_metadata.history_truncation_token_limit,
+                tool_audio_budget_applied: parent_metadata.tool_audio_budget_applied,
                 image_replay_sources: parent_metadata.image_replay_sources,
+                file_audio_transcripts: parent_metadata.file_audio_transcripts,
+                omitted_tool_audio_transcripts: parent_metadata.omitted_tool_audio_transcripts,
                 inherited_user_message: true,
                 ..Default::default()
             });
@@ -426,6 +429,7 @@ pub(super) async fn prepare_forked_history(
                 &parent_config.multi_agent_v2,
                 ResolvedMultiAgentMessages::for_roles(multi_agent_version, /*model*/ None),
                 !parent_config.update_plan_enabled,
+                /*subagent_limit*/ None,
             );
             [parent_usage_hints.root, parent_usage_hints.subagent]
                 .into_iter()
@@ -572,6 +576,11 @@ pub(super) async fn prepare_forked_history(
                     &config.multi_agent_v2,
                     ResolvedMultiAgentMessages::for_roles(multi_agent_version, /*model*/ None),
                     !config.update_plan_enabled,
+                    parent_thread
+                        .session
+                        .services
+                        .local_agent_runtime
+                        .subagent_limit_override(),
                 )
                 .subagent
             })

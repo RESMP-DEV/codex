@@ -73,6 +73,7 @@ use codex_config::McpServerTransportConfig;
 use codex_config::types::AuthKeyringBackendKind;
 use codex_config::types::OAuthCredentialsStoreMode;
 use codex_connectors::ConnectorRuntimeContext;
+use codex_connectors::ConnectorRuntimeSnapshot;
 use codex_exec_server::Environment;
 use codex_login::AuthChangeState;
 use codex_otel::auth_storage::AuthStorageOriginator;
@@ -94,6 +95,7 @@ use codex_rmcp_client::StreamableHttpBearerToken;
 use codex_rmcp_client::StreamableHttpRedirectMode;
 use codex_rmcp_client::ToolWithConnectorId;
 use codex_rmcp_client::is_authentication_required_error;
+use codex_rmcp_client::startup_http_status;
 use futures::future::BoxFuture;
 use futures::future::FutureExt;
 use futures::future::Shared;
@@ -477,22 +479,19 @@ impl ManagedClientStartup {
             // HTTP startup and the optional grace deadline share one warning gate.
             if let Err(StartupOutcomeError::Failed {
                 error: detail,
+                http_status,
                 is_authentication_required,
                 ..
             }) = &outcome
             {
                 if let Some(warning_emitted) = startup_warning_emitted {
-                    let status = detail
-                        .split_once("unexpected server response: HTTP ")
-                        .and_then(|(_, response)| response.split_once(':'))
-                        .and_then(|(status, _)| status.parse::<u16>().ok());
                     let reason = if *is_authentication_required {
                         "authentication required; sign in to the MCP server"
-                    } else if status == Some(403) {
+                    } else if *http_status == Some(403) {
                         "HTTP 403 Forbidden"
-                    } else if status == Some(404) {
+                    } else if *http_status == Some(404) {
                         "HTTP 404 Not Found"
-                    } else if status.is_some() {
+                    } else if http_status.is_some() {
                         "HTTP response error"
                     } else if detail.contains("certificate") {
                         "TLS certificate error"
@@ -584,13 +583,9 @@ impl AsyncManagedClient {
         let is_codex_apps_mcp_server = server_name == CODEX_APPS_MCP_SERVER_NAME;
         let reconnect_server_key = server_key.clone();
         let reconnect_tx_event = tx_event.clone();
-        let cached_server_info = if is_codex_apps_mcp_server {
-            codex_apps_tools_cache_context
-                .as_ref()
-                .and_then(ConnectorRuntimeContext::cached_server_info)
-        } else {
-            None
-        };
+        let cached_server_info = codex_apps_tools_cache_context
+            .as_ref()
+            .and_then(ConnectorRuntimeContext::cached_server_info);
         let startup_complete = Arc::new(AtomicBool::new(false));
         let startup_warning_emitted = matches!(
             server.config().transport,
@@ -831,10 +826,25 @@ impl AsyncManagedClient {
                 .is_some_and(McpToolCatalogCacheContext::has_tools)
     }
 
-    pub(crate) fn cached_tools_or(&self, fallback: Option<Vec<ToolInfo>>) -> Option<Vec<ToolInfo>> {
-        self.codex_apps_tools_cache_context
-            .as_ref()
-            .and_then(ConnectorRuntimeContext::current_tools)
+    async fn apps_startup_snapshot(&self) -> Option<Arc<ConnectorRuntimeSnapshot<ToolInfo>>> {
+        let context = self.codex_apps_tools_cache_context.as_ref()?;
+        tokio::select! {
+            biased;
+            snapshot = context.load_snapshot() => snapshot,
+            // A failed startup can still advertise the pending persisted catalog.
+            // Publication by a successful reconnect wakes this reader as well.
+            Ok(_) | Err(StartupOutcomeError::Cancelled) = self.client() => None,
+            _ = self.cancel_token.cancelled() => None,
+        }
+    }
+
+    pub(crate) async fn cached_tools_or(
+        &self,
+        fallback: Option<Vec<ToolInfo>>,
+    ) -> Option<Vec<ToolInfo>> {
+        self.apps_startup_snapshot()
+            .await
+            .map(|snapshot| snapshot.tools().to_vec())
             .or_else(|| {
                 self.tool_catalog_cache_context
                     .as_ref()
@@ -842,16 +852,10 @@ impl AsyncManagedClient {
             })
     }
 
-    pub(crate) fn cached_catalog(&self) -> Option<(Vec<ToolInfo>, Option<Arc<serde_json::Value>>)> {
-        self.codex_apps_tools_cache_context
-            .as_ref()
-            .and_then(|context| {
-                context
-                    .current_catalog_snapshot()
-                    .map(|snapshot| (snapshot.tools().to_vec(), snapshot.shared_tool_list_meta()))
-                    // Older caches still supply tools without discovery-scoped metadata.
-                    .or_else(|| context.current_tools().map(|tools| (tools, None)))
-            })
+    async fn cached_catalog(&self) -> Option<(Vec<ToolInfo>, Option<Arc<serde_json::Value>>)> {
+        self.apps_startup_snapshot()
+            .await
+            .map(|snapshot| (snapshot.tools().to_vec(), snapshot.shared_tool_list_meta()))
             .or_else(|| {
                 self.tool_catalog_cache_context
                     .as_ref()
@@ -863,13 +867,15 @@ impl AsyncManagedClient {
         &self,
     ) -> Result<(Vec<ToolInfo>, Option<Arc<serde_json::Value>>), StartupOutcomeError> {
         if !self.startup_complete.load(Ordering::Acquire)
-            && let Some(catalog) = self.cached_catalog()
+            && let Some(catalog) = self.cached_catalog().await
         {
             Ok(catalog)
         } else {
             match self.client().await {
                 Ok(client) => Ok(client.listed_catalog().await),
-                Err(error) if self.is_codex_apps_mcp_server => self.cached_catalog().ok_or(error),
+                Err(error) if self.is_codex_apps_mcp_server => {
+                    self.cached_catalog().await.ok_or(error)
+                }
                 Err(error) => Err(error),
             }
         }
@@ -885,6 +891,7 @@ pub(crate) enum StartupOutcomeError {
     #[error("MCP startup failed: {error}")]
     Failed {
         error: String,
+        http_status: Option<u16>,
         is_authentication_required: bool,
         is_ema_authentication_required: bool,
         shutdown: Option<StartupShutdown>,
@@ -920,6 +927,7 @@ impl From<anyhow::Error> for StartupOutcomeError {
         let is_authentication_required = is_authentication_required_error(&error);
         Self::Failed {
             error: format!("{error:#}"),
+            http_status: startup_http_status(&error),
             is_authentication_required,
             is_ema_authentication_required: is_authentication_required
                 && (error.downcast_ref::<EmaTokenSourceError>().is_some()

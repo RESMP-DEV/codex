@@ -11,6 +11,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::ThreadGoal;
 use codex_protocol::protocol::ThreadGoalStatus;
 use codex_protocol::protocol::validate_thread_goal_objective;
+use codex_tools::ToolExposure;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -24,6 +25,7 @@ use crate::runtime::GoalDaybreakSelection;
 use crate::runtime::GoalRuntimeHandle;
 use crate::spec::CREATE_GOAL_TOOL_NAME;
 use crate::spec::GET_GOAL_TOOL_NAME;
+use crate::spec::GOALS_NAMESPACE;
 use crate::spec::UPDATE_GOAL_TOOL_NAME;
 use crate::spec::create_create_goal_tool;
 use crate::spec::create_get_goal_tool;
@@ -33,6 +35,7 @@ use crate::steering::GOAL_OBJECTIVE_CONTEXT;
 #[derive(Clone)]
 pub(crate) struct GoalToolExecutor {
     pub(crate) execution_allowed: bool,
+    pub(crate) exposure: ToolExposure,
     kind: GoalToolKind,
     thread_id: ThreadId,
     state_db: Arc<codex_state::StateRuntime>,
@@ -88,6 +91,7 @@ impl GoalToolExecutor {
     ) -> Self {
         Self {
             kind: GoalToolKind::Get,
+            exposure: ToolExposure::Direct,
             execution_allowed: true,
             thread_id,
             state_db,
@@ -109,6 +113,7 @@ impl GoalToolExecutor {
     ) -> Self {
         Self {
             kind: GoalToolKind::Create(runtime.clone()),
+            exposure: ToolExposure::Direct,
             execution_allowed: true,
             thread_id: runtime.thread_id(),
             state_db,
@@ -130,6 +135,7 @@ impl GoalToolExecutor {
     ) -> Self {
         Self {
             kind: GoalToolKind::Update,
+            exposure: ToolExposure::Direct,
             execution_allowed: true,
             thread_id,
             state_db,
@@ -143,12 +149,17 @@ impl GoalToolExecutor {
 }
 
 impl ToolExecutor for GoalToolExecutor {
+    fn exposure(&self) -> ToolExposure {
+        self.exposure
+    }
+
     fn tool_name(&self) -> ToolName {
-        ToolName::plain(match self.kind {
+        let name = match self.kind {
             GoalToolKind::Get => GET_GOAL_TOOL_NAME,
             GoalToolKind::Create(_) => CREATE_GOAL_TOOL_NAME,
             GoalToolKind::Update => UPDATE_GOAL_TOOL_NAME,
-        })
+        };
+        ToolName::namespaced(GOALS_NAMESPACE, name)
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {

@@ -530,7 +530,9 @@ pub(crate) async fn run_turn(
         &turn_context.session_source,
     );
     let mut completion_hooks = TurnCompletionHooks::default();
-    let mut stop_hook_active = false;
+    // A turn that starts from a Stop hook block continues that chain, so its
+    // Stop hook observes the block as active.
+    let mut stop_hook_active = sess.input_queue.take_next_turn_stop_hook_active().await;
     // A steer can reopen sampling within the same turn. Keep its aggregate until the turn ends.
     let turn_diff_tracker = turn_context
         .extension_data
@@ -890,6 +892,22 @@ pub(crate) async fn run_turn(
                         if let Some(hook_prompt_message) =
                             build_hook_prompt_message(&stop_outcome.continuation_fragments)
                         {
+                            if stop_outcome.start_new_turn {
+                                // Hand the block to a new turn so the client shows a
+                                // clean turn boundary instead of a same-turn continuation.
+                                let next_turn_item =
+                                    ResponseItemEnvelope::new(hook_prompt_message.clone());
+                                if sess
+                                    .input_queue
+                                    .enqueue_next_turn_response_item(next_turn_item)
+                                    .await
+                                {
+                                    sess.input_queue.set_next_turn_stop_hook_active().await;
+                                    break;
+                                }
+                                // The handoff failed. Fall back to the same-turn
+                                // continuation so the block is never dropped.
+                            }
                             sess.record_response_item_and_emit_turn_item(
                                 &turn_context,
                                 &step_context.settings.model_info,

@@ -86,6 +86,9 @@ pub struct StopOutcome {
     pub should_block: bool,
     pub block_reason: Option<String>,
     pub continuation_fragments: Vec<HookPromptFragment>,
+    /// Codex extension: the block should start a new turn instead of continuing
+    /// the current one.
+    pub start_new_turn: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -95,6 +98,7 @@ struct StopHandlerData {
     should_block: bool,
     block_reason: Option<String>,
     continuation_fragments: Vec<HookPromptFragment>,
+    start_new_turn: bool,
 }
 
 pub(crate) fn preview(
@@ -125,6 +129,7 @@ pub(crate) async fn run(engine: &ClaudeHooksEngine, request: StopRequest) -> Sto
             should_block: false,
             block_reason: None,
             continuation_fragments: Vec::new(),
+            start_new_turn: false,
         };
     }
 
@@ -240,6 +245,7 @@ pub(crate) async fn run(engine: &ClaudeHooksEngine, request: StopRequest) -> Sto
         should_block: aggregate.should_block,
         block_reason: aggregate.block_reason,
         continuation_fragments: aggregate.continuation_fragments,
+        start_new_turn: aggregate.start_new_turn,
     }
 }
 
@@ -371,6 +377,7 @@ fn parse_completed(
     let mut should_block = false;
     let mut block_reason = None;
     let mut continuation_prompt = None;
+    let mut start_new_turn = false;
     let hook_event_name = match handler.event_name {
         HookEventName::Stop | HookEventName::SubagentStop => handler.event_name,
         event_name => {
@@ -429,6 +436,7 @@ fn parse_completed(
                             should_block = true;
                             block_reason = Some(reason.clone());
                             continuation_prompt = Some(reason.clone());
+                            start_new_turn = parsed.start_new_turn;
                             entries.push(HookOutputEntry {
                                 kind: HookOutputEntryKind::Feedback,
                                 text: reason,
@@ -524,6 +532,7 @@ fn parse_completed(
             should_block,
             block_reason,
             continuation_fragments,
+            start_new_turn,
         },
         completion_order: 0,
     }
@@ -555,6 +564,11 @@ fn aggregate_results<'a>(
     } else {
         Vec::new()
     };
+    // Only a blocking handler can request the new-turn handoff.
+    let start_new_turn = should_block
+        && results
+            .iter()
+            .any(|result| result.should_block && result.start_new_turn);
 
     StopHandlerData {
         should_stop,
@@ -562,6 +576,7 @@ fn aggregate_results<'a>(
         should_block,
         block_reason,
         continuation_fragments,
+        start_new_turn,
     }
 }
 
@@ -586,6 +601,7 @@ fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> StopOu
         should_block: block_reason.is_some(),
         block_reason,
         continuation_fragments,
+        start_new_turn: false,
     }
 }
 
@@ -847,9 +863,27 @@ mod tests {
                     hook_run_id: parsed.completed.run.id.clone(),
                     metadata: codex_protocol::models::ContentItemMetadata::harness(),
                 }],
+                start_new_turn: false,
             }
         );
         assert_eq!(parsed.completed.run.status, HookRunStatus::Blocked);
+    }
+
+    #[test]
+    fn block_decision_with_new_turn_requests_a_new_turn() {
+        let parsed = parse_completed(
+            &handler(),
+            run_result(
+                Some(0),
+                r#"{"decision":"block","reason":"start fresh","newTurn":true}"#,
+                "",
+            ),
+            Some("turn-1".to_string()),
+        );
+
+        assert!(parsed.data.should_block);
+        assert!(parsed.data.start_new_turn);
+        assert_eq!(parsed.data.block_reason.as_deref(), Some("start fresh"));
     }
 
     #[test]
@@ -900,6 +934,7 @@ mod tests {
                 should_block: false,
                 block_reason: None,
                 continuation_fragments: Vec::new(),
+                start_new_turn: false,
             }
         );
         assert_eq!(parsed.completed.run.status, HookRunStatus::Stopped);
@@ -925,6 +960,7 @@ mod tests {
                     hook_run_id: parsed.completed.run.id.clone(),
                     metadata: codex_protocol::models::ContentItemMetadata::harness(),
                 }],
+                start_new_turn: false,
             }
         );
         assert_eq!(parsed.completed.run.status, HookRunStatus::Blocked);
@@ -1009,6 +1045,7 @@ mod tests {
                 continuation_fragments: vec![HookPromptFragment::from_single_hook(
                     "first", "run-1",
                 )],
+                start_new_turn: false,
             },
             &StopHandlerData {
                 should_stop: false,
@@ -1018,6 +1055,7 @@ mod tests {
                 continuation_fragments: vec![HookPromptFragment::from_single_hook(
                     "second", "run-2",
                 )],
+                start_new_turn: false,
             },
         ]);
 
@@ -1032,6 +1070,7 @@ mod tests {
                     HookPromptFragment::from_single_hook("first", "run-1"),
                     HookPromptFragment::from_single_hook("second", "run-2"),
                 ],
+                start_new_turn: false,
             }
         );
     }

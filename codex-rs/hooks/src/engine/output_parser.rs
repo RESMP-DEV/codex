@@ -59,6 +59,8 @@ pub(crate) struct StopOutput {
     pub should_block: bool,
     pub reason: Option<String>,
     pub invalid_block_reason: Option<String>,
+    /// Codex extension: the hook asked for the block to start a new turn.
+    pub start_new_turn: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -293,6 +295,7 @@ pub(crate) fn parse_stop(stdout: &str) -> Option<StopOutput> {
         wire.universal,
         wire.decision,
         wire.reason,
+        wire.new_turn.unwrap_or(false),
         "Stop",
     ))
 }
@@ -303,6 +306,7 @@ pub(crate) fn parse_subagent_stop(stdout: &str) -> Option<StopOutput> {
         wire.universal,
         wire.decision,
         wire.reason,
+        /*start_new_turn*/ false,
         "SubagentStop",
     ))
 }
@@ -311,6 +315,7 @@ fn stop_output(
     universal: HookUniversalOutputWire,
     decision: Option<BlockDecisionWire>,
     reason: Option<String>,
+    start_new_turn: bool,
     event_name: &str,
 ) -> StopOutput {
     let should_block = matches!(decision, Some(BlockDecisionWire::Block));
@@ -328,6 +333,7 @@ fn stop_output(
         should_block: should_block && invalid_block_reason.is_none(),
         reason,
         invalid_block_reason,
+        start_new_turn,
     }
 }
 

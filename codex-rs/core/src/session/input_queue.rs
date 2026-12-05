@@ -167,6 +167,12 @@ pub(crate) struct InputQueue {
     activity_tx: watch::Sender<InputQueueActivity>,
     controller: Option<(ThreadId, Arc<dyn AgentControl>, watch::Receiver<bool>)>,
     mailbox_pending_mails: Mutex<VecDeque<PendingMailboxCommunication>>,
+    /// Response items queued for the next turn, such as a Stop hook block that
+    /// starts a new turn instead of continuing the current one.
+    pending_next_turn_items: Mutex<Vec<ResponseItemEnvelope>>,
+    /// Whether the next turn continues a Stop hook block, so its Stop hook
+    /// observes `stop_hook_active`.
+    pending_next_turn_stop_hook_active: Mutex<bool>,
     pub(super) pending_work_wake: Notify,
 }
 
@@ -195,6 +201,8 @@ impl InputQueue {
             activity_tx,
             controller: None,
             mailbox_pending_mails: Mutex::new(VecDeque::new()),
+            pending_next_turn_items: Mutex::new(Vec::new()),
+            pending_next_turn_stop_hook_active: Mutex::new(false),
             pending_work_wake: Notify::new(),
         }
     }
@@ -298,12 +306,41 @@ impl InputQueue {
             .collect()
     }
 
+    /// Queue a response item as the first input of the next turn.
+    ///
+    /// Returns `false` when the queue cannot accept the handoff, so the caller
+    /// can fall back to the same-turn continuation instead of dropping it.
+    pub(crate) async fn enqueue_next_turn_response_item(&self, item: ResponseItemEnvelope) -> bool {
+        let Ok(mut pending) = self.pending_next_turn_items.try_lock() else {
+            return false;
+        };
+        pending.push(item);
+        true
+    }
+
+    /// Mark the next turn as continuing a Stop hook block.
+    pub(crate) async fn set_next_turn_stop_hook_active(&self) {
+        let mut active = self.pending_next_turn_stop_hook_active.lock().await;
+        *active = true;
+    }
+
+    /// Take the Stop hook block flag for the turn that is starting.
+    pub(crate) async fn take_next_turn_stop_hook_active(&self) -> bool {
+        let mut active = self.pending_next_turn_stop_hook_active.lock().await;
+        std::mem::replace(&mut *active, false)
+    }
+
+    pub(crate) async fn has_pending_next_turn_items(&self) -> bool {
+        !self.pending_next_turn_items.lock().await.is_empty()
+    }
+
     pub(crate) async fn has_pending_mailbox_items(&self) -> bool {
         !self.mailbox_pending_mails.lock().await.is_empty()
             || self
                 .controller
                 .as_ref()
                 .is_some_and(|(_, _, updates)| *updates.borrow())
+            || self.has_pending_next_turn_items().await
     }
 
     /// Native and injected mail qualify only while the matching turn still accepts mail.
@@ -333,6 +370,7 @@ impl InputQueue {
     pub(crate) async fn has_trigger_turn_mailbox_items(&self) -> bool {
         self.has_mailbox_items_matching(|mail| mail.trigger_turn)
             .await
+            || self.has_pending_next_turn_items().await
     }
 
     pub(crate) async fn has_mailbox_items_matching(
@@ -353,9 +391,17 @@ impl InputQueue {
     }
 
     pub(crate) async fn pending_wake_options(&self) -> Option<TurnStartOptions> {
+        // Read the next-turn flag before taking the mailbox lock, so no lock is
+        // held across the await below.
+        let has_next_turn_items = self.has_pending_next_turn_items().await;
         let mut mails = self.mailbox_pending_mails.lock().await;
         self.read_mailbox(&mut mails);
-        let mut options = Self::trigger_turn_options(&mails)?;
+        let mut options = match Self::trigger_turn_options(&mails) {
+            Some(options) => options,
+            // Work queued for the next turn still has to wake the session.
+            None if has_next_turn_items => TurnStartOptions::default(),
+            None => return None,
+        };
         if let Some(mail) = mails.iter().find(|mail| mail.communication.trigger_turn) {
             options.initiating_agent_path = Some(mail.communication.author.clone());
         }
@@ -393,16 +439,20 @@ impl InputQueue {
     }
 
     pub(crate) async fn drain_mailbox_input_items(&self) -> (Vec<TurnInput>, TurnStartOptions) {
+        // Items queued for the next turn become the first inputs of that turn.
+        // Take them before the mailbox lock so no lock is held across an await.
+        let next_turn_items = std::mem::take(&mut *self.pending_next_turn_items.lock().await);
         let mut pending_mails = self.mailbox_pending_mails.lock().await;
         self.read_mailbox(&mut pending_mails);
         let start_options = Self::trigger_turn_options(&pending_mails).unwrap_or_default();
-        let items = pending_mails
+        let mut items: Vec<TurnInput> = pending_mails
             .drain(..)
             .flat_map(|mail| {
                 std::iter::once(TurnInput::InterAgentCommunication(mail.communication))
                     .chain(mail.injected_after.into_iter().map(TurnInput::ResponseItem))
             })
             .collect();
+        items.extend(next_turn_items.into_iter().map(TurnInput::ResponseItem));
         (items, start_options)
     }
 

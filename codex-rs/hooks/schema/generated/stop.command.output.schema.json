@@ -22,6 +22,11 @@
       ],
       "default": null
     },
+    "newTurn": {
+      "default": null,
+      "description": "Codex extension: a blocking Stop hook can start a new turn instead of continuing the current one. The block reason is delivered as the first input of the new turn. Absent or false keeps the same-turn behavior.",
+      "type": "boolean"
+    },
     "reason": {
       "default": null,
       "description": "Claude requires `reason` when `decision` is `block`; we enforce that semantic rule during output parsing rather than in the JSON schema.",

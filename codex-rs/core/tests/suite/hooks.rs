@@ -101,6 +101,7 @@ use tracing_test::traced_test;
 
 const FIRST_CONTINUATION_PROMPT: &str = "Retry with exactly the phrase meow meow meow.";
 const SECOND_CONTINUATION_PROMPT: &str = "Now tighten it to just: meow.";
+const NEW_TURN_CONTINUATION_PROMPT: &str = "Start a fresh turn and finish the lighthouse note.";
 const BLOCKED_PROMPT_CONTEXT: &str = "Remember the blocked lighthouse note.";
 const PERMISSION_REQUEST_HOOK_MATCHER: &str = "^Bash$";
 const PERMISSION_REQUEST_ALLOW_REASON: &str = "should not be used for allow";
@@ -237,6 +238,50 @@ else:
                     "command": format!("python3 {}", script_path.display()),
                     "statusMessage": "running stop hook",
                     "onFailure": on_failure,
+                }]
+            }]
+        }
+    });
+
+    fs::write(&script_path, script).context("write stop hook script")?;
+    fs::write(home.join("hooks.json"), hooks.to_string()).context("write hooks.json")?;
+    Ok(())
+}
+
+fn write_new_turn_stop_hook(home: &Path) -> Result<()> {
+    let script_path = home.join("stop_hook.py");
+    let log_path = home.join("stop_hook_log.jsonl");
+    let script = format!(
+        r#"import json
+from pathlib import Path
+import sys
+
+log_path = Path(r"{log_path}")
+
+payload = json.load(sys.stdin)
+existing = []
+if log_path.exists():
+    existing = [line for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+with log_path.open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps(payload) + "\n")
+
+invocation_index = len(existing)
+if invocation_index == 0:
+    print(json.dumps({{"decision": "block", "reason": "{prompt}", "newTurn": True}}))
+else:
+    print(json.dumps({{"systemMessage": f"stop hook pass {{invocation_index + 1}} complete"}}))
+"#,
+        log_path = log_path.display(),
+        prompt = NEW_TURN_CONTINUATION_PROMPT,
+    );
+    let hooks = serde_json::json!({
+        "hooks": {
+            "Stop": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": format!("python3 {}", script_path.display()),
+                    "statusMessage": "running stop hook",
                 }]
             }]
         }
@@ -1370,6 +1415,94 @@ async fn stop_hook_can_block_multiple_times_in_same_turn() -> Result<()> {
     assert!(
         hook_prompt_texts.contains(&SECOND_CONTINUATION_PROMPT.to_string()),
         "rollout should persist the second continuation prompt",
+    );
+
+    Ok(())
+}
+
+/// A Stop hook can opt into starting a new turn instead of continuing the
+/// current one, so the client shows a clean turn boundary.
+#[tokio::test]
+async fn stop_hook_block_can_start_a_new_turn() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-1"),
+                ev_assistant_message("msg-1", "draft one"),
+                ev_completed("resp-1"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-2"),
+                ev_assistant_message("msg-2", "draft two"),
+                ev_completed("resp-2"),
+            ]),
+        ],
+    )
+    .await;
+
+    let mut builder = test_codex()
+        .with_pre_build_hook(|home| {
+            write_new_turn_stop_hook(home)
+                .expect("failed to write new-turn stop hook test fixture");
+        })
+        .with_config(trust_discovered_hooks);
+    let test = builder.build(&server).await?;
+
+    test.submit_turn("hello from the sea").await?;
+
+    let second_turn_id = wait_for_event_match(&test.codex, |event| match event {
+        EventMsg::TurnStarted(event) => Some(event.turn_id.clone()),
+        _ => None,
+    })
+    .await;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+
+    let requests = responses.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        request_hook_prompt_texts(&requests[0]).is_empty(),
+        "the blocked turn should not carry the hook prompt",
+    );
+    assert_eq!(
+        request_hook_prompt_texts(&requests[1]),
+        vec![NEW_TURN_CONTINUATION_PROMPT.to_string()],
+        "the new turn should receive the hook prompt",
+    );
+    let new_turn_user_texts = requests[1].message_input_texts("user");
+    let last_user_text = new_turn_user_texts
+        .last()
+        .expect("new turn should carry a user message");
+    assert_eq!(
+        parse_hook_prompt_fragment(last_user_text).map(|fragment| fragment.text),
+        Some(NEW_TURN_CONTINUATION_PROMPT.to_string()),
+        "the hook prompt should be the first input of the new turn",
+    );
+
+    let hook_inputs = read_stop_hook_inputs(test.codex_home_path())?;
+    assert_eq!(hook_inputs.len(), 2);
+    let stop_turn_ids = hook_inputs
+        .iter()
+        .map(|input| {
+            input["turn_id"]
+                .as_str()
+                .expect("stop hook input turn_id")
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    assert_ne!(
+        stop_turn_ids[0], stop_turn_ids[1],
+        "the Stop hook should run again in a new turn",
+    );
+    assert_eq!(
+        second_turn_id, stop_turn_ids[1],
+        "the second Stop hook run should belong to the new turn",
     );
 
     Ok(())

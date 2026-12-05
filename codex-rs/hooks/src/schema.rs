@@ -494,6 +494,11 @@ pub(crate) struct StopCommandOutputWire {
     /// semantic rule during output parsing rather than in the JSON schema.
     #[serde(default)]
     pub reason: Option<String>,
+    /// Codex extension: a blocking Stop hook can start a new turn instead of
+    /// continuing the current one. The block reason is delivered as the first
+    /// input of the new turn. Absent or false keeps the same-turn behavior.
+    #[serde(default, rename = "newTurn")]
+    pub new_turn: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

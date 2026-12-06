@@ -25,7 +25,10 @@ use crate::tools::context::ToolPayload;
 use crate::tools::control_tool_analytics::ControlToolCallGuard;
 use crate::tools::flat_tool_name;
 use crate::tools::handlers::multi_agents_spec::MULTI_AGENT_V1_NAMESPACE;
+use crate::tools::handlers::request_user_input_spec::MESSAGE_USER_NAMESPACE;
+use crate::tools::handlers::request_user_input_spec::REQUEST_USER_INPUT_TOOL_NAME;
 use crate::tools::hook_names::HookToolName;
+use crate::tools::is_goal_tool;
 use crate::tools::lifecycle::notify_tool_finish;
 use crate::tools::lifecycle::notify_tool_start;
 use crate::tools::router::tool_log_payload;
@@ -1342,11 +1345,22 @@ fn function_post_tool_use_payload(
 }
 
 fn function_hook_tool_name(invocation: &ToolInvocation) -> HookToolName {
+    // Keep existing user-input hooks and their payloads stable across the namespace move.
+    if invocation.tool_name.namespace.as_deref() == Some(MESSAGE_USER_NAMESPACE)
+        && invocation.tool_name.name == REQUEST_USER_INPUT_TOOL_NAME
+    {
+        return HookToolName::new(REQUEST_USER_INPUT_TOOL_NAME);
+    }
     if invocation.tool_name.name == "spawn_agent"
         && (invocation.tool_name.is_default_namespace()
             || invocation.tool_name.namespace.as_deref() == Some(MULTI_AGENT_V1_NAMESPACE))
     {
         return HookToolName::spawn_agent();
+    }
+
+    // Goal hooks predate the goals namespace. Keep their matchers and payload names stable.
+    if is_goal_tool(&invocation.tool_name) {
+        return HookToolName::new(invocation.tool_name.name.as_str());
     }
 
     HookToolName::new(flat_tool_name(&invocation.tool_name).into_owned())

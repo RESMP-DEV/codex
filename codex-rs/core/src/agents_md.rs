@@ -140,7 +140,24 @@ async fn read_agents_md(
     sandbox: Option<&FileSystemSandboxContext>,
     warnings: &mut Vec<String>,
 ) -> io::Result<Option<LoadedAgentsMd>> {
-    let paths = agents_md_paths(config, cwd, fs, sandbox).await?;
+    let mut paths = agents_md_paths(config, cwd, fs, sandbox).await?;
+    // Inject the home-root AGENTS.md even when the cwd is inside a checkout.
+    // Project discovery stops at the project root, so a session started inside a
+    // repository never sees the home-root router otherwise. Skip it when the
+    // collected set already contains it, which happens when the cwd is $HOME.
+    if config.project_doc_home_root {
+        if let Some(home) = dirs::home_dir() {
+            let home_doc = home.join(DEFAULT_AGENTS_MD_FILENAME);
+            if home_doc.is_file() {
+                if let Ok(home_abs) = AbsolutePathBuf::from_absolute_path(&home_doc) {
+                    let home_uri = PathUri::from_abs_path(&home_abs);
+                    if !paths.iter().any(|path| *path == home_uri) {
+                        paths.insert(0, home_uri);
+                    }
+                }
+            }
+        }
+    }
     let mut remaining = max_total;
     let mut loaded = LoadedAgentsMd::default();
 

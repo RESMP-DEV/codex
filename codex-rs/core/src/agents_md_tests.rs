@@ -1149,6 +1149,70 @@ async fn finds_doc_in_repo_root() {
     assert_eq!(batch_calls.load(Ordering::Relaxed), 2);
 }
 
+/// With `project_doc_home_root` enabled, the home-root AGENTS.md is injected
+/// ahead of a checkout's own docs even when the cwd is inside that checkout.
+#[tokio::test]
+async fn home_root_doc_is_injected_when_enabled() {
+    let home = tempfile::tempdir().expect("home tempdir");
+    fs::write(home.path().join("AGENTS.md"), "home root doc").unwrap();
+    // SAFETY: nextest runs each test in its own process, so no other thread can
+    // read the environment while this test mutates HOME.
+    unsafe { std::env::set_var("HOME", home.path()) };
+
+    let repo = tempfile::tempdir().expect("repo tempdir");
+    std::fs::write(
+        repo.path().join(".git"),
+        "gitdir: /path/to/actual/git/dir\n",
+    )
+    .unwrap();
+    fs::write(repo.path().join("AGENTS.md"), "repo doc").unwrap();
+    let nested = repo.path().join("workspace/crate_a");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let mut cfg = make_config(&repo, /*limit*/ 4096, /*instructions*/ None).await;
+    cfg.cwd = nested.abs();
+    cfg.project_doc_home_root = true;
+
+    let loaded = load_agents_md(&cfg).await.expect("doc expected");
+    let contents: Vec<&str> = loaded
+        .entries
+        .iter()
+        .map(|entry| entry.contents.as_str())
+        .collect();
+    assert_eq!(contents, vec!["home root doc", "repo doc"]);
+}
+
+/// The injection is opt-in: without the flag the checkout's own doc is unchanged.
+#[tokio::test]
+async fn home_root_doc_is_not_injected_by_default() {
+    let home = tempfile::tempdir().expect("home tempdir");
+    fs::write(home.path().join("AGENTS.md"), "home root doc").unwrap();
+    // SAFETY: nextest runs each test in its own process, so no other thread can
+    // read the environment while this test mutates HOME.
+    unsafe { std::env::set_var("HOME", home.path()) };
+
+    let repo = tempfile::tempdir().expect("repo tempdir");
+    std::fs::write(
+        repo.path().join(".git"),
+        "gitdir: /path/to/actual/git/dir\n",
+    )
+    .unwrap();
+    fs::write(repo.path().join("AGENTS.md"), "repo doc").unwrap();
+    let nested = repo.path().join("workspace/crate_a");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let mut cfg = make_config(&repo, /*limit*/ 4096, /*instructions*/ None).await;
+    cfg.cwd = nested.abs();
+
+    let loaded = load_agents_md(&cfg).await.expect("doc expected");
+    let contents: Vec<&str> = loaded
+        .entries
+        .iter()
+        .map(|entry| entry.contents.as_str())
+        .collect();
+    assert_eq!(contents, vec!["repo doc"]);
+}
+
 /// Explicitly setting the byte-limit to zero disables project docs.
 #[tokio::test]
 async fn zero_byte_limit_disables_docs() {
@@ -1343,7 +1407,7 @@ async fn project_doc_byte_limit_is_shared_across_environments() {
 }
 
 #[tokio::test]
-async fn full_primary_environment_budget_skips_later_files_and_environments() {
+async fn exhausted_instruction_budget_skips_later_files_and_environments() {
     const LIMIT: usize = 8;
     let primary = tempfile::tempdir().expect("primary tempdir");
     let secondary = tempfile::tempdir().expect("secondary tempdir");

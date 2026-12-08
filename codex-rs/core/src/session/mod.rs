@@ -265,6 +265,7 @@ mod config_refresh;
 pub(crate) mod context_window;
 mod daemon_recovery;
 mod environment;
+mod environment_attach;
 mod executor_discovery;
 pub(crate) use executor_discovery::ExecutorDiscovery;
 pub(crate) use executor_discovery::SkipExecutorCapabilityDiscovery;
@@ -4818,11 +4819,12 @@ impl Session {
                 self.host_skills_for_step(&turn_context, &environments)
                     .await,
             );
-            if turn_context
-                .config
-                .features
-                .enabled(Feature::CompressSkillPaths)
-            {
+            if settings.model_info.compress_skill_paths.unwrap_or_else(|| {
+                turn_context
+                    .config
+                    .features
+                    .enabled(Feature::CompressSkillPaths)
+            }) {
                 extension_data.insert(codex_skills_extension::CompressSkillPaths);
             }
             // Only skill discovery may use a turn's temporary file access. Plugin servers and

@@ -21,6 +21,7 @@ use crate::dot::Event;
 use crate::dot::LoadedRoom;
 use crate::dot::irc::DotMessageCell;
 use crate::dot::irc::QuoteStyle;
+use crate::dot::irc::ReplyLabel;
 use crate::dot::irc::receipt;
 use crate::dot::transport::Client;
 use crate::dot::transport::LoginChanged;
@@ -527,7 +528,6 @@ impl App {
                 }
                 let header =
                     crate::dot::cell::Header::new(&room.profile.display_name, room.sync.activity);
-                let typing = room.sync.typing_timer.is_some();
                 let bookmark = room.bookmark.take();
                 let input = room.input.take();
                 let reply_target = room.reply_target.take();
@@ -536,6 +536,9 @@ impl App {
                 // A fresh snapshot can omit rows removed while disconnected.
                 if snapshot.is_some() {
                     room.messages.clear();
+                } else {
+                    // Show the cached transcript immediately while checking for missed pushes.
+                    room.sync.request_snapshot();
                 }
                 self.reset_for_thread_switch(tui)?;
                 self.insert_history_cell(tui, Box::new(header));
@@ -548,7 +551,6 @@ impl App {
                         preserve_in_flight_turn: false,
                     },
                 );
-                self.chat_widget.set_dot_typing(typing);
                 self.chat_widget.dot_reply = reply_target;
                 self.chat_widget.dot_retry_draft = retry_draft.map(|mut draft| {
                     draft.composer_revision = draft
@@ -656,22 +658,25 @@ impl App {
             }
             Event::TypingExpired(id, until) => {
                 if let Some(room) = self.threads.dots.room_for_generation(id)
-                    && room
-                        .sync
-                        .typing_timer
-                        .take_if(|(deadline, _)| *deadline == until)
-                        .is_some()
+                    && room.sync.typing.expire(until)
                     && self.thread_views.current().chat_widget.dot_room.as_ref()
                         == Some(&room.profile.messaging_room_id)
                 {
-                    self.chat_widget.set_dot_typing(/*typing*/ false);
+                    self.chat_widget.set_dot_typing(/*label*/ None);
                 }
             }
             Event::Retry(id) => {
                 if let Some(room) = self.threads.dots.room_for_generation(id) {
+                    let counts_known = room.sync.reply_counts_known();
                     room.sync.retry();
                     for history in &mut room.reply_histories {
                         history.retry();
+                    }
+                    if counts_known != room.sync.reply_counts_known()
+                        && self.thread_views.current().chat_widget.dot_room.as_ref()
+                            == Some(&room.profile.messaging_room_id)
+                    {
+                        self.paint_dot_messages(tui, /*history_page*/ false);
                     }
                 }
             }

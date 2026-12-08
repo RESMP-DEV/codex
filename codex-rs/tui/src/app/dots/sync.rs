@@ -39,6 +39,7 @@ pub(super) struct RoomSync {
     subscribed: bool,
     snapshot: bool,
     tail: bool,
+    live_since_read: bool,
     pub(super) after: Option<String>,
     pub(super) announced: HashMap<String, (DateTime<Utc>, Instant)>,
     pub(super) refresh_older_page: bool,
@@ -52,13 +53,23 @@ pub(super) struct RoomSync {
     targeted_reads: u8,
     pending: Option<(Read, AbortOnDropHandle<()>)>,
     retry: bool,
-    pub(super) typing_timer: Option<(Instant, AbortOnDropHandle<()>)>,
+    pub(super) typing: crate::dot::typing::State,
     heartbeat: Option<AbortOnDropHandle<()>>,
     last_edit: Option<Instant>,
     last_ack: Option<Instant>,
 }
 
 impl RoomSync {
+    pub(super) fn reply_counts_known(&self) -> bool {
+        (self.poll.is_none() || self.subscribed)
+            && self.announced.is_empty()
+            && !self.snapshot
+            && !self.tail
+            && self.pending.is_none()
+            && self.targets.is_empty()
+            && self.deferred.is_empty()
+    }
+
     pub(super) fn request_snapshot(&mut self) {
         self.snapshot = true;
     }
@@ -74,10 +85,15 @@ impl RoomSync {
         self.targets.extend(self.deferred.drain());
         self.announced
             .retain(|_, (_, received)| received.elapsed() < ANNOUNCEMENT_TTL);
+        // Both the incremental read and its fallback snapshot can lag a push.
         self.snapshot |= !self.subscribed
+            || !self.announced.is_empty()
             || self
                 .last_snapshot
                 .is_some_and(|last| last.elapsed() >= CONNECTED_REFRESH_INTERVAL);
+        // A complete push can follow a missed one. Catch up once per burst from
+        // the last history cursor, without delaying display or reading per push.
+        self.tail |= self.live_since_read && !self.snapshot;
     }
 
     pub(super) fn restart(&mut self) {
@@ -93,9 +109,10 @@ impl RoomSync {
         // A new subscription requests its snapshot after the socket handshake.
         self.snapshot = false;
         self.tail = false;
+        self.live_since_read = false;
         self.retry = false;
         self.read_task = None;
-        self.typing_timer = None;
+        self.typing = Default::default();
         self.blur();
     }
 
@@ -237,6 +254,9 @@ impl Room {
                 })
             }
         };
+        if matches!(job, Read::Snapshot { .. } | Read::After(_)) {
+            self.sync.live_since_read = false;
+        }
         self.sync.acknowledged_reactions.clear();
         self.sync.pending = Some((job, AbortOnDropHandle::new(handle)));
     }
@@ -258,6 +278,10 @@ impl App {
         };
         if interaction && let Some(room) = self.threads.dots.room.as_mut() {
             room.sync.observed = room.last_visible_message().map(|m| m.id.clone());
+            if matches!(event, TuiEvent::FocusGained) && room.history == HistoryState::Presented {
+                room.sync.request_snapshot();
+                room.start_read(&self.app_event_tx);
+            }
         }
     }
 
@@ -306,7 +330,8 @@ impl App {
         let Some(tail) = room.last_visible_message() else {
             return;
         };
-        if room.sync.tail
+        if room.sync.live_since_read
+            || room.sync.tail
             || room.sync.snapshot
             || matches!(
                 &room.sync.pending,
@@ -365,7 +390,9 @@ impl App {
         let visible =
             thread_view.chat_widget.dot_room.as_ref() == Some(&room.profile.messaging_room_id);
         let old_activity = room.sync.activity;
+        let counts_known = room.sync.reply_counts_known();
         let mut receipt_changed = false;
+        let mut messages: Vec<Message> = Vec::new();
         for update in batch.updates {
             for exchange in &mut room.reply_histories {
                 exchange.observe(&update);
@@ -393,10 +420,7 @@ impl App {
                 Update::Disconnected => {
                     room.sync.subscribed = false;
                     room.sync.activity = None;
-                    room.sync.typing_timer = None;
-                    if visible {
-                        thread_view.chat_widget.set_dot_typing(/*typing*/ false);
-                    }
+                    room.sync.typing = Default::default();
                 }
                 Update::Refresh => room.sync.request_snapshot(),
                 Update::Changed(message) => {
@@ -407,7 +431,8 @@ impl App {
                     {
                         room.reply_draft_source = None;
                     }
-                    let cached = room.messages.iter().any(|m| m.id == message);
+                    let cached = room.messages.iter().any(|m| m.id == message)
+                        || messages.iter().any(|m| m.id == message);
                     room.sync.snapshot |= !cached;
                     // A concurrent older-page load may contain the target.
                     if cached || room.paging.is_some() {
@@ -415,23 +440,30 @@ impl App {
                     }
                 }
                 Update::Added(message) => {
-                    if message
-                        .as_ref()
-                        .and_then(|message| message.account_user_id.as_ref())
-                        == Some(&room.member)
-                    {
-                        room.sync.typing_timer = None;
-                        if visible {
-                            thread_view.chat_widget.set_dot_typing(/*typing*/ false);
-                        }
-                    }
-                    if let Some(message) = message
-                        && !room.messages.iter().any(|m| m.id == message.id)
-                    {
+                    if let Some(message) = message {
+                        // History and send acknowledgements can both precede the live notice.
                         room.sync
-                            .announced
-                            .entry(message.id)
-                            .or_insert((message.created_at, Instant::now()));
+                            .typing
+                            .message(&message, &room.viewer, &room.member);
+                        let existing = room.messages.iter().find(|old| old.id == message.id);
+                        if room.history == HistoryState::Presented
+                            && let Some(body) = message.body
+                            && body.is_participant_message(&room.viewer, &room.member)
+                        {
+                            // Even an already acknowledged echo can follow a missed message.
+                            room.sync.live_since_read = true;
+                            // A replayed add must not undo a reaction or edit with the same version.
+                            if existing.is_none_or(|old| old.updated_at < body.updated_at) {
+                                messages.push(*body);
+                            }
+                            continue;
+                        }
+                        if existing.is_none() {
+                            room.sync
+                                .announced
+                                .entry(message.id)
+                                .or_insert((message.created_at, Instant::now()));
+                        }
                     }
                     room.sync.tail = true;
                 }
@@ -440,30 +472,22 @@ impl App {
                     room.sync.viewer_read = room.sync.viewer_read.max(Some(at))
                 }
                 Update::Activity(activity) => room.sync.activity = activity,
-                Update::Typing { member, typing } => {
-                    if member != room.member {
-                        continue;
-                    }
-                    room.sync.typing_timer = None;
-                    if visible {
-                        thread_view.chat_widget.set_dot_typing(typing);
-                    }
-                    if typing {
-                        let tx = self.app_event_tx.clone();
-                        let id = room.generation;
-                        let until = Instant::now() + Duration::from_secs(8);
-                        room.sync.typing_timer = Some((
-                            until,
-                            AbortOnDropHandle::new(tokio::spawn(async move {
-                                tokio::time::sleep_until(until.into()).await;
-                                tx.send(AppEvent::Dot(Event::TypingExpired(id, until)));
-                            })),
-                        ));
+                Update::Typing(heartbeat) => {
+                    if heartbeat.member == room.member {
+                        room.sync.typing.receive(heartbeat, id, &self.app_event_tx);
                     }
                 }
             }
         }
+        let counts_changed = counts_known != room.sync.reply_counts_known();
         let activity_changed = room.sync.activity != old_activity;
+        // Merging the batch below already paints its latest receipt.
+        let receipt_changed = receipt_changed && messages.is_empty();
+        if visible && messages.is_empty() {
+            thread_view
+                .chat_widget
+                .set_dot_typing(room.sync.typing.label());
+        }
         if visible
             && activity_changed
             && let Some(header) = self
@@ -484,7 +508,7 @@ impl App {
                 self.schedule_immediate_resize_reflow(tui);
             }
         }
-        if visible && receipt_changed {
+        if visible && (receipt_changed || counts_changed) {
             self.paint_dot_messages(tui, /*history_page*/ false);
         }
         if activity_changed {
@@ -492,6 +516,9 @@ impl App {
                 self.sync_dot_footer();
             }
             self.repaint_agents_overview();
+        }
+        if !messages.is_empty() {
+            self.merge_dot_messages(tui, id, messages);
         }
     }
 

@@ -7423,8 +7423,26 @@
       },
       "AccountVoiceOption": {
         "properties": {
+          "accent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
+          },
+          "previewUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "voice": {
             "type": "string"
@@ -7434,6 +7452,17 @@
           "name",
           "voice"
         ],
+        "type": "object"
+      },
+      "AccountVoiceSettingsReadParams": {
+        "properties": {
+          "spokenLanguage": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "ActivePermissionProfile": {
@@ -28306,6 +28335,13 @@
       },
       "Turn": {
         "properties": {
+          "clientTurnId": {
+            "description": "Opaque identifier supplied by the caller when starting this turn, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "completedAt": {
             "description": "Unix timestamp (in seconds) when the turn completed.",
             "format": "int64",

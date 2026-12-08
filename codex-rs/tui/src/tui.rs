@@ -67,6 +67,7 @@ mod alternate_screen;
 mod event_stream;
 mod frame_rate_limiter;
 mod frame_requester;
+pub(crate) mod image_cells;
 mod input_boundary;
 #[cfg(unix)]
 mod job_control;
@@ -776,6 +777,7 @@ pub struct Tui {
 struct PendingHistoryLines {
     lines: Vec<HyperlinkLine>,
     wrap_policy: HistoryLineWrapPolicy,
+    finalized_stream: bool,
 }
 
 fn clear_for_viewport_change<B>(terminal: &mut CustomTerminal<B>, new_area: Rect) -> Result<()>
@@ -1358,7 +1360,16 @@ impl Tui {
                 size.width,
                 size.height,
             ));
-            let _ = self.terminal.clear();
+            if self.is_owned_screen()
+                && (self.ambient_pet_image_state.has_sixel_area()
+                    || self.pet_picker_preview_image_state.has_sixel_area())
+            {
+                self.terminal.clear_visible_screen()?;
+                self.ambient_pet_image_state.forget_sixel_area();
+                self.pet_picker_preview_image_state.forget_sixel_area();
+            } else {
+                let _ = self.terminal.clear();
+            }
         }
         result
     }
@@ -1423,10 +1434,25 @@ impl Tui {
         {
             last.lines.extend(lines);
         } else {
-            self.pending_history_lines
-                .push(PendingHistoryLines { lines, wrap_policy });
+            self.pending_history_lines.push(PendingHistoryLines {
+                lines,
+                wrap_policy,
+                finalized_stream: false,
+            });
         }
         self.frame_requester().schedule_frame();
+    }
+
+    pub(crate) fn mark_pending_history_finalized(&mut self) {
+        if let Some(batch) = self.pending_history_lines.last_mut() {
+            batch.finalized_stream = true;
+        }
+    }
+
+    pub(crate) fn has_pending_finalized_stream(&self) -> bool {
+        self.pending_history_lines
+            .iter()
+            .any(|batch| batch.finalized_stream)
     }
 
     pub fn clear_pending_history_lines(&mut self) {
@@ -1563,7 +1589,7 @@ impl Tui {
                 && terminal.virtual_image_base.is_none();
             if retained_images.iter().any(|placement| {
                 !preserves_viewport
-                    || !placement.image.protocol.survives_history_insertion()
+                    || !placement.image.survives_history_insertion
                     || placement.area.intersection(viewport) != placement.area
             }) {
                 terminal.clear_frame_images(retained_images)?;
@@ -1645,9 +1671,17 @@ impl Tui {
             .suspend_context
             .prepare_resume_action(&mut self.alt_saved_viewport);
 
-        // Precompute any viewport updates that need a cursor-position query before entering
-        // the synchronized update, to avoid racing with the event reader.
-        let mut pending_viewport_area = self.pending_viewport_area(screen_size)?;
+        let clear_sixel_on_resize = self.is_owned_screen()
+            && screen_size != self.terminal.last_known_screen_size
+            && (self.ambient_pet_image_state.has_sixel_area()
+                || self.pet_picker_preview_image_state.has_sixel_area());
+        // Precompute inline viewport updates that need a cursor-position query before
+        // entering the synchronized update, to avoid racing with the event reader.
+        let mut pending_viewport_area = if clear_sixel_on_resize {
+            None
+        } else {
+            self.pending_viewport_area(screen_size)?
+        };
 
         ensure_virtual_terminal_processing()?;
 
@@ -1685,10 +1719,18 @@ impl Tui {
                 )?;
                 area.y = screen_size.height - area.height;
             }
-            if area != terminal.viewport_area {
+            if clear_sixel_on_resize {
+                terminal.clear_visible_screen()?;
+                // The clear already erased the Sixel pixels. Cleaning their old
+                // coordinates after the text redraw could overwrite the new layout.
+                self.ambient_pet_image_state.forget_sixel_area();
+                self.pet_picker_preview_image_state.forget_sixel_area();
+            } else if area != terminal.viewport_area {
                 // On startup, the old viewport can still be empty. Clear from the
                 // new viewport top so stale shell cells do not show through spaces.
                 clear_for_viewport_change(terminal, area)?;
+            }
+            if area != terminal.viewport_area {
                 terminal.set_viewport_area(area);
             }
 

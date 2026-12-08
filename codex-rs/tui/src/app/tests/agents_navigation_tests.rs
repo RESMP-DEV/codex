@@ -6,20 +6,24 @@ async fn clearing_focus_keeps_unread_events_on_the_original_thread() -> Result<(
     let mut app = make_test_app().await;
     let first = ThreadId::new();
     let second = ThreadId::new();
-    app.ensure_thread_channel(first);
+    let owner = crate::backend_id::BackendId::new();
+    app.ensure_thread_channel(first).backend_id = Some(owner);
     app.ensure_thread_channel(second);
     app.activate_thread_channel(first).await;
     app.enqueue_thread_notification(first, thread_closed_notification(first))
         .await?;
 
     app.clear_active_thread().await;
-    assert!(app.active_thread_rx().is_none());
+    assert!(app.active_thread_channel().is_none());
+    assert_eq!(app.current_displayed_thread_id(), Some(first));
+    assert_eq!(app.thread_views.current_key(), Some(owner.thread(first)));
     app.activate_thread_channel(second).await;
-    assert!(app.active_thread_rx().unwrap().is_empty());
+    assert!(!app.has_queued_thread_events());
+    assert_eq!(app.current_displayed_thread_id(), Some(second));
 
     app.clear_active_thread().await;
     app.activate_thread_channel(first).await;
-    let event = app.active_thread_rx_mut().unwrap().try_recv()?;
+    let event = app.pop_active_thread_event().expect("queued event");
     let ThreadBufferedEvent::Notification(notification) = event else {
         panic!("expected the original notification");
     };
@@ -433,6 +437,15 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
             while events.try_recv().is_ok() {}
         }
 
+        if scenario == "child" {
+            // Restore a Tab-queued follow-up when the link passes through its parent.
+            app.app_server_backend_id = Some(app_server.backend_id());
+            app.app_event_tx = AppEventSender::for_app(app.app_event_tx.app_event_tx.clone());
+            let action = crate::bottom_pane::QueuedInputAction::Plain;
+            app.chat_widget.queue_user_message_with_options("For parent".into(), action, Vec::new());
+            let input = app.chat_widget.capture_thread_input_state().unwrap();
+            app.agents_overview.input_states.insert(root, input);
+        }
         app.open_url_in_browser(format!("codex://threads/{target}"));
         let event = events.try_recv()?;
         assert_matches!(&event, AppEvent::OpenThreadLink { thread_id } if *thread_id == target);
@@ -441,6 +454,11 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
             (app.primary_thread_id, app.active_thread_id()),
             (Some(root), Some(target))
         );
+        if scenario == "child" {
+            let input = app.snapshot_for_replay(root).await.unwrap().input_state.unwrap();
+            assert!(input.has_unsent_input());
+            assert!(!input.has_unconfirmed_messages());
+        }
         if scenario.starts_with("grandchild") {
             let intermediate = intermediate.expect("grandchild has an intermediate parent");
             assert_eq!(
@@ -488,13 +506,13 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
             Box::pin(thread_links::open_thread_link(&mut app, &mut tui, &mut app_server, target)).await?;
             Box::pin(app.select_agent_thread(&mut tui, &mut app_server, intermediate)).await?;
             assert_eq!(app.active_thread_id(), Some(intermediate));
-            while app.active_thread_rx_mut().unwrap().try_recv().is_ok() {}
+            while app.pop_active_thread_event().is_some() {}
             let event = ThreadBufferedEvent::Notification(Box::new(
                 agent_message_delta_notification(intermediate, "turn", "item", "fresh delivery"),
             ));
-            app.threads.thread_event_channels[&intermediate].sender.send(event).await?;
+            app.deliver_view_event(intermediate, event);
             let ThreadBufferedEvent::Notification(notification) =
-                app.active_thread_rx_mut().unwrap().try_recv()?
+                app.pop_active_thread_event().expect("queued event")
             else {
                 panic!("expected an agent message notification");
             };

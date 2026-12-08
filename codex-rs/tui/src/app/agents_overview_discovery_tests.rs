@@ -177,8 +177,32 @@ async fn overview_refresh_grows_visible_history_and_preserves_the_show_more_curs
     assert!(!discovery.has_more());
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum CloudOpen {
+    Active,
+    Archived,
+    ResumeUnknownAfterUnarchive,
+}
+
 #[tokio::test]
 async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -> Result<()> {
+    Box::pin(open_discovered_cloud_thread(CloudOpen::Active)).await
+}
+
+#[tokio::test]
+async fn stale_cloud_row_opens_archived_history_until_user_restores_it() -> Result<()> {
+    Box::pin(open_discovered_cloud_thread(CloudOpen::Archived)).await
+}
+
+#[tokio::test]
+async fn archived_cloud_recovery_notification_cannot_repeat_an_ambiguous_resume() -> Result<()> {
+    Box::pin(open_discovered_cloud_thread(
+        CloudOpen::ResumeUnknownAfterUnarchive,
+    ))
+    .await
+}
+
+async fn open_discovered_cloud_thread(scenario: CloudOpen) -> Result<()> {
     let (mut app, mut events, _) = make_test_app_with_channels().await;
     crate::app::test_support::use_modal_agents_overview(&mut app);
     let foreground = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
@@ -246,6 +270,8 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
     let serve = tokio::spawn(async move {
         let mut list_calls = 0;
         let mut attached = false;
+        let mut archived = scenario != CloudOpen::Active;
+        let mut attempts = 0;
         while let Some(command) = commands.recv().await {
             let reply = match command.operation {
                 CloudOperation::Request(request) => match *request {
@@ -302,7 +328,11 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
                         assert!(
                             params.thread_id == thread.id || params.thread_id == newer_thread.id
                         );
-                        if attached && params.thread_id == saved.id {
+                        if archived && params.thread_id == saved.id {
+                            let mut metadata = thread.clone();
+                            metadata.history_mode = ThreadHistoryMode::Paginated;
+                            Ok(json!({"thread": metadata}))
+                        } else if attached && params.thread_id == saved.id {
                             Ok(json!({"thread": &saved}))
                         } else {
                             Err(JSONRPCErrorError {
@@ -314,6 +344,24 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
                             })
                         }
                     }
+                    ClientRequest::ThreadTurnsList { params, .. } if archived => {
+                        assert_eq!(params.thread_id, saved.id);
+                        Ok(
+                            json!({"data": [{"id": "saved-turn", "status": "completed", "items": []}]}),
+                        )
+                    }
+                    ClientRequest::ThreadItemsList { params, .. } if archived => {
+                        assert_eq!(params.thread_id, saved.id);
+                        Ok(
+                            json!({"data": [{"turnId": "saved-turn", "item": &saved.turns[0].items[0]}]}),
+                        )
+                    }
+                    ClientRequest::ThreadUnarchive { params, .. } => {
+                        assert_eq!(params.thread_id, saved.id);
+                        assert!(archived);
+                        archived = false;
+                        Ok(json!({"thread": &saved}))
+                    }
                     _ => panic!("unexpected overview request"),
                 },
                 CloudOperation::PrepareThreadResume {
@@ -323,6 +371,31 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
                 } => {
                     assert!(!attached);
                     assert_eq!(params.thread_id, saved.id);
+                    attempts += 1;
+                    if archived {
+                        command
+                            .response
+                            .send(Ok(Err(JSONRPCErrorError {
+                                code: -32600,
+                                message: "Archived".into(),
+                                data: Some(
+                                    json!({"errorType": "thread_archived", "threadId": saved.id}),
+                                ),
+                            })))
+                            .unwrap();
+                        continue;
+                    }
+                    if scenario == CloudOpen::ResumeUnknownAfterUnarchive && attempts == 2 {
+                        command
+                            .response
+                            .send(Ok(Err(JSONRPCErrorError {
+                                code: -32000,
+                                message: "mutation outcome unknown".into(),
+                                data: None,
+                            })))
+                            .unwrap();
+                        continue;
+                    }
                     command
                         .response
                         .send(Ok(Ok(json!({
@@ -358,6 +431,16 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
             };
             command.response.send(Ok(reply)).unwrap();
         }
+        assert_eq!(
+            attempts,
+            match scenario {
+                CloudOpen::Active => 1,
+                CloudOpen::Archived => 2,
+                CloudOpen::ResumeUnknownAfterUnarchive => 3,
+            }
+        );
+        assert!(!archived);
+        assert!(attached);
         list_calls
     });
 
@@ -469,6 +552,31 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
     );
     for id in local_ids {
         assert!(app.threads.overview.threads.contains_key(&id));
+    }
+    if scenario != CloudOpen::Active {
+        assert!(channel.archived);
+        assert!(app.chat_widget.is_archived_view());
+        let server = backends.session_at_mut(backends.displayed);
+        Box::pin(app.handle_key_event(&mut tui, server, KeyCode::Char('u').into())).await;
+        app.enqueue_thread_notification(
+            thread_id,
+            ServerNotification::ThreadUnarchived(ThreadUnarchivedNotification {
+                thread_id: thread_id.to_string(),
+            }),
+        )
+        .await?;
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, AppEvent::ResumeUnarchivedThread(_)));
+        }
+        assert_eq!(app.current_displayed_thread_id(), Some(thread_id));
+        if scenario == CloudOpen::ResumeUnknownAfterUnarchive {
+            insta::assert_snapshot!(
+                "unarchived_cloud_resume_failed",
+                render_bottom_popup(&app.chat_widget, /*width*/ 80)
+            );
+            Box::pin(app.handle_key_event(&mut tui, server, KeyCode::Char('r').into())).await;
+        }
+        assert!(!app.chat_widget.is_read_only_view());
     }
     backends.shutdown().await?;
     assert_eq!(serve.await?, 6);
@@ -2170,5 +2278,118 @@ async fn finish_history_search(
             .expect("search event");
         app.handle_event(tui, session, event).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn relevance_reranks_on_show_more_without_paging_again_for_a_visible_pin() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    let owner = BackendId::new();
+    let (mut cloud, mut commands, _server_events) =
+        overview_session_stub(owner, ThreadParamsMode::Cloud);
+    app.app_server_backend_id = Some(owner);
+    app.backend_registry.connect(&cloud);
+
+    // Newest first. The exact title is on page two, followed by a cached dashboard row.
+    let ids: [_; 21] = std::array::from_fn(|_| ThreadId::new());
+    let rows: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            let title = match i {
+                0 => "Preview only",
+                1 => "Contains needle",
+                2 => "Needle newer",
+                3 => "needle older",
+                19 => "NEEDLE",
+                20 => "Cached needle",
+                _ => "Other",
+            };
+            let mut row = overview_thread(
+                id,
+                /*parent_thread_id*/ None,
+                title,
+                ThreadStatus::NotLoaded,
+            );
+            row.preview = "needle".into();
+            row.updated_at -= i as i64;
+            row
+        })
+        .collect();
+    let [metadata, contains, newer, older, .., exact, pin] = ids;
+    let mut cached = rows[20].clone();
+    app.threads
+        .overview
+        .threads
+        .insert(pin, Some(cached.clone()));
+    let mut view = app.agents_overview_view(vec![cached.clone()], Some(pin));
+    app.agents_overview.visible_thread_ids = view.thread_ids();
+    view.handle_key_event(KeyCode::Char('/').into());
+    view.handle_paste("nEeDlE".into());
+    app.chat_widget.show_bottom_pane_view(Box::new(view));
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.pause_events();
+    for (cursor, data, next) in [
+        (None, &rows[..10], Some("next")),
+        (Some("next"), &rows[10..], None),
+    ] {
+        let serve_page = async {
+            next_cloud_page(&mut commands, cursor)
+                .await
+                .response
+                .send(Ok(Ok(json!({"data":data, "nextCursor":next}))))
+                .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (result, ()) = tokio::join!(
+                finish_history_search(&mut app, &mut tui, &mut cloud, &mut events),
+                serve_page
+            );
+            result
+        })
+        .await??;
+        assert_eq!(app.overview_selected_thread_id(), Some(newer));
+        let view = app.agents_overview_view(vec![cached.clone()], Some(newer));
+        let order: Vec<_> = view
+            .visible_indices()
+            .into_iter()
+            .map(|i| view.rows[i].thread_id)
+            .collect();
+        let rendered = super::command_center::screen(&view, /*width*/ 88, /*height*/ 40);
+        assert_eq!(
+            rendered.contains("Show more matches"),
+            next.is_some(),
+            "{rendered}"
+        );
+        if next.is_some() {
+            assert_eq!(&order[..5], &[newer, older, contains, pin, metadata]);
+            assert_eq!(order.len(), 11);
+            // A live rename can outrank the selection after the first fill.
+            cached.name = Some("Needle".into());
+            app.threads
+                .overview
+                .threads
+                .insert(pin, Some(cached.clone()));
+            app.repaint_agents_overview();
+            assert_eq!(app.overview_selected_thread_id(), Some(newer));
+            // Pin the cached row before encountering it again at the end of page two.
+            app.agents_overview
+                .pins_by_backend
+                .insert(owner, Some(vec![pin]));
+            app.repaint_agents_overview();
+            assert_eq!(app.overview_selected_thread_id(), Some(newer));
+            view.load_search_matches(/*additional*/ 10);
+        } else {
+            assert_eq!(&order[..6], &[pin, exact, newer, older, contains, metadata]);
+            assert_eq!(order.len(), 21);
+        }
+    }
+
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    let opened = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+        AppEvent::SelectAgentsOverviewThread { thread_id } => Some(thread_id),
+        _ => None,
+    });
+    assert_eq!(opened, Some(newer));
     Ok(())
 }

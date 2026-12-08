@@ -8,6 +8,8 @@
 //! Plain Enter returns an empty composer to latest after transcript interactions and prompt editing.
 
 use super::side_focus::SidebarTarget;
+#[path = "dots/panel.rs"]
+mod dot_panel;
 use super::sidebar::PaneFocus;
 use super::sidebar_document::DocumentRenderOptions;
 use super::turn_tips::TipSurface;
@@ -190,6 +192,7 @@ impl App {
         let can_copy = tui.is_owned_screen()
             && self.overlay.is_none()
             && !self.transcript_view.has_active_interaction();
+        let can_copy = can_copy || self.dot_composer_focused();
         if can_copy
             && let Some((char_count, result)) = self
                 .chat_widget
@@ -295,6 +298,10 @@ impl App {
         preserve_pet: bool,
     ) -> Result<Rect> {
         self.transcript_view.image_protocol = self.prepare_frame_images(tui);
+        if self.chat_widget.dot_room.is_some() {
+            // Dot pixels come from the TUI even with a remote executor.
+            self.transcript_view.image_protocol = self.preview_image_protocol(tui);
+        }
         let frames = tui.frame_requester();
         if self.conversation_frame.command_center.is_some()
             || self.conversation_frame.sidebar.is_some()
@@ -519,6 +526,7 @@ impl App {
                         companion.view.bidi_layout = thread_view.transcript_view.bidi_layout;
                         companion.view.agent_links = thread_view.transcript_view.agent_links;
                         companion.view.image_protocol = thread_view.transcript_view.image_protocol;
+                        companion.view.cell_size = thread_view.transcript_view.cell_size;
                         panes.paint_companion(
                             companion,
                             frame,
@@ -567,6 +575,7 @@ impl App {
                                     .divider_drag
                                     .is_some_and(super::side_pane::DividerDrag::is_live_preview),
                                 image_protocol: sidebar_image_protocol,
+                                cell_size: self.thread_views.current().transcript_view.cell_size,
                             },
                         ) && hint_focus.is_active()
                         {
@@ -913,6 +922,9 @@ impl App {
         frame: &mut Frame<'_>,
         prepared: &PreparedConversation,
     ) -> PaintedConversation {
+        if let Some(painted) = self.paint_dot_replies(frame, prepared) {
+            return painted;
+        }
         if self.docked_agent().is_some_and(|(_, id)| {
             self.current_displayed_thread_id() == Some(id)
                 && self.threads.agent_navigation.is_parent_owned(id)
@@ -1705,6 +1717,8 @@ impl App {
                         | Err(_) => {}
                     }
                 }
+            } else if let ViewAction::Dot(action) = action {
+                self.dot_message_action(tui, action);
             } else if let ViewAction::OpenLink(url) = action {
                 self.open_url_in_browser(url);
             } else if let ViewAction::OpenAgent(agent) = action
@@ -1758,6 +1772,10 @@ impl App {
             && !view.needs_history(&thread_view.transcript_cells)
             && view.history != TranscriptHistoryState::LoadingBeginning
         {
+            return;
+        }
+        if self.chat_widget.dot_room.is_some() {
+            self.request_older_dot_messages();
             return;
         }
         if let Some(thread_id) = self.chat_widget.thread_id()

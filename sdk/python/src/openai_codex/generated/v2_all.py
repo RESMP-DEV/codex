@@ -104,8 +104,18 @@ class AccountVoiceOption(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    accent: str | None = None
+    description: str | None = None
     name: str
+    preview_url: Annotated[str | None, Field(alias="previewUrl")] = None
     voice: str
+
+
+class AccountVoiceSettingsReadParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    spoken_language: Annotated[str | None, Field(alias="spokenLanguage")] = None
 
 
 class ActivePermissionProfile(BaseModel):
@@ -13137,6 +13147,13 @@ class Turn(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    client_turn_id: Annotated[
+        str | None,
+        Field(
+            alias="clientTurnId",
+            description="Opaque identifier supplied by the caller when starting this turn, if any.",
+        ),
+    ] = None
     completed_at: Annotated[
         int | None,
         Field(

@@ -162,7 +162,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                 .to_string()
         };
         let stale_request = Uuid::new_v4();
-        let refresh_owner = crate::backend_id::BackendId::new();
+        let refresh_owner = app.thread_views.selected_backend_id();
         app.agents_overview.active_refresh = Some((stale_request, refresh_owner));
         let (refresh_guard, refresh_dropped) = tokio::sync::oneshot::channel::<()>();
         app.agents_overview.refresh_task = Some(tokio::spawn(async move {
@@ -651,12 +651,11 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                     crate::boxed_future!(app.handle_event(&mut tui, &mut session, event)).await?;
                 }
             }
-            let channel = app.threads.thread_event_channels.get(&id).unwrap();
             let event = ThreadBufferedEvent::Notification(Box::new(
                 agent_message_delta_notification(id, "new-turn", "new-item", "fresh delivery"),
             ));
-            channel.sender.send(event).await?;
-            assert!(app.active_thread_rx_mut().unwrap().try_recv().is_ok());
+            app.deliver_view_event(id, event);
+            assert!(app.pop_active_thread_event().is_some());
         }
         session.shutdown().await?;
         let methods = server.await??;

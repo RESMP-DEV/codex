@@ -17,6 +17,10 @@ pub(super) enum ReconnectPresentation {
 
 #[derive(Default)]
 pub(super) struct ReconnectState {
+    pub(super) startup_cloud_losses: HashMap<
+        (crate::backend_id::BackendId, ThreadId),
+        Box<codex_app_server_protocol::ErrorNotification>,
+    >,
     pub(super) offline: bool,
     pub(super) failed: bool,
     pub(super) presentation: ReconnectPresentation,
@@ -266,6 +270,10 @@ impl App {
     }
 
     pub(super) fn reconnect_thread_id(&self) -> Option<ThreadId> {
+        // Dot rooms are independent of app-server conversations. Resume the parked coding thread.
+        if self.chat_widget.dot_room.is_some() {
+            return self.threads.dots.origin;
+        }
         self.current_displayed_thread_id()
     }
 
@@ -325,44 +333,29 @@ impl App {
             self.overlay = None;
             self.commit_animation = None;
             self.clear_recap_request(crate::app_event::RecapTrigger::Manual);
-            let displayed_backend = self.displayed_conversation_backend_id();
-            if let Some(backend_id) = displayed_backend {
-                self.backend_registry.disconnect(backend_id);
-                self.cancel_agents_overview_refresh(backend_id);
-                self.reset_agents_overview_discovery(backend_id);
-                let registry = &self.backend_registry;
-                let other_backend =
-                    |id: &ThreadId| registry.owner(*id).is_some_and(|owner| owner != backend_id);
-                self.threads
-                    .overview
-                    .refresh_notifications
-                    .retain(|id, _| other_backend(id));
-                self.threads
-                    .overview
-                    .usage
-                    .retain(|id, _| other_backend(id));
-                self.threads
-                    .overview
-                    .activity
-                    .retain(|id, _| other_backend(id));
-                self.threads
-                    .overview
-                    .last_messages
-                    .retain(|id, _| other_backend(id));
-            } else {
-                if let Some(task) = self.agents_overview.refresh_task.take() {
-                    task.abort();
-                }
-                self.agents_overview.active_refresh = None;
-                self.agents_overview.refresh_show_more = false;
-                self.agents_overview.active_refresh_recent = false;
-                self.agents_overview.active_refresh_thread_ids.clear();
-                self.agents_overview.pending_refresh_backends.clear();
-                self.threads.overview.refresh_notifications.clear();
-                self.threads.overview.usage.clear();
-                self.threads.overview.activity.clear();
-                self.threads.overview.last_messages.clear();
-            }
+            let backend_id = self.thread_views.selected_backend_id();
+            self.backend_registry.disconnect(backend_id);
+            self.cancel_agents_overview_refresh(backend_id);
+            self.reset_agents_overview_discovery(backend_id);
+            let registry = &self.backend_registry;
+            let other_backend =
+                |id: &ThreadId| registry.owner(*id).is_some_and(|owner| owner != backend_id);
+            self.threads
+                .overview
+                .refresh_notifications
+                .retain(|id, _| other_backend(id));
+            self.threads
+                .overview
+                .usage
+                .retain(|id, _| other_backend(id));
+            self.threads
+                .overview
+                .activity
+                .retain(|id, _| other_backend(id));
+            self.threads
+                .overview
+                .last_messages
+                .retain(|id, _| other_backend(id));
             self.agents_overview.pending_pin_change = None;
             self.agents_overview.pending_usage = None;
             self.agents_overview.usage_disabled = false;
@@ -389,6 +382,9 @@ impl App {
                 }
                 ReconnectPresentation::Conversation
             };
+            if self.chat_widget.dot_room.is_some() && self.threads.dots.origin.is_none() {
+                self.reconnect.presentation = ReconnectPresentation::Overview;
+            }
             if (self.agents_overview.workspace.is_open()
                 || self.reconnect.presentation == ReconnectPresentation::Overview)
                 && let Ok(mut state) = self.agents_overview.view_state.lock()
@@ -468,6 +464,16 @@ impl App {
         let selected = self.overview_selected_thread_id();
         let displayed = self.reconnect_thread_id();
         let mut input = self.chat_widget.capture_thread_input_state();
+        let left_dot = self.chat_widget.dot_room.is_some();
+        if left_dot {
+            input = if let Some(channel) =
+                displayed.and_then(|id| self.threads.thread_event_channels.get(&id))
+            {
+                channel.store.lock().await.input_state.clone()
+            } else {
+                None
+            };
+        }
         if let Some(input) = input.as_mut() {
             input.reconnect_pending = true;
         }
@@ -478,6 +484,9 @@ impl App {
         self.app_event_tx = self.app_event_tx.new_scope(tx);
         self.app_server_backend_id = Some(session.backend_id());
         *app_event_rx = rx;
+        // Snapshot completions target the discarded receiver, even on the same backend.
+        self.model_preview_load = None;
+        self.retain_unconfirmed_dot_sends();
         self.pending_thread_switch_resets = 0;
         self.backtrack.revert_queued = false;
         for (parent, pane) in &mut self.threads.sidebars {
@@ -489,6 +498,7 @@ impl App {
             for (tab, doc) in &mut pane.documents {
                 if let Some(parent) = parent
                     && doc.backend == session.backend_id()
+                    && !doc.model_loading()
                 {
                     doc.subscribe(*tab, *parent, &session, self.app_event_tx.clone());
                 } else {
@@ -583,6 +593,7 @@ impl App {
             self.runtime_permission_profile_override = None;
         }
         self.pending_primary_events.clear();
+        self.reconnect.startup_cloud_losses.clear();
         self.pending_plugin_enabled_writes.clear();
         self.pending_hook_enabled_writes.clear();
         self.threads
@@ -647,13 +658,10 @@ impl App {
             );
             store.pending_interactive_replay = Default::default();
             store.pending_interrupt_turn_id = None;
-            store.active = false;
             if let Some(session) = &mut store.session {
                 session.read_only_history = true;
             }
-            store
-                .buffer
-                .retain(|event| matches!(event, ThreadBufferedEvent::Notification(_)));
+            store.retain_notifications();
             if let Some(input) = store.input_state.as_mut() {
                 input.reconnect_pending = true;
             }
@@ -705,9 +713,8 @@ impl App {
             self.threads.thread_event_channels.insert(id, channel);
         }
         if let Some(id) = displayed
-            && let Some(snapshot) = self.activate_thread_for_replay(id).await
+            && let Some(snapshot) = self.snapshot_for_replay(id).await
         {
-            self.bind_thread_view(Some(id));
             self.recap.seed_from_turns(&snapshot.turns, Instant::now());
             if let Err(err) = self
                 .render_thread_snapshot(
@@ -731,9 +738,10 @@ impl App {
                 self.schedule_recap_check(id, Instant::now());
             }
         } else {
-            self.bind_thread_view(/*thread_id*/ None);
+            self.thread_views.detach();
             self.primary_thread_id = None;
             self.primary_session_configured = None;
+            self.park_dot();
             let init = self.chatwidget_init_for_forked_or_resumed_thread(
                 tui,
                 self.config.clone(),
@@ -781,6 +789,18 @@ impl App {
         if self.chat_widget.refresh_config_panel(/*notice*/ None) {
             self.app_event_tx
                 .send(AppEvent::RefreshConfigReasoningSummary);
+        }
+        self.threads.dots.directory = Default::default();
+        self.restart_dot_subscription();
+        if left_dot {
+            self.threads.dots.origin = None;
+            self.recheck_dot_login(app_server);
+            if let Some(id) = displayed {
+                self.app_event_tx
+                    .send(AppEvent::Dot(crate::dot::Event::RestoreCodingView(id)));
+            }
+        } else if self.overview_selected_index().is_some() {
+            self.discover_dot_for_agents(app_server);
         }
         if self.agents_overview.workspace.is_open()
             || self.reconnect.presentation == ReconnectPresentation::Overview

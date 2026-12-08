@@ -40,6 +40,21 @@ impl ChatComposer {
         if !metadata.is_file() {
             return Ok(None);
         }
+        // Dots accept HEIF files without a local decoder. The upload validates their bytes.
+        if self.dot_images
+            && path_buf.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("heif")
+            })
+        {
+            if metadata.len() > crate::dot::transport::MAX_IMAGE_BYTES {
+                return Err(std::io::Error::other("image exceeds 20 MiB"));
+            }
+            return self
+                .app_event_tx
+                .pasted_images
+                .copy(file, &path_buf)
+                .map(Some);
+        }
         let Ok(image_format) = image::ImageFormat::from_path(&path_buf) else {
             return Ok(None);
         };
@@ -115,6 +130,9 @@ impl ChatComposer {
         }
         let mut textarea = TextArea::new();
         textarea.set_text_with_elements(&snapshot.text, &snapshot.text_elements);
+        textarea.literal_slash = snapshot
+            .command_prefix
+            .and_then(|prefix| prefix.literal_slash);
         match pending {
             FlushResult::Typed(ch) if self.draft.textarea.is_vim_replace_mode() => {
                 textarea.set_cursor(snapshot.cursor);
@@ -139,6 +157,9 @@ impl ChatComposer {
             }
             FlushResult::Paste(pasted) => textarea.insert_str_at(snapshot.cursor, &pasted),
             FlushResult::None => {}
+        }
+        if let Some(prefix) = &mut snapshot.command_prefix {
+            prefix.literal_slash = textarea.literal_slash;
         }
         snapshot.text = textarea.text().to_owned();
         snapshot.text_elements = textarea.text_elements();

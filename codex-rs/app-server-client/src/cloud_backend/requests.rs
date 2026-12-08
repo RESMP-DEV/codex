@@ -162,6 +162,7 @@ impl Requests {
             Request::ThreadStart { mut params, .. } => {
                 let model = params.model.take();
                 let provider = params.model_provider.take();
+                let service_name = params.service_name.take_if(|name| name == "codex_cloud");
                 if params.ephemeral == Some(false) {
                     params.ephemeral = None;
                 }
@@ -172,7 +173,7 @@ impl Requests {
                 }
                 let settings = self
                     .client
-                    .prewarm_thread(model, provider, environment)
+                    .prewarm_thread_with_service_name(model, provider, environment, service_name)
                     .await?;
                 return attach_response(settings);
             }
@@ -187,7 +188,15 @@ impl Requests {
                         "Cloud conversations resume by ID with saved settings. Set excludeTurns to true and load history separately."
                     );
                 }
-                let settings = self.client.activate(&params.thread_id).await?;
+                let settings = match self.client.activate(&params.thread_id).await {
+                    // FAILED_PRECONDITION alone does not identify an archived conversation.
+                    Err(error @ cloud::MutationError::OutcomeUnknown(cloud::Error::Rpc(
+                        cloud::RpcStatus { code: 9, .. },
+                    ))) => return Err(eyre!(error).wrap_err(
+                        "Cloud may have resumed this conversation. Check its status before retrying.",
+                    )),
+                    result => result?,
+                };
                 return attach_response(settings);
             }
             Request::ThreadTurnsList { params, .. } => list_turns(&self.client, params).await?,
@@ -303,7 +312,7 @@ fn attach_response(mut settings: cloud::ThreadActivation) -> Result<Response> {
 }
 
 // Cloud serves history in pages even when an older thread used the legacy rollout format.
-fn use_paginated_history(thread: &mut cloud::ThreadSnapshot) {
+pub(crate) fn use_paginated_history(thread: &mut cloud::ThreadSnapshot) {
     thread.history_mode = cloud::ThreadHistoryMode::Paginated;
 }
 

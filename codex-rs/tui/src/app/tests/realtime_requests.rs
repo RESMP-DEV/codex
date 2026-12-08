@@ -516,6 +516,7 @@ async fn switching_agent_threads_preserves_backend_voice_and_routes_pending_spee
             thread_id: source.to_string(),
             turn: Turn {
                 id: turn_id.into(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items: vec![ThreadItem::untimed(answer.clone())],
                 items_view: TurnItemsView::Summary,
@@ -537,7 +538,6 @@ async fn switching_agent_threads_preserves_backend_voice_and_routes_pending_spee
         test_thread_session(source, app.config.cwd.to_path_buf()),
         Vec::new(),
     );
-    source_channel.store.lock().await.active = true;
     app.threads
         .thread_event_channels
         .insert(source, source_channel);
@@ -885,6 +885,7 @@ async fn replay_reconciles_only_matching_voice_captions_one_for_one() {
         .insert(source, records);
     let voice = Turn {
         id: "voice-turn".into(),
+        client_turn_id: None,
         root_turn_id: None,
         items: vec![
             ThreadItem::untimed(test_user_message(
@@ -1160,6 +1161,7 @@ async fn unrendered_buffered_items_do_not_consume_retained_captions() {
                 thread_id: source.to_string(),
                 turn: Turn {
                     id: turn_id.into(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     items: items.into_iter().map(ThreadItem::untimed).collect(),
                     items_view: TurnItemsView::Summary,
@@ -1447,6 +1449,7 @@ async fn rejected_realtime_speech_restores_the_delegated_final_answer() -> Resul
             thread_id: thread_id.to_string(),
             turn: Turn {
                 id: "rejected-turn".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items: vec![ThreadItem::untimed(answer)],
                 items_view: TurnItemsView::Summary,
@@ -1546,6 +1549,7 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
             thread_id: original.to_string(),
             turn: Turn {
                 id: "switched-turn".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items: vec![ThreadItem::untimed(answer)],
                 items_view: TurnItemsView::Summary,
@@ -1634,6 +1638,7 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
             session: Some(test_thread_session(original, app.config.cwd.to_path_buf())),
             turns: vec![Turn {
                 id: "replayed-turn".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items: vec![ThreadItem::untimed(replayed_item)],
                 items_view: TurnItemsView::Summary,
@@ -1854,6 +1859,7 @@ async fn delegated_final_speech_reaches_app_server_once_and_stale_speech_is_reje
             thread_id: thread_id.to_string(),
             turn: Turn {
                 id: turn_id.to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items: vec![ThreadItem::untimed(answer)],
                 items_view: TurnItemsView::Summary,
@@ -1932,6 +1938,7 @@ async fn delegated_final_speech_reaches_app_server_once_and_stale_speech_is_reje
             thread_id: thread_id.to_string(),
             turn: Turn {
                 id: second_turn.to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items: vec![ThreadItem::untimed(second_answer)],
                 items_view: TurnItemsView::Summary,
@@ -2207,11 +2214,10 @@ async fn microphone_channel_is_machine_local_across_project_and_remote_transitio
     app.app_server_target = AppServerTarget::Remote {
         endpoint: crate::resolve_remote_addr("ws://127.0.0.1:9")?,
     };
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(
-            ThreadId::new(),
-            remote.path().to_path_buf(),
-        ));
+    app.configure_test_session_quiet(test_thread_session(
+        ThreadId::new(),
+        remote.path().to_path_buf(),
+    ));
     app.persist_realtime_input_channel(
         std::num::NonZeroU16::new(/*n*/ 1)
             .map(codex_config::config_toml::MicrophoneChannels::Single),

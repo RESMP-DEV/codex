@@ -364,7 +364,7 @@ core_test_support = { path = "core/tests/common" }
 age = "0.12.1"
 ansi-to-tui = "8.0.1"
 anyhow = "1"
-arboard = { version = "3", features = ["wayland-data-control"] }
+arboard = { version = "3.7", features = ["wayland-data-control"] }
 arc-swap = "1.9.0"
 assert_cmd = "2"
 assert_matches = "1.5.0"
@@ -483,6 +483,7 @@ ratatui = { version = "0.30.2", default-features = false, features = [
     "underline-color",
 ] }
 ratatui-macros = "0.7.2"
+rayon-core = "1.13.0"
 rcgen = { version = "0.14.7", default-features = false, features = [
     "aws_lc_rs",
     "pem",
@@ -506,7 +507,7 @@ seccompiler = "0.5.0"
 semver = "1.0"
 serde = { version = "1", features = ["rc"] }
 serde_ignored = "0.1.14"
-serde_json = "1"
+serde_json = "1.0.157"
 serde_path_to_error = "0.1.20"
 serde_with = "3.17"
 serde_yaml = "0.9"

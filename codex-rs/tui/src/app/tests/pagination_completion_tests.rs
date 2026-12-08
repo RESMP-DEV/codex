@@ -153,18 +153,8 @@ async fn older_page_updates_the_parked_parent_without_moving_focus() -> Result<(
     app.threads
         .side_threads
         .insert(child, SideThreadState::new(thread_id));
-    let (stream, display) = app.chat_widget.take_side_display(/*width*/ 100);
-    boxed_future!(app.handle_event(
-        &mut tui,
-        &mut app_server,
-        AppEvent::ParkSideCompanion {
-            pair: child,
-            thread_id,
-            stream,
-            display
-        },
-    ))
-    .await?;
+    let pane = SideCompanion::capture(app.thread_views.current_mut());
+    app.threads.side_companions.insert(thread_id, pane);
     app.thread_views
         .current_mut()
         .chat_widget
@@ -186,6 +176,8 @@ async fn older_page_updates_the_parked_parent_without_moving_focus() -> Result<(
     let page = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), events.recv())
         .await?
         .expect("wheel on the parent requests its older page");
+    // The request can finish while the focused thread is replaying its own history.
+    app.pending_thread_switch_resets += 1;
     boxed_future!(app.handle_event(&mut tui, &mut app_server, page)).await?;
 
     assert_eq!(app.chat_widget.thread_id(), Some(child));
@@ -608,6 +600,7 @@ async fn stale_history_completions_preserve_the_current_request_and_failure_can_
     assert!(app_server.is_older_history_page_pending(thread_id, &next_cursor));
     let history = app.transcript_view.history;
     let cell_count = app.transcript_cells.len();
+    app.clear_active_thread().await;
     app.configure_test_thread(ThreadId::new());
     app.handle_older_history_page(
         &mut tui,

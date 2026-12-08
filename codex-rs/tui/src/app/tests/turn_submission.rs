@@ -539,7 +539,7 @@ async fn interrupt_after_steer_commit_follows_the_displayed_preview() -> Result<
             let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
             let id = ThreadId::new();
             let session = test_thread_session(id, app.config.cwd.to_path_buf());
-            app.chat_widget.handle_thread_session_quiet(session);
+            app.configure_test_session_quiet(session);
             app.chat_widget.handle_server_notification(
                 turn_started_notification(id, "turn"),
                 /*replay_kind*/ None,
@@ -568,7 +568,7 @@ async fn interrupt_after_steer_commit_follows_the_displayed_preview() -> Result<
                 let path = app.config.codex_home.join("image.png");
                 image::RgbImage::new(/*width*/ 2, /*height*/ 2).save(&path)?;
                 app.chat_widget
-                    .attach_image(path.into(), ClipboardPasteContext::Composer);
+                    .attach_images([path.into()], ClipboardPasteContext::Composer);
                 app.chat_widget.handle_key_event(KeyCode::Enter.into());
             }
             if show_preview {

@@ -3,6 +3,8 @@
 //! A pending image reservation follows nonoverlapping edits with left affinity at its boundary;
 //! overlapping edits and whole-buffer replacements invalidate it.
 //! Single-line inputs ignore line breaks and scroll horizontally.
+//! A text revision records edits even when they restore identical content; cursor movement
+//! leaves that revision unchanged.
 //!
 //! Whole-buffer replacement APIs intentionally rebuild only the visible draft state. They clear
 //! element ranges and derived cursor/wrapping caches, but they keep the kill buffer intact so a
@@ -147,7 +149,10 @@ pub(crate) struct TextElementSnapshot {
 #[derive(Debug)]
 pub(crate) struct TextArea {
     paste_anchor: Option<paste_anchor::PasteAnchor>,
+    /// Byte position of the original slash in a recalled model prompt, until edited away.
+    pub(super) literal_slash: Option<usize>,
     prefix_insertion_revision: u64,
+    text_revision: u64,
     text: String,
     single_line: bool,
     cursor_pos: usize,
@@ -222,7 +227,9 @@ impl TextArea {
         Self {
             paste_anchor: None,
             text: String::new(),
+            literal_slash: None,
             prefix_insertion_revision: 0,
+            text_revision: 0,
             single_line: false,
             cursor_pos: 0,
             mouse_selection: None,
@@ -284,10 +291,12 @@ impl TextArea {
 
     fn set_text_inner(&mut self, text: &str, elements: Option<&[UserTextElement]>) {
         self.paste_anchor = None;
+        self.literal_slash = None;
         let filtered = self.filter_line_breaks(text);
         let text = filtered.as_ref();
         self.mouse_selection = None;
         // Stage 1: replace the raw text and keep the cursor in a safe byte range.
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.text = text.to_string();
         self.cursor_pos = self.cursor_pos.clamp(0, self.text.len());
         // Stage 2: rebuild element ranges from scratch against the new text.
@@ -468,14 +477,19 @@ impl TextArea {
             return None;
         }
         Some(match self.vim_mode {
-            VimMode::Normal => "Vim: Normal".magenta(),
-            VimMode::Insert => "Vim: Insert".green(),
-            VimMode::Replace => "Vim: Replace".cyan(),
+            VimMode::Normal => "NORMAL".magenta(),
+            VimMode::Insert => "INSERT".green(),
+            VimMode::Replace => "REPLACE".cyan(),
         })
     }
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Changes on text edits, including replacements with identical content.
+    pub(crate) fn text_revision(&self) -> u64 {
+        self.text_revision
     }
 
     /// Changes when an edit inserts text at the beginning, but not when deletion exposes text.
@@ -492,7 +506,10 @@ impl TextArea {
         if pos == 0 && !text.is_empty() {
             self.prefix_insertion_revision = self.prefix_insertion_revision.wrapping_add(1);
         }
-        self.edit_paste_anchor(pos..pos, text.len());
+        if !text.is_empty() {
+            self.text_revision = self.text_revision.wrapping_add(1);
+        }
+        self.edit_anchors(pos..pos, text.len());
         self.text.insert_str(pos, text);
         self.wrap_cache.replace(None);
         if pos <= self.cursor_pos {
@@ -530,7 +547,8 @@ impl TextArea {
         if start == 0 && !text.is_empty() {
             self.prefix_insertion_revision = self.prefix_insertion_revision.wrapping_add(1);
         }
-        self.edit_paste_anchor(range.clone(), text.len());
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.edit_anchors(range.clone(), text.len());
         self.text.replace_range(range, text);
         self.wrap_cache.replace(None);
         self.preferred_col = None;
@@ -1815,7 +1833,8 @@ impl TextArea {
         let diff = inserted_len as isize - removed_len as isize;
 
         self.shift_selection_origin(end, diff);
-        self.edit_paste_anchor(range.clone(), new.len());
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.edit_anchors(range.clone(), new.len());
         self.text.replace_range(range, new);
         self.wrap_cache.replace(None);
         self.preferred_col = None;

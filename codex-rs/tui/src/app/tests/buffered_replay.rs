@@ -306,6 +306,7 @@ fn evicted_voice_delegation_marker_still_suppresses_private_replay() {
     let mut resumed = ThreadEventStore::new(/*capacity*/ 1);
     resumed.set_turns(vec![Turn {
         id: "voice-turn".into(),
+        client_turn_id: None,
         root_turn_id: None,
         items: vec![ThreadItem::untimed(voice_request)],
         items_view: codex_app_server_protocol::TurnItemsView::Summary,
@@ -348,6 +349,7 @@ fn saved_voice_turn_suppresses_reasoning_without_hiding_typed_reasoning() {
     };
     let turn = |id: &str, items| Turn {
         id: id.into(),
+        client_turn_id: None,
         root_turn_id: None,
         items,
         items_view: codex_app_server_protocol::TurnItemsView::Full,
@@ -401,6 +403,7 @@ fn snapshot_keeps_typed_output_before_voice_handoff_in_the_same_turn() {
     let mut store = ThreadEventStore::new(/*capacity*/ 8);
     store.set_turns(vec![Turn {
         id: "shared".into(),
+        client_turn_id: None,
         root_turn_id: None,
         items: vec![
             ThreadItem::untimed(typed.clone()),
@@ -940,41 +943,33 @@ async fn misalignment_replay_blocks_when_turn_start_was_evicted() {
 }
 
 #[tokio::test]
-async fn enqueue_thread_event_does_not_block_when_channel_full() -> Result<()> {
+async fn foreground_events_keep_arrival_order_beyond_the_replay_capacity() -> Result<()> {
     let mut app = make_test_app().await;
     let thread_id = ThreadId::new();
     app.threads
         .thread_event_channels
         .insert(thread_id, ThreadEventChannel::new(/*capacity*/ 1));
-    app.set_thread_active(thread_id, /*active*/ true).await;
-
-    let event = thread_closed_notification(thread_id);
-
-    app.enqueue_thread_notification(thread_id, event.clone())
+    app.bind_thread_view(Some(thread_id));
+    let expected = ["first", "second", "third"];
+    for delta in expected {
+        app.enqueue_thread_notification(
+            thread_id,
+            agent_message_delta_notification(thread_id, "turn", "item", delta),
+        )
         .await?;
-    time::timeout(
-        Duration::from_millis(50),
-        app.enqueue_thread_notification(thread_id, event),
-    )
-    .await
-    .expect("enqueue_thread_notification blocked on a full channel")?;
+    }
 
-    let rx = &mut app
-        .threads
-        .thread_event_channels
-        .get_mut(&thread_id)
-        .expect("missing thread channel")
-        .receiver;
-
-    time::timeout(Duration::from_millis(50), rx.recv())
-        .await
-        .expect("timed out waiting for first event")
-        .expect("channel closed unexpectedly");
-    time::timeout(Duration::from_millis(50), rx.recv())
-        .await
-        .expect("timed out waiting for second event")
-        .expect("channel closed unexpectedly");
-
+    let mut received = Vec::new();
+    while let Some(event) = app.pop_active_thread_event() {
+        let ThreadBufferedEvent::Notification(notification) = event else {
+            panic!("expected notification");
+        };
+        let ServerNotification::AgentMessageDelta(message) = *notification else {
+            panic!("expected message delta");
+        };
+        received.push(message.delta);
+    }
+    assert_eq!(received, expected);
     Ok(())
 }
 
@@ -985,7 +980,7 @@ async fn active_history_batch_is_delivered_without_replay_buffering() -> Result<
     app.threads
         .thread_event_channels
         .insert(thread_id, ThreadEventChannel::new(/*capacity*/ 4));
-    app.set_thread_active(thread_id, /*active*/ true).await;
+    app.bind_thread_view(Some(thread_id));
 
     let cursor = codex_message_history::HistoryBatchCursor::new(/*end_offset*/ 1);
     let event = HistoryLookupResponse::Batch {
@@ -1008,9 +1003,8 @@ async fn active_history_batch_is_delivered_without_replay_buffering() -> Result<
         .get_mut(&thread_id)
         .expect("missing thread channel");
     assert!(channel.store.lock().await.buffer.is_empty());
-    let delivered = time::timeout(Duration::from_millis(50), channel.receiver.recv())
-        .await
-        .expect("timed out waiting for history batch")
+    let delivered = app
+        .pop_active_thread_event()
         .expect("missing history batch");
     let ThreadBufferedEvent::HistoryEntryResponse(delivered) = delivered else {
         panic!("expected history batch response");

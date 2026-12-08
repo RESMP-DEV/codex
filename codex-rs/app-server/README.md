@@ -744,7 +744,7 @@ return `null`. The ID belongs to the same account snapshot as the rest of the
 response. Clients should also accept an absent field from older app servers.
 PAT sessions continue to return no bearer token from `getAuthStatus`.
 
-The experimental `account/voiceSettings/read` method returns the selected ChatGPT voice and the available voice IDs and display names. Pass an ID as `{ "voice": "juniper" }` to `account/voiceSettings/write` to save it. Both methods use the connected app-server's ChatGPT account, including when the client connects to a remote host.
+The experimental `account/voiceSettings/read` method returns the selected ChatGPT voice and the available voice IDs, display names, descriptions, accents, and preview URLs. Pass an optional `spokenLanguage` to request localized previews. Pass an ID as `{ "voice": "juniper" }` to `account/voiceSettings/write` to save it. Both methods use the connected app-server's ChatGPT account, including when the client connects to a remote host.
 
 # Selected workspace routing
 
@@ -902,6 +902,13 @@ User-directed Git, SSH, shell, and other subprocess traffic retain their existin
 execution and sandbox policies.
 
 ### Configuration server sign-in during startup
+
+When Codex discovers OAuth endpoints for `[gateway.auth]` or
+`[config_server.oauth]`, it requests all scopes listed in the protected
+resource's `scopes_supported` field. If the field is absent, Codex requests
+no scopes. Set `scopes` in the same TOML table to override that list, or
+set `scopes = []` to request none. Explicit authorization and token URLs
+skip discovery.
 
 `codex app-server --print-startup-config` reads requirements without starting
 the app server. If a required configuration server uses OAuth and needs a new

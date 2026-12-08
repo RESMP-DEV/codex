@@ -26,6 +26,9 @@ impl App {
     }
 
     pub(super) fn overlay_owns_input(&self) -> bool {
+        if self.dot_overlay_has_input_view() {
+            return false;
+        }
         self.overlay.is_some()
     }
 
@@ -335,6 +338,9 @@ impl App {
         use crate::keymap::KeymapContext;
         use crate::keymap::KeymapContextSet;
 
+        if self.dot_overlay_has_input_view() {
+            return self.chat_widget.keymap_contexts();
+        }
         if let Some(overlay) = &self.overlay {
             let contexts = match overlay.input_transcript() {
                 Some(view) if view.is_search_editing() => {
@@ -643,7 +649,8 @@ impl App {
             {
                 if self.chat_widget.is_archived_view()
                     && let Err(error) = app_server.thread_unarchive(thread_id).await
-                    && !crate::app_server_session::is_active_writer_error(&error)
+                    && (app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+                        || !crate::app_server_session::is_active_writer_error(&error))
                 {
                     // Another client may have restored it before its notification arrived.
                     let already_unarchived = error.chain().any(|cause| {
@@ -656,7 +663,7 @@ impl App {
                         .is_ok();
                     if !already_unarchived {
                         self.chat_widget
-                            .add_error_message(format!("Failed to unarchive thread: {error}"));
+                            .add_error_message(format!("Failed to unarchive thread: {error:#}"));
                         return;
                     }
                 }

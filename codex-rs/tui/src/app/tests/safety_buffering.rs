@@ -102,10 +102,7 @@ fn submit_prompt(app: &mut App, prompt: &str) {
 }
 
 fn drain_active_thread_events(app: &mut App) {
-    while let Some(event) = app
-        .active_thread_rx_mut()
-        .and_then(|receiver| receiver.try_recv().ok())
-    {
+    while let Some(event) = app.pop_active_thread_event() {
         app.handle_thread_event_now(event);
     }
 }
@@ -1189,7 +1186,7 @@ goals = true
     let (mut owner, _, _, _) = crate::chatwidget::tests::make_chatwidget_manual_with_sender().await;
     crate::chatwidget::activate_voice_for_thread(&mut owner, voice_owner);
     owner.park_voice();
-    app.background_voice = Some(Box::new(owner));
+    app.background_voice = Some(owner.into());
     Box::pin(app.retry_safety_buffered_turn(
         &mut tui,
         &mut app_server,

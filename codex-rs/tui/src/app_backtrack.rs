@@ -137,7 +137,17 @@ impl App {
             self.overlay_forward_event(tui, event)?;
             return Ok(true);
         }
-        self.handle_legacy_transcript_event(tui, app_server, event)
+        let activation = match event {
+            TuiEvent::Key(key) => Some(key),
+            _ => None,
+        };
+        let handled = self.handle_legacy_transcript_event(tui, app_server, event)?;
+        if let Some(key) = activation
+            && self.dot_composer_focused()
+        {
+            self.guard_dot_focus_key(key);
+        }
+        Ok(handled)
     }
 
     /// Handle global Esc presses for backtracking when no overlay is present.
@@ -244,6 +254,10 @@ impl App {
             );
             self.backtrack.overlay_preview_active = false;
             self.reset_backtrack_state();
+            tui.frame_requester().schedule_frame();
+            return;
+        }
+        if self.restore_dot_exchange_opener() {
             tui.frame_requester().schedule_frame();
             return;
         }
@@ -365,25 +379,9 @@ impl App {
 
     /// Apply a computed backtrack selection to the overlay and internal counter.
     pub(crate) fn apply_backtrack_selection_internal(&mut self, nth_user_message: usize) {
-        if let Some(cell_idx) = nth_user_position(&self.transcript_cells, nth_user_message) {
-            self.backtrack.nth_user_message = nth_user_message;
-            if let Some(Overlay::Transcript(t)) = &mut self.overlay {
-                t.set_highlight_cell(Some(cell_idx));
-            }
-            if self.overlay.is_none() {
-                self.transcript_view.set_highlight(Some(cell_idx));
-                let thread_view = self.thread_views.current_mut();
-                thread_view
-                    .transcript_view
-                    .ensure_entry_visible(&thread_view.transcript_cells, cell_idx);
-            }
-        } else {
-            self.backtrack.nth_user_message = usize::MAX;
-            if let Some(Overlay::Transcript(t)) = &mut self.overlay {
-                t.set_highlight_cell(/*cell*/ None);
-            }
-            self.transcript_view.set_highlight(/*index*/ None);
-        }
+        self.thread_views
+            .current_mut()
+            .update_backtrack_selection(nth_user_message, self.overlay.as_mut());
     }
 
     /// Forwards an event to the overlay and closes it if done.
@@ -412,7 +410,9 @@ impl App {
         }
         let width = tui.terminal.last_known_screen_size.width.max(/*other*/ 1);
         let footer = self.prompt_navigation_footer(width.saturating_sub(/*rhs*/ 2));
-        if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
+        if let Some(Overlay::Transcript(overlay)) = &mut self.overlay
+            && !overlay.is_dot_exchange()
+        {
             overlay.browsing_footer =
                 footer.and_then(|footer| footer.text.lines.into_iter().next());
         }
@@ -453,12 +453,24 @@ impl App {
             });
             // Refresh visible rows before selection captures this live revision.
             let completed_copy = t.prepare_event(tui, &event);
-            let result = tui.with_shortcut_hud(hud, |tui| t.draw(tui));
+            let result = if t.is_dot_exchange() && tui.is_owned_screen() {
+                self.render_owned_transcript(tui, size).map(|_| ())
+            } else {
+                tui.with_shortcut_hud(hud, |tui| t.draw(tui))
+                    .map_err(Into::into)
+            };
             if result.is_err() {
                 let _ = tui.set_mouse_capture(tui::MouseCapture::Inherit);
             }
             result?;
+            let Some(Overlay::Transcript(t)) = &mut self.overlay else {
+                return Ok(());
+            };
             t.handle_input(tui, event);
+            if let Some(action) = t.dot_action.take() {
+                self.dot_message_action(tui, action);
+                return Ok(());
+            }
             let thread_link = t.pending_thread_link.take();
             let close_overlay = t.is_done() || thread_link.is_some();
             let select_mode_closed = was_select_mode && (!t.is_select_mode() || close_overlay);
@@ -492,7 +504,17 @@ impl App {
                 }
             }
             if close_overlay {
+                let dot_exchange = t.is_dot_exchange();
                 self.close_transcript_overlay(tui);
+                // In press-only terminals the next Esc exits room message navigation.
+                if dot_exchange
+                    && self.dot_action_view().has_dot_focus()
+                    && (!self.enhanced_keys_supported || !tui::reports_key_releases())
+                    && select_exit_key
+                        == Some(crate::key_hint::plain(crossterm::event::KeyCode::Esc))
+                {
+                    self.backtrack.select_exit_key = None;
+                }
                 tui.frame_requester().schedule_frame();
             }
             return Ok(());
@@ -525,18 +547,6 @@ impl App {
         let selection = self.backtrack_selection(self.backtrack.nth_user_message);
         self.reset_backtrack_state();
         selection
-    }
-
-    /// Clear all backtrack-related state and composer hints.
-    pub(crate) fn reset_backtrack_state(&mut self) {
-        self.backtrack.origin = None;
-        self.backtrack.primed = false;
-        self.backtrack.overlay_preview_active = false;
-        self.backtrack.base_id = None;
-        self.backtrack.nth_user_message = usize::MAX;
-        self.transcript_view.set_highlight(/*index*/ None);
-        // In case a hint is somehow still visible (e.g., race with overlay open/close).
-        self.chat_widget.clear_esc_backtrack_hint();
     }
 
     fn backtrack_selection(&self, nth_user_message: usize) -> Option<BacktrackSelection> {
@@ -853,6 +863,7 @@ mod tests {
     fn turn(turn_id: &str, status: TurnStatus, user_messages: usize) -> Turn {
         Turn {
             id: turn_id.to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             items: (0..user_messages)
                 .map(|index| ThreadItemPayload::UserMessage {

@@ -107,6 +107,7 @@ pub(super) struct BackendThreads {
         dynamic_tool_tasks::DynamicToolTask,
     >,
     pub(super) turn_tips: turn_tips::TurnTips,
+    pub(super) dots: dots::State,
 }
 
 impl BackendThreads {
@@ -180,7 +181,7 @@ impl BackendThreads {
                 | ServerNotification::ThreadClosed(_)
                 | ServerNotification::ThreadDeleted(_)
         ) || matches!(notification, ServerNotification::TurnStarted(n)
-                if store.active_turn_id() != Some(n.turn.id.as_str()));
+                if store.parked_cloud_probe.is_none() && store.active_turn_id() != Some(n.turn.id.as_str()));
         store.push_notification_ref(notification);
         if ended || store.buffer_truncated || !store.has_parked_turn() {
             drop(store);

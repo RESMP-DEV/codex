@@ -60,6 +60,7 @@ pub(crate) struct CommandPopupFlags {
     pub(crate) daybreak_command_description: Option<&'static str>,
     pub(crate) goal_command_enabled: bool,
     pub(crate) pets_command_enabled: bool,
+    pub(crate) dots_enabled: bool,
     pub(crate) voice_command_enabled: bool,
     pub(crate) worktrees_enabled: bool,
     pub(crate) windows_degraded_sandbox_active: bool,
@@ -77,6 +78,7 @@ impl From<CommandPopupFlags> for BuiltinCommandFlags {
             daybreak_command_description: value.daybreak_command_description,
             goal_command_enabled: value.goal_command_enabled,
             pets_command_enabled: value.pets_command_enabled,
+            dots_enabled: value.dots_enabled,
             voice_command_enabled: value.voice_command_enabled,
             worktrees_enabled: value.worktrees_enabled,
             allow_elevate_sandbox: value.windows_degraded_sandbox_active,
@@ -161,10 +163,9 @@ impl CommandPopup {
         self.state.reset();
         let items = self.filtered_items();
         // Shutdown commands require a full name or explicit navigation.
-        if let Some(CommandItem::Builtin(
-            cmd @ (SlashCommand::Exit | SlashCommand::Quit | SlashCommand::Logout),
-        )) = items.first()
-            && !filter.eq_ignore_ascii_case(cmd.command())
+        if let Some(item) = items.first()
+            && item.requires_explicit_selection()
+            && !filter.eq_ignore_ascii_case(item.command())
         {
             return;
         }
@@ -310,6 +311,21 @@ impl CommandPopup {
             .filter(|item| self.unavailable_reason(item).is_none())
     }
 
+    /// Find an unhighlighted shutdown command eligible for text completion only.
+    pub(super) fn unselected_tab_completion(&self, items: &[CommandItem]) -> Option<CommandItem> {
+        let [item] = items else {
+            return None;
+        };
+        (self.state.selected_idx.is_none()
+            && self
+                .command_filter
+                .as_ref()
+                .is_some_and(|filter| !filter.is_empty())
+            && item.requires_explicit_selection()
+            && self.unavailable_reason(item).is_none())
+        .then(|| item.clone())
+    }
+
     fn unavailable_reason(&self, item: &CommandItem) -> Option<&'static str> {
         if self.disconnected
             && !matches!(item, CommandItem::Builtin(cmd) if cmd.available_when_disconnected())
@@ -326,6 +342,13 @@ impl CommandPopup {
 }
 
 impl CommandItem {
+    pub(super) fn requires_explicit_selection(&self) -> bool {
+        matches!(
+            self,
+            Self::Builtin(SlashCommand::Exit | SlashCommand::Quit | SlashCommand::Logout)
+        )
+    }
+
     pub(crate) fn command(&self) -> &str {
         match self {
             Self::Builtin(cmd) => cmd.command(),
@@ -731,6 +754,7 @@ mod tests {
                 daybreak_command_description: None,
                 goal_command_enabled: false,
                 pets_command_enabled: false,
+                dots_enabled: false,
                 voice_command_enabled: false,
                 worktrees_enabled: true,
                 windows_degraded_sandbox_active: false,

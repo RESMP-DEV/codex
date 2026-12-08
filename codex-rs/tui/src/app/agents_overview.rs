@@ -27,10 +27,8 @@ use super::*;
 use crate::app_event::AgentsOverviewThreadRefresh;
 use crate::backend_id::BackendId;
 use crate::bottom_pane::BottomPaneView;
-use crate::chatwidget::ReadOnlyThread;
 use crate::chatwidget::ThreadInputStateRestoreMode;
 use crate::local_settings::LocalSettings;
-use crate::session_start::is_archived_session_error;
 use crate::startup_draft::StartupDraftPump;
 use codex_app_server_protocol::SessionSource;
 use codex_app_server_protocol::Thread;
@@ -194,6 +192,7 @@ impl App {
     }
 
     pub(super) fn open_agents_overview(&mut self, app_server: &AppServerSession) {
+        self.discover_dot_for_agents(app_server);
         let dock = self.local_settings.workspace_enabled(&self.config);
         let overview = &mut self.agents_overview;
         overview.refresh_workspace_groups();
@@ -636,6 +635,12 @@ impl App {
         let next_thread_id = view
             .selected_index()
             .and_then(|index| self.agents_overview.visible_thread_ids.get(index).copied());
+        if let Ok(mut state) = self.agents_overview.view_state.lock()
+            && let Some(search) = &mut state.history
+        {
+            let following = search.initial_selection == selected_thread_id;
+            search.initial_selection = next_thread_id.filter(|_| following && search.loading);
+        }
         if (previous_thread_id.is_none() || previous_thread_id != next_thread_id)
             && self.agents_overview_has_focus()
         {
@@ -794,6 +799,22 @@ impl App {
             self.keymap.clone(),
             Arc::clone(&self.agents_overview.view_state),
         );
+        if self.config.features.enabled(Feature::TuiDots) {
+            let dots = self.threads.dots.rows();
+            if self.chat_widget.has_chatgpt_account() {
+                view.dot_notice = match self.threads.dots.directory.discovery {
+                    super::dots::Discovery::Loading(_) if dots.is_empty() => {
+                        Some("◌ Loading Dots…")
+                    }
+                    super::dots::Discovery::Failed if dots.is_empty() => Some("Couldn’t load Dots"),
+                    super::dots::Discovery::Failed => Some("Couldn’t refresh Dots"),
+                    super::dots::Discovery::Idle
+                    | super::dots::Discovery::Loading(_)
+                    | super::dots::Discovery::Loaded(_) => None,
+                };
+            }
+            view.set_dot_rows(dots, self.overview_selected_index());
+        }
         let pins = &self.agents_overview.pins_by_backend;
         view.pinned_thread_ranks = pins.values().any(Option::is_some).then(|| {
             pins.values()
@@ -813,12 +834,13 @@ impl App {
         }
         view.can_return_to_chat =
             self.pending_startup_thread_start || self.current_displayed_thread_id().is_some();
-        view.pin_action_supported = self
-            .displayed_conversation_backend_id()
-            .and_then(|owner| pins.get(&owner))
+        view.can_return_to_chat |= self.chat_widget.dot_room.is_some();
+        view.pin_action_supported = pins
+            .get(&self.thread_views.selected_backend_id())
             .map(Option::is_some)
             .unwrap_or(true);
         view.pin_action_pending = self.agents_overview.pending_pin_change.is_some();
+        view.select_first_ranked_match(selected_thread_id);
         view
     }
 
@@ -1147,18 +1169,11 @@ impl App {
                         (resumed, None)
                     }
                     Err(error)
-                        if crate::app_server_session::is_active_writer_error(&error)
-                            || crate::app_server_session::model_provider_error(&error)
-                                .is_some()
-                            || is_archived_session_error(&error, root_thread_id) =>
+                        if let Some(reason) =
+                            super::archived_thread::read_only_reason(&error, root_thread_id) =>
                     {
                         provider_resume_checked = true;
                         provider_error = crate::app_server_session::model_provider_error(&error);
-                        let reason = if is_archived_session_error(&error, root_thread_id) {
-                            ReadOnlyThread::Archived
-                        } else {
-                            ReadOnlyThread::ExternalWriter
-                        };
                         let history = crate::boxed_future!(app_server.read_thread_for_viewing(
                             &resume_config,
                             &local_settings,
@@ -1275,15 +1290,7 @@ impl App {
                 self.chat_widget
                     .show_provider_error(error, /*rejected_message_id*/ None);
             } else if let Some(reason) = read_only {
-                let channel = self.ensure_thread_channel(root_thread_id);
-                match reason {
-                    ReadOnlyThread::Archived => {
-                        channel.archived = true;
-                        channel.mark_replay_only();
-                    }
-                    ReadOnlyThread::ExternalWriter => channel.mark_external_writer(),
-                }
-                self.chat_widget.show_read_only_thread(reason);
+                super::archived_thread::show_read_only_thread(self, root_thread_id, reason);
             }
             if let Some(notice) = history_notice {
                 self.chat_widget

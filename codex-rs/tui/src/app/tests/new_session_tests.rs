@@ -908,11 +908,10 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
         server.bootstrap(&server_config).await?;
         app.config.codex_home = client_home.path().to_path_buf().abs();
         app.config.sqlite = SqliteConfig::new_for_testing(client_home.path().abs());
-        app.chat_widget
-            .handle_thread_session_quiet(ThreadSessionState {
-                model_provider_id: server_config.model_provider_id.clone(),
-                ..test_thread_session(ThreadId::new(), client_home.path().to_path_buf())
-            });
+        app.configure_test_session_quiet(ThreadSessionState {
+            model_provider_id: server_config.model_provider_id.clone(),
+            ..test_thread_session(ThreadId::new(), client_home.path().to_path_buf())
+        });
         match explicit {
             "model" => app.harness_overrides.model = Some("cli-model".to_string()),
             "effort" | "shadowed" | "shadowed_overview" => app.cli_kv_overrides.push((
@@ -1404,7 +1403,7 @@ async fn replacement_failure_keeps_current_task_and_restores_input() -> Result<(
         .await;
         assert_eq!(app.chat_widget.thread_id(), Some(current));
         assert_eq!(app.active_thread_id(), Some(current));
-        assert!(app.active_thread_rx().is_some());
+        assert!(app.active_thread_channel().is_some());
         assert_eq!(app.config, original_config);
         assert_eq!(
             app.chat_widget.composer_text_with_pending(),
@@ -1480,7 +1479,7 @@ async fn replacement_failure_keeps_current_task_and_restores_input() -> Result<(
             );
             assert_eq!(app.config, original_config);
             assert_eq!(app.active_thread_id(), Some(current));
-            assert!(app.active_thread_rx().is_some());
+            assert!(app.active_thread_channel().is_some());
             assert_eq!(app.chat_widget.thread_id(), Some(current));
             assert_eq!(
                 app.chat_widget.composer_text_with_pending(),
@@ -1824,7 +1823,7 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
     assert_eq!(app.runtime_working_directory_override, None);
     assert!(app.finish_docked_task_opening(&tui, resumed_id));
     assert!(app.startup_protected_input_boundary);
-    while let Ok(event) = app.active_thread_rx_mut().unwrap().try_recv() {
+    while let Some(event) = app.pop_active_thread_event() {
         app.handle_thread_event_now(event);
     }
     if !running {
@@ -2280,6 +2279,7 @@ async fn check_retained_draft_handoff(
     if history_capabilities == HistoryCapabilities::LegacyOnly {
         app.app_server_target = AppServerTarget::Cloud;
         app.app_server_backend_id = Some(backends.displayed_owner());
+        app.bind_thread_view(/*thread_id*/ None);
         assert!(app.begin_reconnect());
     }
 
@@ -2309,6 +2309,10 @@ async fn check_retained_draft_handoff(
     assert_eq!(
         app.backend_registry.request_handle(outgoing).is_some(),
         history_capabilities != HistoryCapabilities::LegacyOnly,
+    );
+    assert_eq!(
+        app.thread_views.current_key(),
+        Some(destination_id.thread(thread_id))
     );
     assert!(
         app.backend_registry
@@ -2586,7 +2590,7 @@ async fn returning_to_cloud_replays_a_turn_identified_after_navigation() -> Resu
 }
 
 #[tokio::test]
-async fn fresh_session_saves_input_restored_by_a_late_interrupt() -> Result<()> {
+async fn fresh_session_saves_input_restored_by_a_queued_interrupt() -> Result<()> {
     use crate::app::session_lifecycle::PreparedFreshSession;
     use crate::app::session_lifecycle::ThreadAttachPresentation;
     use codex_app_server_client::AppServerClient;
@@ -2606,7 +2610,11 @@ async fn fresh_session_saves_input_restored_by_a_late_interrupt() -> Result<()> 
         .apply_external_edit("queued follow-up".into());
     app.chat_widget.handle_key_event(KeyCode::Tab.into());
     app.chat_widget.apply_external_edit("source draft".into());
-    let events = app.ensure_thread_channel(source).sender.clone();
+    app.enqueue_thread_notification(
+        source,
+        turn_completed_notification(source, "running", TurnStatus::Interrupted),
+    )
+    .await?;
 
     let mut session = test_thread_session(ThreadId::new(), cwd);
     session.model_provider_id = app.chat_widget.quota_provider_id().to_owned();
@@ -2643,12 +2651,6 @@ async fn fresh_session_saves_input_restored_by_a_late_interrupt() -> Result<()> 
                 matches!(command.operation, CloudOperation::UnsubscribeIfIdle { thread_id, .. }
                 if thread_id == source.to_string())
             );
-            events
-                .send(ThreadBufferedEvent::Notification(Box::new(
-                    turn_completed_notification(source, "running", TurnStatus::Interrupted),
-                )))
-                .await
-                .unwrap();
             command
                 .response
                 .send(Ok(Ok(serde_json::Value::Null)))
@@ -2941,7 +2943,7 @@ async fn backend_cycling_waits_for_foreground_and_parked_voice_calls() -> Result
         if parked {
             let (visible, _, visible_events, _) =
                 crate::chatwidget::tests::make_chatwidget_manual_with_sender().await;
-            app.background_voice = Some(Box::new(std::mem::replace(&mut app.chat_widget, visible)));
+            app.background_voice = Some(std::mem::replace(&mut app.chat_widget, visible).into());
             events = visible_events;
         }
         app.chat_widget
@@ -2992,7 +2994,7 @@ async fn cloud_switch_wait_keeps_draft_editable_without_submitting_to_local() ->
 
     let (mut app, mut app_events, mut operations) = make_test_app_with_channels().await;
     let session = test_thread_session(ThreadId::new(), app.config.cwd.to_path_buf());
-    app.chat_widget.handle_thread_session(session);
+    app.configure_test_session(session);
     app.chat_widget
         .set_new_backend_control(Some("Cloud".into()), /*cloud_environment_name*/ None);
     app.chat_widget
@@ -3125,7 +3127,7 @@ async fn cloud_switch_wait_ctrl_c_clears_buffered_draft_before_quitting() -> Res
     let (mut app, mut app_events, _operations) = make_test_app_with_channels().await;
     let thread_id = ThreadId::new();
     let session = test_thread_session(thread_id, app.config.cwd.to_path_buf());
-    app.chat_widget.handle_thread_session(session);
+    app.configure_test_session(session);
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let (send, events) = tokio::sync::mpsc::unbounded_channel();
     let ctrl_c = TuiEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
@@ -3257,7 +3259,7 @@ async fn cloud_switch_wait_displays_pending_submission_hint() -> Result<()> {
 
     let (mut app, _app_events, _operations) = make_test_app_with_channels().await;
     let session = test_thread_session(ThreadId::new(), app.config.cwd.to_path_buf());
-    app.chat_widget.handle_thread_session(session);
+    app.configure_test_session(session);
     app.chat_widget
         .set_new_backend_control(Some("Cloud".into()), /*cloud_environment_name*/ None);
     let mut tui = crate::tui::test_support::make_test_tui()?;

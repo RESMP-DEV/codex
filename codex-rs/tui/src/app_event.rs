@@ -1247,6 +1247,7 @@ pub(crate) enum AppEvent {
 
     /// Result of fetching plugin marketplace state.
     PluginsLoaded {
+        generation: ConnectorScopeGeneration,
         cwd: PathBuf,
         result: Result<PluginListResponse, String>,
     },
@@ -1259,6 +1260,7 @@ pub(crate) enum AppEvent {
 
     /// Result of explicitly fetching remote-backed plugin sections.
     PluginRemoteSectionsLoaded {
+        generation: ConnectorScopeGeneration,
         cwd: PathBuf,
         marketplaces: Vec<PluginMarketplaceEntry>,
         section_errors: Vec<PluginRemoteSectionError>,
@@ -1286,6 +1288,7 @@ pub(crate) enum AppEvent {
 
     /// Result of adding a marketplace.
     MarketplaceAddLoaded {
+        owner: BackendId,
         cwd: PathBuf,
         source: String,
         result: Result<MarketplaceAddResponse, String>,
@@ -1311,6 +1314,7 @@ pub(crate) enum AppEvent {
 
     /// Result of removing a marketplace.
     MarketplaceRemoveLoaded {
+        owner: BackendId,
         cwd: PathBuf,
         marketplace_name: String,
         marketplace_display_name: String,
@@ -1330,6 +1334,7 @@ pub(crate) enum AppEvent {
 
     /// Result of upgrading configured Git marketplaces.
     MarketplaceUpgradeLoaded {
+        owner: BackendId,
         cwd: PathBuf,
         result: Result<MarketplaceUpgradeResponse, String>,
     },
@@ -1371,6 +1376,7 @@ pub(crate) enum AppEvent {
 
     /// Result of installing a plugin.
     PluginInstallLoaded {
+        owner: BackendId,
         cwd: PathBuf,
         location: PluginLocation,
         plugin_name: String,
@@ -1387,6 +1393,7 @@ pub(crate) enum AppEvent {
 
     /// Result of uninstalling a plugin.
     PluginUninstallLoaded {
+        owner: BackendId,
         cwd: PathBuf,
         plugin_id: String,
         plugin_display_name: String,
@@ -1402,6 +1409,7 @@ pub(crate) enum AppEvent {
 
     /// Result of enabling or disabling a plugin.
     PluginEnabledSet {
+        owner: BackendId,
         cwd: PathBuf,
         plugin_id: String,
         enabled: bool,
@@ -1413,6 +1421,7 @@ pub(crate) enum AppEvent {
 
     /// Result of refreshing plugin mention bindings.
     PluginMentionsLoaded {
+        generation: ConnectorScopeGeneration,
         cwd: PathBuf,
         plugins: Option<Vec<PluginCapabilitySummary>>,
     },
@@ -1547,7 +1556,7 @@ pub(crate) enum AppEvent {
     ///
     /// Emitted by `ChatWidget::on_plan_item_completed` after plan stream
     /// finalization.
-    ConsolidateProposedPlan(String),
+    ConsolidateProposedPlan(crate::streaming::controller::FinalizedPlan),
 
     StartCommitAnimation,
     StopCommitAnimation,

@@ -4826,6 +4826,12 @@ fn success_flag_true_with_no_error_and_content_used() {
 
 async fn open_thread_persistence(session: &mut Session) -> PathBuf {
     let config = session.get_config().await;
+    let history_mode = session
+        .state
+        .lock()
+        .await
+        .session_configuration
+        .history_mode;
     let live_thread = LiveThread::create(
         Arc::clone(&session.services.thread_store),
         CreateThreadParams {
@@ -4844,7 +4850,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
             dynamic_tools: session.dynamic_tools().await.to_vec(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
-            history_mode: Default::default(),
+            history_mode,
             subagent_history_start_ordinal: None,
             history_base: None,
             last_inherited_turn_id: None,
@@ -7015,6 +7021,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
             Vec::new(),
         ),
         executed_tool_calls: executed_tool_calls.clone(),
+        critical_path_blockers: Default::default(),
         code_mode_service: crate::tools::code_mode::CodeModeService::new(
             thread_id,
             Arc::new(codex_code_mode::DisabledCodeModeSessionProvider),
@@ -9323,6 +9330,7 @@ where
             Vec::new(),
         ),
         executed_tool_calls: executed_tool_calls.clone(),
+        critical_path_blockers: Default::default(),
         code_mode_service: crate::tools::code_mode::CodeModeService::new(
             thread_id,
             Arc::new(codex_code_mode::DisabledCodeModeSessionProvider),

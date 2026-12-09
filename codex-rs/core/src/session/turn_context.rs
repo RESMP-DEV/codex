@@ -2,6 +2,7 @@ mod continuation_cyber_access_program;
 
 pub use continuation_cyber_access_program::ContinuationCyberAccessProgram;
 pub(crate) use continuation_cyber_access_program::PredictionSource;
+pub use continuation_cyber_access_program::prepare_prediction;
 pub(crate) use continuation_cyber_access_program::record_prediction_source;
 
 use super::step_settings::ResolvedStepSettings;
@@ -380,6 +381,8 @@ struct PendingInitialInput(Vec<TurnInput>);
 #[derive(Debug)]
 pub struct TurnContext {
     pub(crate) sub_id: String,
+    /// Last history append before admission. Steers and tool outputs receive later sequences.
+    pub(crate) history_sequence_at_start: u64,
     pub(crate) client_turn_id: Option<String>,
     pub(crate) trace_id: Option<String>,
     /// Call state at turn creation; model requests use the `StepContext` snapshot.
@@ -498,6 +501,7 @@ impl TurnContext {
 
         Self {
             sub_id,
+            history_sequence_at_start: self.history_sequence_at_start,
             client_turn_id: None,
             trace_id: current_span_trace_id(),
             realtime_active: self.realtime_active,
@@ -967,6 +971,7 @@ impl TurnContext {
 
         Self {
             sub_id: self.sub_id.clone(),
+            history_sequence_at_start: self.history_sequence_at_start,
             client_turn_id: self.client_turn_id.clone(),
             trace_id: self.trace_id.clone(),
             realtime_active: self.realtime_active,
@@ -1252,6 +1257,7 @@ impl Session {
         extension_data.insert(skills_snapshot);
         TurnContext {
             sub_id,
+            history_sequence_at_start: 0,
             client_turn_id: None,
             trace_id: current_span_trace_id(),
             realtime_active: false,
@@ -1575,12 +1581,20 @@ impl Session {
                 .collect(),
         );
         turn_context.realtime_active = self.conversation.running_state().await.is_some();
+        turn_context.history_sequence_at_start = self.state.lock().await.history.input_sequence();
 
         turn_context.client_turn_id = options.client_turn_id;
         turn_context.final_output_json_schema = options.final_output_json_schema;
         turn_context.prompt_cache_ttl = options.prompt_cache_ttl;
+        let program = options.cyber_access_program.or_else(|| {
+            self.services
+                .model_client
+                .prediction_source
+                .as_ref()?
+                .program()
+        });
         turn_context.cyber_access_program =
-            cyber_access_program::for_provider(&turn_context.config, options.cyber_access_program);
+            cyber_access_program::for_provider(&turn_context.config, program);
         if let Some(program) = ContinuationCyberAccessProgram::capture(self, &turn_context) {
             turn_context.extension_data.insert(program);
         }

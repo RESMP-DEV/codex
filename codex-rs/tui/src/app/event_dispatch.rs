@@ -56,7 +56,7 @@ impl App {
         app_server: &'a mut AppServerSession,
         event: AppEvent,
     ) -> futures::future::LocalBoxFuture<'a, Result<AppRunControl>> {
-        let Some(event) = self.route_thread_view_event(app_server, event) else {
+        let Some(event) = self.route_thread_view_event(tui, app_server, event) else {
             return Box::pin(async { Ok(AppRunControl::Continue) });
         };
         // Opening a Dot constructs a chat widget. Poll it without the larger dispatcher frame.
@@ -1411,10 +1411,10 @@ impl App {
             AppEvent::ImagesPrepared(id) => {
                 self.chat_widget.on_images_prepared(id);
             }
-            // A queued refresh can outlive the switch to a Dot. Resuming a coding
-            // thread already reloads its skills. Cloud has no skills catalog.
+            // Starting or resuming a coding thread reloads its skills.
+            // Cloud has no skills catalog.
             AppEvent::CodexOp(AppCommand::ListSkills { .. })
-                if self.chat_widget.dot_room.is_some()
+                if self.active_thread_id().is_none()
                     || app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud => {}
             AppEvent::CodexOp(AppCommand::ListSkills { cwd, force_reload: true })
                 if self.awaiting_side_replay(tui)
@@ -1673,9 +1673,18 @@ impl App {
                     });
             }
             AppEvent::AccountEmailLoaded { request_id, email, workspace, plan_type } => {
-                if self.account_email_request_id == Some(request_id) {
-                    self.account_email_request_id = None;
-                    self.chat_widget.on_account_email_loaded(email, workspace, plan_type);
+                if let Some(request) = self.account_email_request_id.take_if(|r| r.id == request_id)
+                    && request.backend_id == app_server.backend_id()
+                {
+                    let selected = self.thread_views.current_key();
+                    for (key, widget) in self.displayed_backend_editors(request.backend_id) {
+                        if widget.quota_provider_id() == request.provider_id
+                            && widget.config_ref().model_providers.get(&request.provider_id) == request.provider.as_ref()
+                            && (key == selected || (request.uses_openai_auth && widget.requires_openai_auth))
+                        {
+                            widget.on_account_email_loaded(email.clone(), workspace.clone(), plan_type);
+                        }
+                    }
                 }
             }
             AppEvent::SecuritySetupLoaded { request_id, identity, notice } => {
@@ -1795,7 +1804,11 @@ impl App {
                 self.chat_widget
                     .open_plugin_uninstall_loading_popup(&plugin_display_name);
             }
-            AppEvent::PluginsLoaded { cwd, result } => {
+            AppEvent::PluginsLoaded { generation, .. }
+            | AppEvent::PluginMentionsLoaded { generation, .. }
+            | AppEvent::PluginRemoteSectionsLoaded { generation, .. }
+                if generation != self.chat_widget.plugin_account_generation => {}
+            AppEvent::PluginsLoaded { cwd, result, .. } => {
                 self.chat_widget.on_plugins_loaded(cwd, result);
             }
             AppEvent::OpenPluginsList { cwd, response } => {
@@ -1805,6 +1818,7 @@ impl App {
                 cwd,
                 marketplaces,
                 section_errors,
+                ..
             } => {
                 self.chat_widget.on_plugin_remote_sections_loaded(
                     cwd,
@@ -1825,21 +1839,26 @@ impl App {
                 self.fetch_marketplace_upgrade(app_server, cwd, marketplace_name);
             }
             AppEvent::MarketplaceAddLoaded {
+                owner,
                 cwd,
                 source,
                 result,
             } => {
                 let add_succeeded = result.is_ok();
+                if add_succeeded {
+                    self.refresh_parked_plugin_inventory(owner);
+                }
                 self.chat_widget
                     .on_marketplace_add_loaded(cwd.clone(), source, result);
                 if add_succeeded && self.chat_widget.config_ref().cwd.as_path() == cwd.as_path() {
                     self.fetch_plugins_list(app_server, cwd);
                 }
             }
-            AppEvent::MarketplaceUpgradeLoaded { cwd, result } => {
+            AppEvent::MarketplaceUpgradeLoaded { owner, cwd, result } => {
                 let marketplace_contents_changed =
                     matches!(&result, Ok(response) if !response.upgraded_roots.is_empty());
                 if marketplace_contents_changed {
+                    self.refresh_parked_plugin_inventory(owner);
                     self.refresh_plugin_mentions_after_config_write();
                 }
                 self.chat_widget
@@ -1861,12 +1880,16 @@ impl App {
                 );
             }
             AppEvent::MarketplaceRemoveLoaded {
+                owner,
                 cwd,
                 marketplace_name,
                 marketplace_display_name,
                 result,
             } => {
                 let remove_succeeded = result.is_ok();
+                if remove_succeeded {
+                    self.refresh_parked_plugin_inventory(owner);
+                }
                 self.chat_widget.on_marketplace_remove_loaded(
                     cwd.clone(),
                     marketplace_name,
@@ -1914,6 +1937,7 @@ impl App {
                 self.set_plugin_enabled(app_server, cwd, plugin_id, enabled);
             }
             AppEvent::PluginInstallLoaded {
+                owner,
                 cwd,
                 location,
                 plugin_name,
@@ -1922,6 +1946,7 @@ impl App {
             } => {
                 let install_succeeded = result.is_ok();
                 if install_succeeded {
+                    self.refresh_parked_plugin_inventory(owner);
                     self.refresh_plugin_mentions_after_config_write();
                 }
                 let should_refresh_plugin_detail = self.chat_widget.on_plugin_install_loaded(
@@ -1950,11 +1975,15 @@ impl App {
                 }
             }
             AppEvent::PluginEnabledSet {
+                owner,
                 cwd,
                 plugin_id,
                 enabled,
                 result,
             } => {
+                if result.is_ok() {
+                    self.refresh_parked_plugin_inventory(owner);
+                }
                 let queued_enabled = self
                     .pending_plugin_enabled_writes
                     .get_mut(&plugin_id)
@@ -2624,7 +2653,7 @@ impl App {
                     self.chat_widget
                         .recover_inline_permission_profile_selection();
                 }
-                self.app_event_tx.send(AppEvent::SettingsSelectionSettled);
+                self.chat_widget.event_sender().send(AppEvent::SettingsSelectionSettled);
             }
             AppEvent::SettingsSelectionSettled => {
                 if !self.chat_widget.permission_popup_pending
@@ -2974,7 +3003,7 @@ impl App {
                                 let inline = self.chat_widget.complete_inline_permission_profile_selection();
                                 self.select_permission_profile(app_server, selection).await;
                                 if inline {
-                                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                                 }
                             } else {
                                 self.chat_widget.event_sender().send(AppEvent::CodexOp(
@@ -2991,10 +3020,10 @@ impl App {
                                         /*collaboration_mode*/ None,
                                     ),
                                 ));
-                                self.app_event_tx.send(AppEvent::UpdateAskForApprovalPolicy(
+                                self.chat_widget.event_sender().send(AppEvent::UpdateAskForApprovalPolicy(
                                     AskForApproval::from(preset.approval),
                                 ));
-                                self.app_event_tx
+                                self.chat_widget.event_sender()
                                     .send(AppEvent::UpdateActivePermissionProfile(
                                         preset.active_permission_profile.clone(),
                                     ));
@@ -3011,7 +3040,7 @@ impl App {
                         .chat_widget
                         .recover_inline_permission_profile_selection()
                     {
-                        self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                        self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     } else {
                         self.chat_widget
                             .retain_input_after_failed_permission_selection();
@@ -3066,6 +3095,7 @@ impl App {
                 );
             }
             AppEvent::PluginUninstallLoaded {
+                owner,
                 cwd,
                 plugin_id: _plugin_id,
                 plugin_display_name,
@@ -3073,6 +3103,7 @@ impl App {
             } => {
                 let uninstall_succeeded = result.is_ok();
                 if uninstall_succeeded {
+                    self.refresh_parked_plugin_inventory(owner);
                     self.refresh_plugin_mentions_after_config_write();
                 }
                 self.chat_widget.on_plugin_uninstall_loaded(
@@ -3287,7 +3318,7 @@ impl App {
                     .complete_inline_permission_profile_selection();
                 self.select_permission_profile(app_server, selection).await;
                 if inline_selection {
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                 }
             }
             AppEvent::UpdateApprovalsReviewer(policy) => {
@@ -3953,7 +3984,7 @@ impl App {
                 if self.reject_pending_permission_change() {
                     self.chat_widget
                         .retain_input_after_failed_permission_selection();
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     return Ok(AppRunControl::Continue);
                 }
                 #[cfg(any(target_os = "windows", test))]
@@ -3962,7 +3993,7 @@ impl App {
                     && self.chat_widget.windows_sandbox_config.requirements.is_none()
                     && !self.refresh_windows_sandbox_config(app_server).await
                 {
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     return Ok(AppRunControl::Continue);
                 }
                 self.chat_widget
@@ -3971,7 +4002,7 @@ impl App {
             AppEvent::OpenPermissionsPopup | AppEvent::OpenApprovalsPopup => {
                 self.chat_widget.permission_popup_pending = false;
                 if self.reject_pending_permission_change() {
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     return Ok(AppRunControl::Continue);
                 }
                 #[cfg(any(target_os = "windows", test))]
@@ -3980,7 +4011,7 @@ impl App {
                     && self.chat_widget.windows_sandbox_config.requirements.is_none()
                     && !self.refresh_windows_sandbox_config(app_server).await
                 {
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     return Ok(AppRunControl::Continue);
                 }
                 if app_server.uses_remote_workspace() {

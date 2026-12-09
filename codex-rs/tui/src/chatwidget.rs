@@ -666,7 +666,7 @@ pub(crate) struct ChatWidget {
     suppress_image_paste_until: Instant,
     copy_last_response_binding: Vec<KeyBinding>,
     running_commands: HashMap<String, RunningCommand>,
-    collab_agent_metadata: HashMap<ThreadId, AgentMetadata>,
+    pub(crate) collab_agent_metadata: Arc<HashMap<ThreadId, AgentMetadata>>,
     pending_collab_spawn_requests: HashMap<String, multi_agents::SpawnRequestSummary>,
     suppressed_exec_calls: HashSet<String>,
     skills_all: Vec<SkillMetadata>,
@@ -689,6 +689,8 @@ pub(crate) struct ChatWidget {
     mcp_startup_last_diagnostics: HashMap<(String, Option<String>), McpStartupStatus>,
     connectors: ConnectorsState,
     ide_context: IdeContextState,
+    /// Plugin requests share the account boundary across thread binding and cwd changes.
+    pub(crate) plugin_account_generation: ConnectorScopeGeneration,
     plugins_cache: PluginsCacheState,
     plugins_fetch_state: PluginListFetchState,
     plugin_remote_sections_loading: bool,
@@ -1008,13 +1010,13 @@ impl ChatWidget {
         agent_nickname: Option<String>,
         agent_role: Option<String>,
     ) {
-        self.collab_agent_metadata.insert(
-            thread_id,
-            AgentMetadata {
-                agent_nickname,
-                agent_role,
-            },
-        );
+        let metadata = AgentMetadata {
+            agent_nickname,
+            agent_role,
+        };
+        if self.collab_agent_metadata.get(&thread_id) != Some(&metadata) {
+            Arc::make_mut(&mut self.collab_agent_metadata).insert(thread_id, metadata);
+        }
     }
 
     /// Returns the cached metadata for a thread, defaulting to empty if none has been registered.

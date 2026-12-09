@@ -1202,6 +1202,7 @@ impl App {
             return Ok(());
         }
         let focused = self.active_thread_id() == Some(thread_id);
+        let retained = self.inactive_view_key(thread_id).is_some();
         // Cloud attaches before reading history. The live stream can repeat events
         // from the snapshot, including a completion that would release queued input.
         if matches!(self.app_server_target, AppServerTarget::Cloud)
@@ -1211,7 +1212,7 @@ impl App {
                     | ServerNotification::TurnCompleted(_)
                     | ServerNotification::ItemCompleted(_)
             )
-            && focused
+            && (focused || retained)
             && let Some(channel) = self.threads.thread_event_channels.get(&thread_id)
             && channel.recovered_cloud_history
         {
@@ -1419,7 +1420,7 @@ impl App {
                         | ServerNotification::RawResponseCompleted(_)
                 );
             }
-            let notification = if focused {
+            let notification = if focused || retained {
                 guard.push_notification_ref(&notification);
                 Some(notification)
             } else {
@@ -1471,8 +1472,12 @@ impl App {
             }
             notification = None;
         }
-        if confirmed_profile.is_some() {
-            self.app_event_tx.send(AppEvent::SettingsSelectionSettled);
+        if confirmed_profile.is_some()
+            && let Some(view) = self.thread_views.get(self.thread_view_key(thread_id))
+        {
+            view.chat_widget
+                .event_sender()
+                .send(AppEvent::SettingsSelectionSettled);
         }
 
         if let Some(notification) = notification {
@@ -1632,7 +1637,8 @@ impl App {
         {
             let mut guard = store.lock().await;
             // A live view already owns its received history entries.
-            if self.active_thread_id() != Some(thread_id)
+            if (self.active_thread_id() != Some(thread_id)
+                && self.inactive_view_key(thread_id).is_none())
                 || !matches!(&event, HistoryLookupResponse::Batch { .. })
             {
                 guard.push_buffered_event(ThreadBufferedEvent::HistoryEntryResponse(event.clone()));
@@ -1985,18 +1991,17 @@ impl App {
             self.threads.agent_navigation.mark_parent_owned(thread_id);
         }
         let AppServerStartedThread { session, turns, .. } = started;
+        let keep = ThreadEventStore::event_survives_session_refresh;
+        snapshot.events.retain_mut(keep);
         if let Some(channel) = self.threads.thread_event_channels.get(&thread_id) {
             let mut store = channel.store.lock().await;
             store.replay_may_have_output |= snapshot.turns != turns;
             store.set_session(session.clone(), turns.clone());
-            store.rebase_buffer_after_session_refresh();
+            store.rebase_buffer(keep);
             snapshot.active_reasoning_item = store.active_reasoning_item.clone();
         }
         snapshot.session = Some(session);
         snapshot.turns = turns;
-        snapshot
-            .events
-            .retain_mut(ThreadEventStore::event_survives_session_refresh);
     }
 
     /// Apply queued events up to the next frame deadline.

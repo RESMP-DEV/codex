@@ -264,6 +264,9 @@ pub enum Feature {
     EnableRequestCompression,
     /// Keep active sampling turns alive until a failed network connection recovers.
     UnboundedConnectionRetries,
+    /// Also wait out HTTP 502/503/504 from the provider without a retry limit.
+    /// For a local router, these mean every upstream tier is temporarily unavailable.
+    UnboundedUnavailableRetries,
     /// Start the managed network proxy for sandboxed sessions.
     NetworkProxy,
     /// Mask credentials and inject them through an already enabled network proxy.
@@ -1809,6 +1812,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "unbounded_connection_retries",
         stage: Stage::Stable,
         default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::UnboundedUnavailableRetries,
+        key: "unbounded_unavailable_retries",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::NetworkProxy,

@@ -118,28 +118,35 @@ pub(crate) async fn handle_response_stream_error(
     let retry_after = err.retry_after();
 
     let post_turn = matches!(phase, Some(CompactionPhase::PostTurn));
-    if turn_context
-        .config
-        .features
-        .enabled(Feature::UnboundedConnectionRetries)
+    let features = &turn_context.config.features;
+    let outage_message = outage_wait_message(
+        &err,
+        features.enabled(Feature::UnboundedConnectionRetries),
+        features.enabled(Feature::UnboundedUnavailableRetries),
+    );
+    if let Some(outage_message) = outage_message
         && !post_turn
-        && matches!(err.details(), CodexErrorDetails::ConnectionFailed(_))
         && !turn_context.session_source.is_internal()
         && !turn_context.provider.info().is_amazon_bedrock()
     {
-        let retry_delay = retry_state.connection_retry_delay;
+        // Honor a longer server deadline, but never sleep less than local backoff.
+        let retry_delay = retry_after
+            .map(|advice| advice.deadline().saturating_duration_since(Instant::now()))
+            .unwrap_or_default()
+            .max(retry_state.connection_retry_delay);
         warn!(
             turn_id = %turn_context.sub_id,
             error = %err,
             ?retry_delay,
-            "stream connection failed; waiting to retry"
+            "provider unreachable or unavailable; waiting to retry"
         );
-        sess.notify_stream_error(turn_context, "Reconnecting... waiting for network", err)
+        sess.notify_stream_error(turn_context, outage_message, err)
             .await;
         retry_state.connection_retries = retry_state.connection_retries.saturating_add(1);
         codex_client::record_retry!(retry_state.connection_retries, retry_delay, operation);
         tokio::time::sleep(retry_delay).await;
-        retry_state.connection_retry_delay = retry_delay
+        retry_state.connection_retry_delay = retry_state
+            .connection_retry_delay
             .saturating_mul(2)
             .min(MAX_CONNECTION_RETRY_DELAY);
         return Ok(());
@@ -215,6 +222,33 @@ pub(crate) async fn handle_response_stream_error(
             retry_at: retry_after.map(RetryAfter::deadline),
         });
     Err(err)
+}
+
+/// Errors that mean the provider is temporarily out of reach rather than that
+/// the request is wrong. Returns the status line to show while waiting, or
+/// `None` when the error must take the bounded retry path.
+fn outage_wait_message(
+    err: &CodexErr,
+    connection_retries: bool,
+    unavailable_retries: bool,
+) -> Option<&'static str> {
+    match err.details() {
+        CodexErrorDetails::ConnectionFailed(_) if connection_retries => {
+            Some("Reconnecting... waiting for network")
+        }
+        CodexErrorDetails::UnexpectedStatus(response)
+            if unavailable_retries
+                && matches!(
+                    response.status,
+                    StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT
+                ) =>
+        {
+            Some("Reconnecting... waiting for provider")
+        }
+        _ => None,
+    }
 }
 
 fn should_report_first_websocket_retry(err: &CodexErr, delay: Duration) -> bool {

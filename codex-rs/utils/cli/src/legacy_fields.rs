@@ -147,7 +147,7 @@ pub(super) fn fields(path: &str) -> &'static str {
             system_proxy_fallback telepathy terminal_resize_reflow terminal_visualization_instructions
             token_budget tool_call_mcp_elicitation tool_registry tool_search tool_search_always_defer_mcp_tools
             tool_suggest transcript_v2 tui_app_server tui_dots tui_extensions_statusline tui_multi_backend tui_workspace
-            ultrafast_mode unavailable_dummy_tools unbounded_connection_retries undo unified_exec
+            ultrafast_mode unavailable_dummy_tools unbounded_connection_retries unbounded_unavailable_retries undo unified_exec
             unified_exec_tty unified_exec_zsh_fork unified_image_budget untrusted_as_tool_output
             use_agent_identity use_legacy_landlock use_linux_sandbox_bwrap use_xaa utc_environment_date
             view_image wake_on_agent_messages web_search web_search_cached web_search_indexed_default

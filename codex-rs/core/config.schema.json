@@ -1546,6 +1546,9 @@
             "unbounded_connection_retries": {
               "type": "boolean"
             },
+            "unbounded_unavailable_retries": {
+              "type": "boolean"
+            },
             "undo": {
               "type": "boolean"
             },
@@ -9146,6 +9149,9 @@
           "type": "boolean"
         },
         "unbounded_connection_retries": {
+          "type": "boolean"
+        },
+        "unbounded_unavailable_retries": {
           "type": "boolean"
         },
         "undo": {

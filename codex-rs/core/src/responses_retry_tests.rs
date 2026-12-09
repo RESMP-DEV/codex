@@ -2,11 +2,13 @@ use super::ResponsesStreamRequest;
 use super::ResponsesStreamRetryState;
 use super::handle_response_stream_error;
 use super::log_retry;
+use super::outage_wait_message;
 use super::should_report_first_websocket_retry;
 use crate::realtime_history::RealtimeHistoryState;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
 use codex_analytics::CompactionPhase;
+use codex_features::Feature;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::RetryLimitReachedError;
@@ -150,4 +152,129 @@ async fn stream_retry_preserves_deadline_across_delayed_notification() {
         (advice.deadline()..=advice.deadline() + Duration::from_millis(1)).contains(&resumed_at),
         "retry resumed at {resumed_at:?}, expected {advice:?}"
     );
+}
+
+fn unexpected_status(status: StatusCode) -> CodexErr {
+    CodexErr::UnexpectedStatus(UnexpectedResponseError {
+        status,
+        body: "{\"error\":{\"code\":\"service_unavailable\"}}".into(),
+        user_message: None,
+        url: None,
+        cf_ray: None,
+        request_id: None,
+        identity_authorization_error: None,
+        identity_error_code: None,
+    })
+}
+
+#[test]
+fn outage_wait_covers_only_unavailable_statuses_when_enabled() {
+    for status in [
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
+    ] {
+        assert_eq!(
+            outage_wait_message(&unexpected_status(status), true, true),
+            Some("Reconnecting... waiting for provider"),
+            "{status}"
+        );
+        assert_eq!(
+            outage_wait_message(&unexpected_status(status), true, false),
+            None,
+            "{status} must stay bounded with the feature disabled"
+        );
+    }
+    for status in [
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::BAD_REQUEST,
+        StatusCode::UNAUTHORIZED,
+    ] {
+        assert_eq!(
+            outage_wait_message(&unexpected_status(status), true, true),
+            None,
+            "{status} must stay on its existing path"
+        );
+    }
+    assert_eq!(
+        outage_wait_message(&CodexErr::InternalServerError, true, true),
+        None
+    );
+}
+
+/// A local router answering 503 (every upstream tier down) must not end the
+/// turn once the bounded stream retries are spent.
+#[tokio::test(start_paused = true)]
+async fn unavailable_provider_waits_past_the_stream_retry_limit_when_enabled() {
+    let (session, turn_context, _events) =
+        crate::session::tests::make_session_and_context_with_auth_and_config_and_rx(
+            codex_login::CodexAuth::from_api_key("test"),
+            Vec::new(),
+            |config| {
+                config
+                    .features
+                    .enable(Feature::UnboundedUnavailableRetries)
+                    .unwrap();
+            },
+        )
+        .await;
+    let max_retries = turn_context.provider.info().stream_max_retries();
+    let step_context = StepContext::for_test(turn_context);
+    let mut client_session = session.services.model_client.new_session();
+    let mut retry_state = ResponsesStreamRetryState {
+        retries: max_retries,
+        ..Default::default()
+    };
+    let started = Instant::now();
+    handle_response_stream_error(
+        &mut retry_state,
+        unexpected_status(StatusCode::SERVICE_UNAVAILABLE),
+        &mut client_session,
+        &session,
+        &step_context,
+        ResponsesStreamRequest::Sampling,
+    )
+    .await
+    .expect("an unavailable provider must keep the turn alive");
+    assert_eq!(retry_state.retries, max_retries);
+    assert_eq!(retry_state.connection_retries, 1);
+    assert!(Instant::now() - started >= Duration::from_secs(5));
+    assert_eq!(retry_state.connection_retry_delay, Duration::from_secs(10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unavailable_provider_stays_bounded_by_default() {
+    let (session, turn_context, _events) =
+        crate::session::tests::make_session_and_context_with_auth_and_config_and_rx(
+            codex_login::CodexAuth::from_api_key("test"),
+            Vec::new(),
+            |config| {
+                // Disable WebSocket fallback so exhausting stream retries terminates
+                // instead of resetting retries for an HTTP fallback attempt.
+                config.model_provider.supports_websockets = false;
+            },
+        )
+        .await;
+    let max_retries = turn_context.provider.info().stream_max_retries();
+    let step_context = StepContext::for_test(turn_context);
+    let mut client_session = session.services.model_client.new_session();
+    let mut retry_state = ResponsesStreamRetryState {
+        retries: max_retries,
+        ..Default::default()
+    };
+    let result = handle_response_stream_error(
+        &mut retry_state,
+        unexpected_status(StatusCode::SERVICE_UNAVAILABLE),
+        &mut client_session,
+        &session,
+        &step_context,
+        ResponsesStreamRequest::Sampling,
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "the default policy must end the turn after the limit"
+    );
+    assert_eq!(retry_state.connection_retries, 0);
 }

@@ -8,14 +8,30 @@ use super::*;
 use crate::backend_id::ThreadKey;
 
 impl App {
-    pub(super) fn deliver_view_event(&mut self, thread_id: ThreadId, event: ThreadBufferedEvent) {
-        if self.active_thread_id() == Some(thread_id) {
-            self.ensure_thread_channel(thread_id)
-                .pending_events
-                .push_back(event);
+    pub(super) fn local_thread_event_store(
+        &mut self,
+        thread_id: ThreadId,
+    ) -> Arc<Mutex<ThreadEventStore>> {
+        self.thread_views
+            .get(self.thread_view_key(thread_id))
+            .and_then(ThreadView::event_store)
+            .unwrap_or_else(|| Arc::clone(&self.ensure_thread_channel(thread_id).store))
+    }
+
+    pub(super) fn deliver_view_event(
+        &mut self,
+        thread_id: ThreadId,
+        store: &Arc<Mutex<ThreadEventStore>>,
+        event: ThreadBufferedEvent,
+    ) {
+        if self.active_thread_id() == Some(thread_id)
+            && let Some(channel) = self.threads.thread_event_channels.get_mut(&thread_id)
+            && Arc::ptr_eq(&channel.store, store)
+        {
+            channel.pending_events.push_back(event);
             return;
         }
-        let Some(key) = self.inactive_view_key(thread_id) else {
+        let Some(key) = self.inactive_view_key_from_store(thread_id, Some(store)) else {
             return;
         };
         let Some(view) = self.thread_views.get_mut(key) else {
@@ -49,14 +65,20 @@ impl App {
             self.note_thread_stream_gap(key);
             return;
         }
+        if matches!(notification, ServerNotification::ThreadRealtimeStarted(_)) {
+            self.invalidate_thread_view(key);
+            return;
+        }
         if matches!(
-            &notification,
+            notification,
             ServerNotification::ThreadClosed(_)
                 | ServerNotification::ThreadArchived(_)
                 | ServerNotification::ThreadDeleted(_)
-                | ServerNotification::ThreadRealtimeStarted(_)
         ) {
             self.invalidate_thread_view(key);
+            if let Some(peer) = self.thread_views.get_mut(key) {
+                peer.chat_widget.finish_closed_turn();
+            }
             return;
         }
         let Some(view) = self.thread_views.get_mut(key) else {
@@ -72,13 +94,34 @@ impl App {
     }
 
     pub(super) fn inactive_view_key(&self, thread_id: ThreadId) -> Option<ThreadKey> {
+        self.inactive_view_key_from_store(
+            thread_id,
+            self.threads
+                .thread_event_channels
+                .get(&thread_id)
+                .map(|channel| &channel.store),
+        )
+    }
+
+    pub(super) fn inactive_view_key_from_store(
+        &self,
+        thread_id: ThreadId,
+        store: Option<&Arc<Mutex<ThreadEventStore>>>,
+    ) -> Option<ThreadKey> {
         let key = self.thread_view_key(thread_id);
         if Some(key) == self.thread_views.current_key() {
             return None;
         }
-        let source = &self.threads.thread_event_channels.get(&thread_id)?.store;
         let view = self.thread_views.get(key)?;
-        view.receives_from(source).then_some(key)
+        let attached = store.is_some_and(|store| view.receives_from(store));
+        let paired = self.side_pair_key(thread_id).is_some()
+            && store.is_none_or(|store| {
+                self.threads
+                    .thread_event_channels
+                    .get(&thread_id)
+                    .is_some_and(|channel| Arc::ptr_eq(&channel.store, store))
+            });
+        (attached || paired).then_some(key)
     }
 
     pub(super) fn request_follow_transcript(&self) {
@@ -135,11 +178,13 @@ impl App {
         {
             return None;
         }
-        if let AppEvent::InsertHistoryCell(cell) = &mut *event
-            && key.backend_id == server.backend_id()
-        {
-            self.prepare_collab_history(server, cell.as_mut());
-            self.link_viewed_image(cell.as_mut());
+        if let AppEvent::InsertHistoryCell(cell) = &mut *event {
+            if key.backend_id == server.backend_id() {
+                self.prepare_collab_history(server, cell.as_mut());
+                self.link_viewed_image(cell.as_mut(), &self.app_server_target);
+            } else if let Some(root) = self.thread_views.get(key).and_then(|v| v.parked.as_ref()) {
+                self.link_viewed_image(cell.as_mut(), root.target());
+            }
         }
         self.thread_views
             .get_including_voice_mut(key, &mut self.background_voice)?
@@ -206,6 +251,11 @@ impl ThreadView {
         let mut output = HistoryOutput::for_view(tui, self);
         match event {
             AppEvent::InsertHistoryCell(cell) => self.insert_history_cell(&mut output, cell),
+            AppEvent::CommitRealtimeTranscriptHistory => {
+                for cell in self.chat_widget.take_realtime_transcript_history() {
+                    self.insert_history_cell(&mut output, cell);
+                }
+            }
             AppEvent::InsertRecoveredHistoryCell { cell, order } => {
                 self.insert_recovered_history_cell(&mut output, cell, &order);
             }
@@ -277,8 +327,12 @@ impl ThreadView {
             {
                 return;
             }
-            AppEvent::PluginMentionsLoaded { generation, .. }
-                if generation != self.chat_widget.plugin_account_generation =>
+            AppEvent::PluginMentionsLoaded {
+                generation,
+                request_id,
+                ..
+            } if generation != self.chat_widget.plugin_account_generation
+                || self.chat_widget.pending_plugin_mentions_refresh != Some(request_id) =>
             {
                 return;
             }
@@ -364,6 +418,7 @@ impl ThreadView {
             | AppEvent::FetchModels { .. }
             | AppEvent::ModelsLoaded { .. }
             | AppEvent::ApiKeyCompatModelsLoaded { .. }
+            | AppEvent::RefreshCloudPluginPicker
             | AppEvent::RefreshPluginMentions
             | AppEvent::PluginMentionsLoaded { .. }
             | AppEvent::FetchInstalledConnectorMentions { .. }

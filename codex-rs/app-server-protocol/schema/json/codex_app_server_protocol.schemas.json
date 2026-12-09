@@ -27982,6 +27982,195 @@
       "ThreadTurnMetadataRecord": {
         "oneOf": [
           {
+            "properties": {
+              "type": {
+                "enum": [
+                  "command"
+                ],
+                "title": "CommandThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "CommandThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "reasoning"
+                ],
+                "title": "ReasoningThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "ReasoningThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "commentary"
+                ],
+                "title": "CommentaryThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "CommentaryThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "clientId": {
+                "description": "Original message ID supplied by the client, only at content index zero.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "contentIndex": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "input": {
+                "$ref": "#/definitions/v2/UserInput"
+              },
+              "type": {
+                "enum": [
+                  "steer"
+                ],
+                "title": "SteerThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "contentIndex",
+              "input",
+              "type"
+            ],
+            "title": "SteerThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "description": "Read the original steering input at this index for preview bytes.",
+            "properties": {
+              "clientId": {
+                "description": "Original message ID supplied by the client, only at content index zero.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "contentIndex": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "type": {
+                "enum": [
+                  "steerInlineImage"
+                ],
+                "title": "SteerInlineImageThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "contentIndex",
+              "type"
+            ],
+            "title": "SteerInlineImageThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "path": {
+                "$ref": "#/definitions/v2/LegacyAppPathString"
+              },
+              "type": {
+                "enum": [
+                  "attachment"
+                ],
+                "title": "AttachmentThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "type"
+            ],
+            "title": "AttachmentThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "failure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ImageGenerationFailure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fileId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "hasPanoramaPrompt": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "savedPath": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/LegacyAppPathString"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "type": "string"
+              },
+              "transparentBackground": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "generatedImage"
+                ],
+                "title": "GeneratedImageThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "type"
+            ],
+            "title": "GeneratedImageThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
             "description": "Search occurrences and result links can span multiple entries for the same item.",
             "properties": {
               "links": {

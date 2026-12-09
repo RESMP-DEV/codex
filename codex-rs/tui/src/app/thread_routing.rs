@@ -7,6 +7,8 @@
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
 use crate::app_event::ThreadTitleDestination;
+use crate::backend_id::BackendId;
+use crate::backend_id::ThreadKey;
 use crate::chatwidget::ThreadInputStateRestoreMode;
 use codex_app_server_protocol::ThreadStartedNotification;
 use codex_app_server_protocol::TurnInterruptParams;
@@ -17,24 +19,40 @@ use codex_utils_path_uri::PathUri;
 const REALTIME_STOP_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 1);
 
 impl App {
-    pub(super) fn conversation_backend_id(
-        &self,
-        thread_id: Option<ThreadId>,
-    ) -> Option<crate::backend_id::BackendId> {
-        thread_id
-            .and_then(|thread_id| self.thread_backend_id(thread_id))
-            .or(self.app_server_backend_id)
-    }
-
-    pub(super) fn thread_backend_id(
-        &self,
-        thread_id: ThreadId,
-    ) -> Option<crate::backend_id::BackendId> {
+    fn channel_backend_id(&self, thread_id: ThreadId) -> Option<BackendId> {
         self.threads
             .thread_event_channels
             .get(&thread_id)
             .and_then(|channel| channel.backend_id)
+    }
+
+    pub(super) fn thread_backend_id(&self, thread_id: ThreadId) -> Option<BackendId> {
+        self.channel_backend_id(thread_id)
             .or_else(|| self.backend_registry.owner(thread_id))
+    }
+
+    // The registry, channel, and selected view must agree on the backend.
+    pub(super) fn check_thread_owner(&self, key: ThreadKey) -> Result<()> {
+        let matches = |owner| owner == key.backend_id;
+        let registered = self.backend_registry.owner(key.thread_id);
+        let channel = self.channel_backend_id(key.thread_id);
+        let selected = self
+            .thread_views
+            .current_key()
+            .filter(|view| view.thread_id == key.thread_id);
+        color_eyre::eyre::ensure!(
+            registered.is_none_or(matches)
+                && channel.is_none_or(matches)
+                && selected.is_none_or(|view| view.backend_id == key.backend_id),
+            crate::backend_id::FOREIGN_SESSION
+        );
+        Ok(())
+    }
+
+    pub(super) fn claim_thread_owner(&mut self, key: ThreadKey) -> Result<()> {
+        self.check_thread_owner(key)?;
+        self.backend_registry.observe(key.backend_id, key.thread_id);
+        Ok(())
     }
 
     pub(super) async fn stop_realtime_conversation(&mut self, app_server: &mut AppServerSession) {
@@ -1123,13 +1141,8 @@ impl App {
             .threads
             .thread_event_channels
             .iter()
-            .filter(|(thread_id, channel)| {
-                self.app_server_backend_id.is_none_or(|displayed| {
-                    channel
-                        .backend_id
-                        .or_else(|| self.backend_registry.owner(**thread_id))
-                        .is_none_or(|owner| owner == displayed)
-                })
+            .filter(|(thread_id, _)| {
+                self.thread_view_key(**thread_id).backend_id == self.selected_backend_id()
             })
             .map(|(thread_id, channel)| (*thread_id, Arc::clone(&channel.store)))
             .collect();
@@ -1180,15 +1193,12 @@ impl App {
     }
 
     pub(super) fn report_interrupt_failure(&mut self, failure: Arc<ThreadInterruptFailure>) {
-        let id = failure.key.thread_id;
-        if let Some(store) = failure.source.upgrade()
-            && self
-                .threads
-                .thread_event_channels
-                .get(&id)
-                .is_some_and(|channel| Arc::ptr_eq(&channel.store, &store))
-        {
-            self.deliver_view_event(id, ThreadBufferedEvent::InterruptFailure(failure));
+        if let Some(store) = failure.source.upgrade() {
+            self.deliver_view_event(
+                failure.key.thread_id,
+                &store,
+                ThreadBufferedEvent::InterruptFailure(failure),
+            );
         }
     }
 
@@ -1197,12 +1207,14 @@ impl App {
         thread_id: ThreadId,
         mut notification: ServerNotification,
     ) -> Result<()> {
+        // Ending voice can move its widget back into the registry. Its last
+        // notification has already reached it through the voice owner.
+        let retained = self.inactive_view_key(thread_id).is_some();
         self.deliver_background_voice_notification(thread_id, &notification);
         if self.threads.abandoned_side_threads.contains(&thread_id) {
             return Ok(());
         }
         let focused = self.active_thread_id() == Some(thread_id);
-        let retained = self.inactive_view_key(thread_id).is_some();
         // Cloud attaches before reading history. The live stream can repeat events
         // from the snapshot, including a completion that would release queued input.
         if matches!(self.app_server_target, AppServerTarget::Cloud)
@@ -1385,17 +1397,8 @@ impl App {
                     .as_ref()
                     .is_none_or(|owner| owner.thread_id() != Some(thread_id))
                 {
-                    self.retain_inactive_realtime_transcript(thread_id, &notification);
-                }
-                if let Some(companion) = self.threads.side_companions.get_mut(&thread_id)
-                    && companion.apply_notification(&notification, &guard, || {
-                        self.thread_views
-                            .current()
-                            .chat_widget
-                            .new_status_indicator()
-                    })
-                {
-                    self.chat_widget.request_redraw();
+                    self.threads
+                        .retain_inactive_realtime_transcript(thread_id, &notification);
                 }
                 // Status traffic alone does not change the displayed transcript.
                 guard.replay_may_have_output |= !matches!(
@@ -1483,6 +1486,7 @@ impl App {
         if let Some(notification) = notification {
             self.deliver_view_event(
                 thread_id,
+                &store,
                 ThreadBufferedEvent::Notification(Box::new(notification)),
             );
         }
@@ -1615,7 +1619,11 @@ impl App {
         let request_status = SideParentStatus::for_request(&request);
 
         if self.active_thread_id() == Some(thread_id) {
-            self.deliver_view_event(thread_id, ThreadBufferedEvent::Request(Box::new(request)));
+            self.deliver_view_event(
+                thread_id,
+                &store,
+                ThreadBufferedEvent::Request(Box::new(request)),
+            );
         } else if self.active_side_parent_thread_id().is_none()
             && let Some(request) = inactive_interactive_request
         {
@@ -1633,18 +1641,24 @@ impl App {
         thread_id: ThreadId,
         event: HistoryLookupResponse,
     ) -> Result<()> {
-        let store = Arc::clone(&self.ensure_thread_channel(thread_id).store);
+        let store = self.local_thread_event_store(thread_id);
         {
             let mut guard = store.lock().await;
             // A live view already owns its received history entries.
             if (self.active_thread_id() != Some(thread_id)
-                && self.inactive_view_key(thread_id).is_none())
+                && self
+                    .inactive_view_key_from_store(thread_id, Some(&store))
+                    .is_none())
                 || !matches!(&event, HistoryLookupResponse::Batch { .. })
             {
                 guard.push_buffered_event(ThreadBufferedEvent::HistoryEntryResponse(event.clone()));
             }
         }
-        self.deliver_view_event(thread_id, ThreadBufferedEvent::HistoryEntryResponse(event));
+        self.deliver_view_event(
+            thread_id,
+            &store,
+            ThreadBufferedEvent::HistoryEntryResponse(event),
+        );
         Ok(())
     }
 
@@ -1661,7 +1675,7 @@ impl App {
         .await
     }
 
-    fn sync_session_permissions(config: &mut Config, session: &ThreadSessionState) {
+    pub(super) fn sync_session_permissions(config: &mut Config, session: &ThreadSessionState) {
         if let Err(err) = config
             .permissions
             .approval_policy
@@ -1768,8 +1782,7 @@ impl App {
                 &turns,
                 super::sidebar_subagents::OutcomeReplay::History,
             );
-            self.app_event_tx
-                .send(AppEvent::DiscoverSidebarAgents(thread_id));
+            self.queue_sidebar_agent_discovery(thread_id);
         }
         self.threads.overview.hidden_threads.remove(&thread_id);
         self.threads.overview.threads.entry(thread_id).or_default();
@@ -1779,11 +1792,12 @@ impl App {
             /*is_closed*/ false,
         );
         self.sync_agent_picker_thread(thread_id);
-        let owner = self
-            .app_server_backend_id
-            .or_else(|| self.backend_registry.owner(thread_id));
-        let parked =
-            owner.and_then(|owner| self.threads.parked_stores.remove(&owner.thread(thread_id)));
+        let key = self.selected_backend_id().thread(thread_id);
+        let parked = self
+            .threads
+            .parked_stores
+            .remove(&key)
+            .map(|parked| parked.store);
         let channel = self.ensure_thread_channel(thread_id);
         let mut snapshot = None;
         let mut probe = None;
@@ -1812,10 +1826,9 @@ impl App {
             self.schedule_recap_check(thread_id, now);
             self.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ false);
             if let Some(turn) = probe
-                && let Some(owner) = owner
-                && let Some(handle) = self.backend_registry.request_handle(owner)
+                && let Some(handle) = self.backend_registry.request_handle(key.backend_id)
             {
-                self.start_cloud_idle_check(owner, handle, thread_id, turn);
+                self.start_cloud_idle_check(key.backend_id, handle, thread_id, turn);
             }
             self.app_event_tx
                 .send(AppEvent::RestoreBackgroundTerminals(thread_id));
@@ -1931,9 +1944,12 @@ impl App {
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
         is_replay_only: bool,
+        needs_history: bool,
         snapshot: &mut ThreadEventSnapshot,
     ) -> bool {
-        if !self.should_refresh_snapshot_session(thread_id, is_replay_only, snapshot) {
+        if !needs_history
+            && !self.should_refresh_snapshot_session(thread_id, is_replay_only, snapshot)
+        {
             return true;
         }
 

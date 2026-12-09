@@ -133,12 +133,13 @@ async fn new_and_resumed_sessions_use_quota_for_the_active_provider() -> Result<
     let (mut server, _requests, proxy) =
         Box::pin(session_lifecycle_requests::start_recording_remote_app_server(&server_config))
             .await?;
+    app.bind_test_backend(server.backend_id());
     app.app_server_target = AppServerTarget::Remote {
         endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
     };
     let mut tui = crate::tui::test_support::make_test_tui()?;
     super::backend_banner_recovery_tests::mock_account_usage(/*used*/ 91)
-        .expect(/*r*/ 5)
+        .expect(/*r*/ 6)
         .mount(&backend)
         .await;
     for (provider, saved_providers) in [
@@ -149,6 +150,7 @@ async fn new_and_resumed_sessions_use_quota_for_the_active_provider() -> Result<
             "openai",
             &[
                 ("custom", false),
+                ("alt", true),
                 ("alt", true),
                 ("alt", false),
                 ("openai", true),
@@ -252,8 +254,14 @@ async fn new_and_resumed_sessions_use_quota_for_the_active_provider() -> Result<
             )
         );
         // Resume saved chats without changing the server default or its login.
+        let mut saved_alt = None;
         for &(provider, shares_quota) in saved_providers {
-            if provider == "alt" && !shares_quota {
+            server_config.model_provider_id = provider.into();
+            let id = if provider == "alt" && !shares_quota {
+                let id = saved_alt.unwrap();
+                let key = server.backend_id().thread(id);
+                let view = app.thread_views.get(key).unwrap();
+                assert!(view.parked.is_some());
                 crate::config_update::write_config_batch(
                     server.request_handle(),
                     vec![crate::config_update::replace_config_value(
@@ -262,13 +270,19 @@ async fn new_and_resumed_sessions_use_quota_for_the_active_provider() -> Result<
                     )],
                 )
                 .await?;
-            }
-            server_config.model_provider_id = provider.into();
-            let id =
-                create_history_rollout(&server_config, ThreadHistoryMode::Legacy, "Saved chat")?;
+                id
+            } else {
+                create_history_rollout(&server_config, ThreadHistoryMode::Legacy, "Saved chat")?
+            };
             let resume = AppEvent::ResumeSessionByIdOrName(id.to_string());
             Box::pin(app.handle_event(&mut tui, &mut server, resume)).await?;
             app.drain_active_thread_events(&mut tui).await?;
+            drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+            if provider == "alt" && saved_alt.is_none() {
+                saved_alt = Some(id);
+                let overview = &mut app.threads.overview;
+                overview.dispatched_requests.entry(id).or_default();
+            }
             assert_eq!(app.chat_widget.quota_provider_id(), provider);
             assert_eq!(app.chat_widget.has_chatgpt_account(), chatgpt);
             assert_eq!(
@@ -288,6 +302,7 @@ async fn new_and_resumed_sessions_use_quota_for_the_active_provider() -> Result<
                 app.chat_widget.usage_notice(/*width*/ 100).is_some(),
                 shares_quota
             );
+            app.chat_widget.handle_key_event(KeyCode::Esc.into());
         }
     }
     server.shutdown().await?;
@@ -1432,6 +1447,7 @@ async fn replacement_failure_keeps_current_task_and_restores_input() -> Result<(
             let source = crate::start_embedded_app_server_for_picker(&app.config).await?;
             let source_id = source.backend_id();
             let destination = server.backend_id();
+            app.bind_test_backend(source.backend_id());
             let mut backends = BackendSessions::from_initial(source, vec![server]);
             let destination_cwd = tempdir()?;
             std::fs::create_dir(destination_cwd.path().join(".codex"))?;
@@ -1471,7 +1487,7 @@ async fn replacement_failure_keeps_current_task_and_restores_input() -> Result<(
                 .unwrap_err();
             assert!(error.contains("replacement unavailable"));
             assert_eq!(std::fs::read(&preference_path).ok(), original_preferences);
-            assert_eq!(backends.displayed_owner(), source_id);
+            assert_eq!(app.selected_backend_id(), source_id);
             assert_eq!(app.runtime_approval_policy_override, source_policy);
             assert_eq!(
                 recorded_params(&requests, "thread/start").last().unwrap()["approvalPolicy"],
@@ -1502,7 +1518,7 @@ async fn replacement_failure_keeps_current_task_and_restores_input() -> Result<(
             )
             .await
             .expect("retry switching to the trusted destination");
-            assert_eq!(backends.displayed_owner(), retry_id);
+            assert_eq!(app.selected_backend_id(), retry_id);
             assert_eq!(
                 backends.settings[&source_id].runtime.approval_policy,
                 source_policy
@@ -1545,6 +1561,7 @@ async fn backend_handoff_errors_are_snapshotted() -> Result<()> {
         cwd: None,
         history_mode: None,
     };
+    app.bind_test_backend(source.backend_id());
     let mut backends = BackendSessions::from_initial(source, vec![destination]);
     let mut tui = crate::tui::test_support::make_test_tui()?;
 
@@ -1591,13 +1608,78 @@ async fn mismatched_thread_server(config: &Config, id: ThreadId) -> Result<Recor
 }
 
 #[tokio::test]
+async fn a_conflicting_fork_or_start_keeps_the_original_editors() -> Result<()> {
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let current = crate::tests::write_session_rollout(
+        app.config.codex_home.as_path(),
+        "2025-01-02T10-00-00",
+        "2025-01-02T10:00:00Z",
+        "saved session",
+        &app.config.model_provider_id,
+        app.config.cwd.as_path(),
+    )?;
+    let foreign = crate::backend_id::BackendId::new().thread(ThreadId::new());
+    let (mut server, requests, proxy) =
+        mismatched_thread_server(&app.config, foreign.thread_id).await?;
+    let selected = server.backend_id().thread(current);
+    app.bind_test_backend(selected.backend_id);
+    let session = test_thread_session(current, app.config.cwd.to_path_buf());
+    app.enqueue_primary_thread_session(session, Vec::new())
+        .await?;
+    app.chat_widget.insert_str("keep this draft");
+    app.claim_thread_owner(foreign)?;
+    let saved = app.chat_widget.capture_thread_input_state().unwrap();
+    app.threads.input_states.insert(foreign, saved.clone());
+    let original = app.chat_widget.view_id().clone();
+
+    let fork = AppEvent::ForkCurrentSession {
+        name: Some("fork".into()),
+    };
+    boxed_future!(app.handle_event(&mut tui, &mut server, fork)).await?;
+    assert_eq!(recorded_params(&requests, "thread/fork").len(), 1);
+    assert!(recorded_params(&requests, "thread/name/set").is_empty());
+    assert_eq!(app.thread_views.current_key(), Some(selected));
+
+    let started = server.start_thread(&app.config).await?;
+    // A startup response can arrive after the user has already opened another task.
+    app.handle_startup_thread_started(&mut server, Ok(started.clone()))
+        .await?;
+    app.pending_startup_thread_start = true;
+    let error = app
+        .handle_startup_thread_started(&mut server, Ok(started))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(crate::backend_id::FOREIGN_SESSION)
+    );
+    assert_eq!(app.thread_views.current_key(), Some(selected));
+    assert_eq!(app.chat_widget.view_id(), &original);
+    assert_eq!(
+        app.chat_widget.composer_text_with_pending(),
+        "keep this draft"
+    );
+    assert_eq!(app.threads.input_states.get(&foreign), Some(&saved));
+    let releases = recorded_params(&requests, "thread/unsubscribe");
+    assert_eq!(
+        releases,
+        vec![serde_json::json!({"threadId": foreign.thread_id}); 3]
+    );
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn start_accepts_a_shared_id_but_resume_requires_the_requested_id() -> Result<()> {
     let (mut app, _events, _) = make_test_app_with_channels().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let source = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let owner = source.backend_id();
     let current = ThreadId::new();
-    app.app_server_backend_id = Some(owner);
+    app.bind_test_backend(owner);
     let cwd = app.config.cwd.to_path_buf();
     let session = test_thread_session(current, cwd.clone());
     app.enqueue_primary_thread_session(session, Vec::new())
@@ -1634,7 +1716,7 @@ async fn start_accepts_a_shared_id_but_resume_requires_the_requested_id() -> Res
     .await?;
     assert_eq!(recorded_params(&requests, "thread/resume").len(), 1);
     assert!(recorded_params(&requests, "turn/start").is_empty());
-    assert_eq!(backends.displayed_owner(), owner);
+    assert_eq!(app.selected_backend_id(), owner);
     assert_eq!(app.active_thread_id(), Some(current));
     assert_eq!(app.runtime_approval_policy_override, Some(policy));
     assert_eq!(app.chat_widget.composer_text_with_pending(), draft);
@@ -1715,8 +1797,7 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
     let task = destination
         .thread_read(resumed_id, /*include_turns*/ false)
         .await?;
-    app.backend_registry
-        .register_started(destination_id, &resumed)?;
+    app.claim_thread_owner(destination_id.thread(resumed_id))?;
     app.threads
         .overview
         .threads
@@ -1776,6 +1857,7 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
             .dispatched_requests
             .insert(resumed_id, vec![buffered]);
     }
+    app.bind_test_backend(source.backend_id());
     let mut backends = BackendSessions::from_initial(source, vec![destination]);
     backends
         .settings
@@ -1786,14 +1868,10 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
             model_provider: "repaired-provider".into(),
         },
     );
-    let destination_slot = backends
-        .slot(destination_id)
-        .expect("registered destination");
-    backends
-        .parked_inputs_mut(destination_slot)
-        .insert(resumed_id, stale_input);
-    let source_id = backends.displayed_owner();
-    app.app_server_backend_id = Some(source_id);
+    app.threads
+        .input_states
+        .insert(destination_id.thread(resumed_id), stale_input);
+    let source_id = app.selected_backend_id();
     let source_cwd = tempdir()?;
     app.runtime_working_directory_override = Some(source_cwd.path().to_path_buf());
     app.runtime_approval_policy_override = Some(RuntimeApprovalPolicyOverride::Explicit(
@@ -1842,7 +1920,7 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
     }
     assert!(app.agents_overview.workspace.is_open());
     assert!(!app.workspace_center_owns_input());
-    assert_eq!(backends.displayed_owner(), destination_id);
+    assert_eq!(app.selected_backend_id(), destination_id);
     assert_eq!(app.chat_widget.thread_id(), Some(resumed_id));
     assert!(!app.chat_widget.has_provider_error());
     assert_eq!(
@@ -1865,7 +1943,7 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
         let source_slot = backends.slot(source_id).expect("source backend");
         let collision =
             exec_approval_request(resumed_id, "turn", "collision", /*approval_id*/ None);
-        let (session, parked_inputs) = backends.session_and_parked_inputs(source_slot);
+        let session = backends.session_at(source_slot);
         let buffered = crate::app::app_server_requests::BufferedServerRequest::new(
             collision.clone(),
             &session.request_handle(),
@@ -1879,8 +1957,6 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
         );
         app.handle_polled_backend_event(
             session,
-            destination_id,
-            parked_inputs,
             AppServerSessionEvent {
                 backend_id: source_id,
                 event: codex_app_server_client::AppServerEvent::ServerNotification(Box::new(
@@ -2032,8 +2108,7 @@ async fn same_backend_reopen_recovers_history_for_a_stale_blank() -> Result<()> 
         boxed_future!(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let blank = server.start_thread(&app.config).await?;
     let thread_id = blank.session.thread_id;
-    app.backend_registry
-        .register_started(server.backend_id(), &blank)?;
+    app.claim_thread_owner(server.backend_id().thread(thread_id))?;
     app.threads.overview.blank_sessions.insert(thread_id, blank);
 
     // Returning to the backend through another task leaves this cached blank untouched.
@@ -2053,7 +2128,9 @@ async fn same_backend_reopen_recovers_history_for_a_stale_blank() -> Result<()> 
     app.chat_widget.set_model("stale-model");
     app.chat_widget.apply_external_edit("saved draft".into());
     let draft = app.chat_widget.capture_thread_input_state().unwrap();
-    app.agents_overview.input_states.insert(thread_id, draft);
+    app.threads
+        .input_states
+        .insert(app.thread_view_key(thread_id), draft);
     expected_mode.mode = ModeKind::Plan;
     expected_mode.settings.developer_instructions = Some("Updated by the other client".into());
     assert!(
@@ -2151,9 +2228,20 @@ async fn check_retained_draft_handoff(
         cwd: Some(app.config.cwd.to_path_buf()),
         history_mode: None,
     };
-    app.backend_registry
-        .register_started(destination_id, &blank)?;
+    app.claim_thread_owner(destination_id.thread(thread_id))?;
     if retained_blank {
+        // A changed configuration can leave only the idle store and the blank-session fallback.
+        let store = crate::app::thread_events::ThreadEventStore::new_with_session(
+            /*capacity*/ 1,
+            blank.session.clone(),
+            Vec::new(),
+        );
+        app.threads.parked_stores.insert(
+            destination_id.thread(thread_id),
+            crate::app::backend_threads::ParkedSubscription::new(Arc::new(
+                tokio::sync::Mutex::new(store),
+            )),
+        );
         app.threads.overview.blank_sessions.insert(thread_id, blank);
     }
     if !saved_history {
@@ -2199,14 +2287,15 @@ async fn check_retained_draft_handoff(
         .restore_user_message_to_composer("draft for the displayed task".into());
     app.backend_registry.connect(&source);
     app.backend_registry.connect(&destination);
+    app.bind_test_backend(source.backend_id());
     let mut backends = BackendSessions::from_initial(source, vec![destination]);
     let destination_slot = backends
         .slot(destination_id)
         .expect("registered destination");
-    backends
-        .parked_inputs_mut(destination_slot)
-        .insert(thread_id, retained);
-    let outgoing = backends.displayed_owner();
+    app.threads
+        .input_states
+        .insert(destination_id.thread(thread_id), retained);
+    let outgoing = app.selected_backend_id();
 
     // Both the live blank and the loaded thread can have newer server permissions.
     let check_permissions = history_capabilities == HistoryCapabilities::Current;
@@ -2248,16 +2337,15 @@ async fn check_retained_draft_handoff(
                 backend_id: destination_id,
                 event,
             };
-            let (destination, parked_inputs) = backends.session_and_parked_inputs(destination_slot);
-            app.handle_polled_backend_event(destination, outgoing, parked_inputs, event)
-                .await;
+            let destination = backends.session_at(destination_slot);
+            app.handle_polled_backend_event(destination, event).await;
         } else if saved_history && retained_blank {
             // A formerly blank thread must ignore settings cached before it acquired history.
             let mut stale_update = update;
             stale_update.thread_settings.model = "old-model".into();
-            backends
-                .parked_inputs_mut(destination_slot)
-                .get_mut(&thread_id)
+            app.threads
+                .input_states
+                .get_mut(&destination_id.thread(thread_id))
                 .unwrap()
                 .pending_thread_settings = Some(stale_update);
         }
@@ -2278,7 +2366,6 @@ async fn check_retained_draft_handoff(
     backends.settings.insert(destination_id, settings);
     if history_capabilities == HistoryCapabilities::LegacyOnly {
         app.app_server_target = AppServerTarget::Cloud;
-        app.app_server_backend_id = Some(backends.displayed_owner());
         app.bind_thread_view(/*thread_id*/ None);
         assert!(app.begin_reconnect());
     }
@@ -2292,7 +2379,7 @@ async fn check_retained_draft_handoff(
         .await?;
 
     assert_eq!(
-        backends.displayed_owner(),
+        app.selected_backend_id(),
         destination_id,
         "handoff errors: {:?}; reads: {:?}; pages: {:?}; resumes: {:?}",
         std::iter::from_fn(|| events.try_recv().ok())
@@ -2547,13 +2634,16 @@ async fn returning_to_cloud_replays_a_turn_identified_after_navigation() -> Resu
         AppServerClient::Cloud(client),
         crate::app_server_session::ThreadParamsMode::Remote,
     );
-    app.app_server_backend_id = Some(owner);
+    app.bind_test_backend(owner);
     let id = ThreadId::new();
     let session = test_thread_session(id, app.config.cwd.to_path_buf());
     app.enqueue_primary_thread_session(session.clone(), Vec::new())
         .await?;
     let ((), identified) = tokio::join!(
-        app.detach_idle_threads_for_navigation(&mut server, ThreadId::new()),
+        app.detach_idle_threads_for_navigation(
+            &mut server,
+            crate::backend_id::BackendId::new().thread(id)
+        ),
         async {
             let command = commands.recv().await.unwrap();
             let CloudOperation::UnsubscribeIfIdle { identified, .. } = command.operation else {
@@ -2572,12 +2662,11 @@ async fn returning_to_cloud_replays_a_turn_identified_after_navigation() -> Resu
         turn_started_notification(id, "running"),
         agent_message_delta_notification(id, "running", "answer", "One"),
     ] {
-        app.threads
-            .observe_parked_event(
-                owner,
-                &AppServerEvent::ServerNotification(Box::new(notification)),
-            )
-            .await;
+        app.observe_parked_root_event(
+            owner,
+            &AppServerEvent::ServerNotification(Box::new(notification)),
+        )
+        .await;
     }
     app.enqueue_primary_thread_session(session, Vec::new())
         .await?;
@@ -2635,6 +2724,7 @@ async fn fresh_session_saves_input_restored_by_a_queued_interrupt() -> Result<()
         AppServerClient::Cloud(client),
         crate::app_server_session::ThreadParamsMode::Remote,
     );
+    app.bind_test_backend(server.backend_id());
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tokio::join!(
         crate::boxed_future!(app.adopt_fresh_session(
@@ -2657,7 +2747,11 @@ async fn fresh_session_saves_input_restored_by_a_queued_interrupt() -> Result<()
                 .unwrap();
         }
     );
-    let input = app.agents_overview.input_states.remove(&source).unwrap();
+    let input = app
+        .threads
+        .input_states
+        .remove(&app.thread_view_key(source))
+        .unwrap();
     app.chat_widget.restore_thread_input_state(
         Some(input),
         crate::chatwidget::ThreadInputStateRestoreMode {
@@ -2710,6 +2804,7 @@ async fn create_statusline_keeps_the_draft_editable() -> Result<()> {
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.pause_events();
     let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    app.bind_test_backend(server.backend_id());
     app.handle_event(&mut tui, &mut server, create).await?;
     assert_ne!(app.chat_widget.thread_id(), Some(source));
     let draft = app.chat_widget.composer_draft_snapshot();
@@ -2738,7 +2833,11 @@ async fn create_statusline_keeps_the_draft_editable() -> Result<()> {
     assert!(!edited.text.contains("$create-statusline"));
     assert!(edited.mention_bindings.is_empty());
 
-    let input = app.agents_overview.input_states.remove(&source).unwrap();
+    let input = app
+        .threads
+        .input_states
+        .remove(&app.thread_view_key(source))
+        .unwrap();
     app.chat_widget.restore_thread_input_state(
         Some(input),
         crate::chatwidget::ThreadInputStateRestoreMode {
@@ -2949,6 +3048,7 @@ async fn backend_cycling_waits_for_foreground_and_parked_voice_calls() -> Result
         app.chat_widget
             .restore_user_message_to_composer("keep draft".into());
         assert!(app.backend_draft().is_none());
+        app.bind_test_backend(source.backend_id());
         let mut backends = BackendSessions::from_initial(source, vec![destination]);
         let mut tui = crate::tui::test_support::make_test_tui()?;
         let error = app
@@ -2979,7 +3079,7 @@ async fn backend_cycling_waits_for_foreground_and_parked_voice_calls() -> Result
         insta::allow_duplicates! {
             insta::assert_snapshot!(next_history_message(&mut events), @"■ End the voice call before switching.");
         }
-        assert_eq!(backends.displayed_owner(), source_id);
+        assert_eq!(app.selected_backend_id(), source_id);
         assert_eq!(app.voice_owner_thread_id(), Some(thread_id));
         assert_eq!(app.chat_widget.composer_text_with_pending(), "keep draft");
         backends.shutdown().await?;

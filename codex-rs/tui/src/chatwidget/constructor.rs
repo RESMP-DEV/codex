@@ -11,6 +11,17 @@ impl ChatWidget {
         &self.app_event_tx
     }
 
+    /// Keep painting the live peer after the app mailbox rotates. Its composer
+    /// stays on the old sender, so focusing this thread requires a fresh widget.
+    pub(crate) fn rebind_parked_view(
+        &mut self,
+        app: &AppEventSender,
+        key: crate::backend_id::ThreadKey,
+    ) {
+        self.app_event_tx = app.for_widget(Some(key.backend_id));
+        self.park_view(key);
+    }
+
     pub(crate) fn park_view(&mut self, key: crate::backend_id::ThreadKey) {
         self.view_id().set_parked_key(Some(key));
         self.statusline_read = None;
@@ -174,6 +185,7 @@ impl ChatWidget {
             bidi_layout: false,
             transcript: TranscriptState::new(active_cell),
             raw_output_mode: local_settings.tui.raw_output_mode,
+            needs_config_rebuild: false,
             config,
             local_settings,
             config_panel_tui,
@@ -281,6 +293,7 @@ impl ChatWidget {
             ide_context: IdeContextState::new(ide_context_endpoint, ide_context_enabled),
             plugins_cache: PluginsCacheState::default(),
             plugin_account_generation: ConnectorScopeGeneration::default(),
+            pending_plugin_mentions_refresh: None,
             plugins_fetch_state: PluginListFetchState::default(),
             plugin_remote_sections_loading: false,
             plugin_remote_sections_loaded: false,

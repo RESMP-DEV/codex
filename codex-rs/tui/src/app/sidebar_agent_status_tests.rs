@@ -503,6 +503,7 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     )?;
 
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
+    app.bind_test_backend(server.backend_id());
     let started = Box::pin(server.resume_thread(
         &app.local_settings,
         config.clone(),
@@ -790,6 +791,7 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into())))
         .await?;
     assert_eq!(app.current_displayed_thread_id(), Some(child));
+    app.invalidate_thread_view(app.thread_view_key(child));
     Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into())))
         .await?;
     while let Ok(event) = rx.try_recv() {
@@ -797,6 +799,7 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     }
     assert_eq!(app.current_displayed_thread_id(), Some(root));
     assert_eq!(app.docked_agent(), None);
+    assert!(app.view_for_thread(child).is_none());
     let screen = side_frame(&mut app, &mut tui, Size::new(140, 20))?;
     assert!(screen.contains("Subagents  2"), "{screen}");
     let (row, column) = screen
@@ -851,6 +854,8 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     while let Ok(event) = rx.try_recv() {
         Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
     }
+    // Retiring subscriptions on reconnect keeps the docked child's visible links.
+    app.retain_views_for_reset(/*keep_subscribed_views*/ true);
     let screen = side_frame(&mut app, &mut tui, Size::new(140, 20))?;
     let (row, column) = screen
         .lines()
@@ -878,8 +883,10 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     }
     assert_eq!(app.current_displayed_thread_id(), Some(nested));
     assert_eq!(app.docked_agent(), Some((root, nested)));
+    assert!(app.view_for_thread(child).is_none());
     let screen = side_frame(&mut app, &mut tui, Size::new(140, 20))?;
     assert!(screen.contains("Nested review result"), "{screen}");
+    app.invalidate_thread_view(app.thread_view_key(nested));
     let close = app
         .conversation_frame
         .sidebar_targets
@@ -901,7 +908,8 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     while let Ok(event) = rx.try_recv() {
         Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
     }
-    assert!(!app.threads.side_companions.contains_key(&child));
+
+    assert!(app.view_for_thread(nested).is_none());
 
     // Closing a saved side chat can return to the last-used agent tab.
     app.open_sidebar_agent(&mut tui, &mut server, child).await?;

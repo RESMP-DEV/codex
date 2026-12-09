@@ -6990,6 +6990,67 @@ class TurnStartedThreadTimelineEntry(BaseModel):
     type: Annotated[Literal["turnStarted"], Field(title="TurnStartedThreadTimelineEntryType")]
 
 
+class CommandThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    type: Annotated[Literal["command"], Field(title="CommandThreadTurnMetadataRecordType")]
+
+
+class ReasoningThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    type: Annotated[Literal["reasoning"], Field(title="ReasoningThreadTurnMetadataRecordType")]
+
+
+class CommentaryThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    type: Annotated[Literal["commentary"], Field(title="CommentaryThreadTurnMetadataRecordType")]
+
+
+class SteerInlineImageThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    client_id: Annotated[
+        str | None,
+        Field(
+            alias="clientId",
+            description="Original message ID supplied by the client, only at content index zero.",
+        ),
+    ] = None
+    content_index: Annotated[int, Field(alias="contentIndex", ge=0)]
+    type: Annotated[
+        Literal["steerInlineImage"], Field(title="SteerInlineImageThreadTurnMetadataRecordType")
+    ]
+
+
+class AttachmentThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    path: LegacyAppPathString
+    type: Annotated[Literal["attachment"], Field(title="AttachmentThreadTurnMetadataRecordType")]
+
+
+class GeneratedImageThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    failure: ImageGenerationFailure | None = None
+    file_id: Annotated[str | None, Field(alias="fileId")] = None
+    has_panorama_prompt: Annotated[bool | None, Field(alias="hasPanoramaPrompt")] = None
+    saved_path: Annotated[LegacyAppPathString | None, Field(alias="savedPath")] = None
+    status: str
+    transparent_background: Annotated[bool | None, Field(alias="transparentBackground")] = None
+    type: Annotated[
+        Literal["generatedImage"], Field(title="GeneratedImageThreadTurnMetadataRecordType")
+    ]
+
+
 class ThreadTurnSearchLink(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11807,6 +11868,22 @@ class ThreadTokenUsageUpdatedNotification(BaseModel):
     turn_id: Annotated[str, Field(alias="turnId")]
 
 
+class SteerThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    client_id: Annotated[
+        str | None,
+        Field(
+            alias="clientId",
+            description="Original message ID supplied by the client, only at content index zero.",
+        ),
+    ] = None
+    content_index: Annotated[int, Field(alias="contentIndex", ge=0)]
+    input: UserInput
+    type: Annotated[Literal["steer"], Field(title="SteerThreadTurnMetadataRecordType")]
+
+
 class WebSearchThreadTurnMetadataRecord(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11823,8 +11900,28 @@ class WebSearchThreadTurnMetadataRecord(BaseModel):
     viewed_url: Annotated[str | None, Field(alias="viewedUrl")] = None
 
 
-class ThreadTurnMetadataRecord(RootModel[WebSearchThreadTurnMetadataRecord]):
-    root: WebSearchThreadTurnMetadataRecord
+class ThreadTurnMetadataRecord(
+    RootModel[
+        CommandThreadTurnMetadataRecord
+        | ReasoningThreadTurnMetadataRecord
+        | CommentaryThreadTurnMetadataRecord
+        | SteerThreadTurnMetadataRecord
+        | SteerInlineImageThreadTurnMetadataRecord
+        | AttachmentThreadTurnMetadataRecord
+        | GeneratedImageThreadTurnMetadataRecord
+        | WebSearchThreadTurnMetadataRecord
+    ]
+):
+    root: (
+        CommandThreadTurnMetadataRecord
+        | ReasoningThreadTurnMetadataRecord
+        | CommentaryThreadTurnMetadataRecord
+        | SteerThreadTurnMetadataRecord
+        | SteerInlineImageThreadTurnMetadataRecord
+        | AttachmentThreadTurnMetadataRecord
+        | GeneratedImageThreadTurnMetadataRecord
+        | WebSearchThreadTurnMetadataRecord
+    )
 
 
 class ThreadTurnsListParams(BaseModel):

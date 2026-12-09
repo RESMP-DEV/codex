@@ -102,6 +102,9 @@ pub struct SandboxExecRequest {
     pub command: Vec<String>,
     /// Exact host executable when its native path cannot be represented in `command`.
     pub native_program: Option<OsString>,
+    /// Process-owned descriptor held open for the lifetime of the executor.
+    /// Only a local child of this prepared launch may inherit it.
+    pub attached_fds: Vec<i32>,
     pub cwd: PathUri,
     pub sandbox_policy_cwd: PathUri,
     pub env: HashMap<String, String>,
@@ -542,6 +545,17 @@ impl SandboxManager {
                 sandbox
             }
         };
+        if policy.permissions.has_inherited_metadata()
+            && (!matches!(
+                backend,
+                SandboxType::LinuxSeccomp | SandboxType::MacosSeatbelt
+            ) || backend == SandboxType::LinuxSeccomp && request.use_legacy_landlock)
+        {
+            return Err(SandboxTransformError::InvalidPolicy(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "sandbox cannot enforce inherited metadata boundaries",
+            )));
+        }
         if is_file_system_helper && backend == SandboxType::None {
             return Err(SandboxTransformError::SandboxUnavailable);
         }
@@ -585,6 +599,7 @@ impl SandboxManager {
             sandbox_override: SandboxOverride::NoOverride,
             command: argv,
             native_program,
+            attached_fds: Vec::new(),
             cwd: command.cwd,
             sandbox_policy_cwd: request.sandbox_policy_cwd.clone(),
             env: command.env,

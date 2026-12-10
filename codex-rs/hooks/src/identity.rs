@@ -113,6 +113,7 @@ pub(crate) fn canonical_handler_config(
             r#async,
             status_message,
             on_failure,
+            include_workspace_roots,
             additional_context_limit,
         } => {
             let command = if cfg!(windows) {
@@ -127,6 +128,7 @@ pub(crate) fn canonical_handler_config(
                 r#async: *r#async,
                 status_message: status_message.clone(),
                 on_failure: *on_failure,
+                include_workspace_roots: *include_workspace_roots,
                 additional_context_limit: canonical_additional_context_limit(
                     event_name,
                     HookHandlerType::Command,
@@ -142,6 +144,7 @@ pub(crate) fn canonical_handler_config(
             timeout_sec,
             status_message,
             on_failure,
+            include_workspace_roots,
             additional_context_limit,
         } => HookHandlerConfig::McpTool {
             server: server.clone(),
@@ -150,6 +153,7 @@ pub(crate) fn canonical_handler_config(
             timeout_sec: Some(canonical_command_timeout(event_name, *timeout_sec)),
             status_message: status_message.clone(),
             on_failure: *on_failure,
+            include_workspace_roots: *include_workspace_roots,
             additional_context_limit: canonical_additional_context_limit(
                 event_name,
                 HookHandlerType::McpTool,

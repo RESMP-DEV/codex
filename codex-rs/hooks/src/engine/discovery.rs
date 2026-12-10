@@ -697,6 +697,7 @@ fn append_matcher_groups(
                     r#async,
                     status_message,
                     on_failure,
+                    include_workspace_roots,
                     additional_context_limit,
                 } => {
                     let command = if cfg!(windows) {
@@ -739,6 +740,7 @@ fn append_matcher_groups(
                         r#async,
                         status_message: status_message.clone(),
                         on_failure,
+                        include_workspace_roots,
                         additional_context_limit: additional_context_limit
                             .filter(|limit| *limit != DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT),
                     };
@@ -764,6 +766,7 @@ fn append_matcher_groups(
                     timeout_sec,
                     status_message,
                     on_failure,
+                    include_workspace_roots,
                     additional_context_limit,
                 } => {
                     if event_name == HookEventName::SessionEnd {
@@ -807,6 +810,7 @@ fn append_matcher_groups(
                         timeout_sec: Some(timeout_sec),
                         status_message: status_message.clone(),
                         on_failure,
+                        include_workspace_roots,
                         additional_context_limit: additional_context_limit
                             .filter(|limit| *limit != DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT),
                     };
@@ -996,6 +1000,17 @@ fn append_matcher_groups(
                     timeout_sec,
                     status_message,
                     on_failure: on_failure.unwrap_or_default(),
+                    include_workspace_roots: match config {
+                        HookHandlerConfig::Command {
+                            include_workspace_roots,
+                            ..
+                        }
+                        | HookHandlerConfig::McpTool {
+                            include_workspace_roots,
+                            ..
+                        } => include_workspace_roots,
+                        HookHandlerConfig::Prompt {} | HookHandlerConfig::Agent {} => false,
+                    },
                     additional_context_limit: AdditionalContextLimit::from_config(
                         additional_context_limit,
                     ),
@@ -1350,6 +1365,7 @@ mod tests {
                 r#async: false,
                 status_message: None,
                 on_failure: None,
+                include_workspace_roots: false,
                 additional_context_limit: None,
             }],
         }
@@ -1379,6 +1395,7 @@ mod tests {
                 r#async: false,
                 status_message: None,
                 on_failure: None,
+                include_workspace_roots: false,
                 additional_context_limit: Some(additional_context_limit),
             }],
         }
@@ -1414,6 +1431,7 @@ mod tests {
                     timeout_sec: Some(30),
                     status_message: Some("Scanning file".to_string()),
                     on_failure: None,
+                    include_workspace_roots: false,
                     additional_context_limit: None,
                 }],
             }],
@@ -1457,6 +1475,7 @@ mod tests {
                     timeout_sec: None,
                     status_message: None,
                     on_failure: None,
+                    include_workspace_roots: false,
                     additional_context_limit: None,
                 }],
             }],
@@ -1499,6 +1518,7 @@ mod tests {
                         timeout_sec: None,
                         status_message: None,
                         on_failure: None,
+                        include_workspace_roots: false,
                         additional_context_limit: None,
                     },
                     HookHandlerConfig::McpTool {
@@ -1508,6 +1528,7 @@ mod tests {
                         timeout_sec: Some(600),
                         status_message: None,
                         on_failure: None,
+                        include_workspace_roots: false,
                         additional_context_limit: None,
                     },
                 ],
@@ -1610,6 +1631,54 @@ mod tests {
             );
             assert_ne!(entries[0].current_hash, entries[2].current_hash);
             assert_ne!(entries[1].current_hash, entries[2].current_hash);
+        }
+    }
+
+    #[test]
+    fn workspace_roots_opt_in_is_normalized_and_hashed() {
+        for mut hook in [
+            serde_json::json!({"type": "command", "command": "echo hello"}),
+            serde_json::json!({"type": "mcp_tool", "server": "scanner", "tool": "check"}),
+        ] {
+            let source_path = source_path();
+            let hook_states = std::collections::HashMap::new();
+            let mut handlers = Vec::new();
+            let mut entries = Vec::new();
+            let mut warnings = Vec::new();
+            let mut display_order = 0;
+            for include in [None, Some(false), Some(true)] {
+                if let Some(include) = include {
+                    hook["includeWorkspaceRoots"] = serde_json::json!(include);
+                }
+                let config: HookHandlerConfig = serde_json::from_value(hook.clone()).expect("hook");
+                let serialized = serde_json::to_value(&config).expect("serialize hook");
+                assert_eq!(
+                    serialized.get("includeWorkspaceRoots"),
+                    (include == Some(true)).then_some(&serde_json::Value::Bool(true))
+                );
+                append_matcher_groups(
+                    &mut handlers,
+                    &mut entries,
+                    &mut warnings,
+                    &mut display_order,
+                    &mut hook_handler_source(&source_path, &hook_states),
+                    HookEventName::PreToolUse,
+                    vec![MatcherGroup {
+                        matcher: None,
+                        hooks: vec![config],
+                    }],
+                );
+            }
+            assert!(warnings.is_empty());
+            assert_eq!(
+                handlers
+                    .iter()
+                    .map(|handler| handler.include_workspace_roots)
+                    .collect::<Vec<_>>(),
+                vec![false, false, true]
+            );
+            assert_eq!(entries[0].current_hash, entries[1].current_hash);
+            assert_ne!(entries[0].current_hash, entries[2].current_hash);
         }
     }
 
@@ -1750,6 +1819,7 @@ mod tests {
                 timeout_sec: 600,
                 status_message: None,
                 on_failure: Default::default(),
+                include_workspace_roots: false,
                 additional_context_limit: Default::default(),
                 source_path: source_path.clone().into(),
                 source: hook_source(),
@@ -1792,6 +1862,7 @@ mod tests {
                 timeout_sec: 600,
                 status_message: None,
                 on_failure: Default::default(),
+                include_workspace_roots: false,
                 additional_context_limit: Default::default(),
                 source_path: source_path.clone().into(),
                 source: hook_source(),
@@ -1831,6 +1902,7 @@ mod tests {
                         r#async: false,
                         status_message: None,
                         on_failure: None,
+                        include_workspace_roots: false,
                         additional_context_limit: None,
                     },
                     HookHandlerConfig::Command {
@@ -1840,6 +1912,7 @@ mod tests {
                         r#async: true,
                         status_message: None,
                         on_failure: None,
+                        include_workspace_roots: false,
                         additional_context_limit: None,
                     },
                 ],
@@ -1923,6 +1996,7 @@ mod tests {
                     r#async: true,
                     status_message: None,
                     on_failure: None,
+                    include_workspace_roots: false,
                     additional_context_limit: None,
                 }],
             }],
@@ -2115,6 +2189,7 @@ mod tests {
                         r#async: false,
                         status_message: None,
                         on_failure: None,
+                        include_workspace_roots: false,
                         additional_context_limit: None,
                     }],
                 }],
@@ -2147,6 +2222,7 @@ mod tests {
                     r#async: false,
                     status_message: None,
                     on_failure: None,
+                    include_workspace_roots: false,
                     additional_context_limit: None,
                 }],
             }],

@@ -338,6 +338,7 @@ impl Session {
             .turn_timing_state
             .mark_turn_started(started_at)
             .await;
+        self.capture_persistent_clock_start(&turn_context);
         turn_context
             .turn_metadata_state
             .set_turn_started_at_unix_ms(turn_started_at_unix_ms);
@@ -1176,7 +1177,16 @@ impl Session {
         let (EventMsg::TurnComplete(_), Some(tracker)) = (terminal_event, tracker) else {
             return;
         };
-        let unified_diff = tracker.lock().await.get_unified_diff();
+        let (edits, unified_diff) = {
+            let tracker = tracker.lock().await;
+            (tracker.file_edits(), tracker.get_unified_diff())
+        };
+        if let Some(edits) = edits
+            && let Some(thread) = &self.services.live_thread
+            && let Some(send) = thread.file_edit_subscriber()
+        {
+            send(&turn.sub_id, edits);
+        }
         if let Some(unified_diff) = unified_diff {
             self.send_event(turn, EventMsg::TurnDiff(TurnDiffEvent { unified_diff }))
                 .await;

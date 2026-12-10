@@ -87,10 +87,10 @@
       "type": "string"
     },
     "AltScreenMode": {
-      "description": "Controls whether the TUI uses the terminal's alternate screen buffer.\n\n- `auto` (default): Use alternate screen mode. - `always`: Always use alternate screen mode. - `never`: Never use alternate screen mode. Runs in inline mode, preserving scrollback.\n\nThe CLI flag `--no-alt-screen` can override this setting at runtime.",
+      "description": "Controls whether the TUI uses the terminal's alternate screen buffer.\n\n- `auto` (default): Use the alternate screen unless the SSH terminal needs native scrollback for text selection and copying. - `always`: Always use alternate screen mode. - `never`: Never use alternate screen mode. Runs in inline mode, preserving scrollback.\n\nThe CLI flag `--no-alt-screen` can override this setting at runtime.",
       "oneOf": [
         {
-          "description": "Use alternate screen mode.",
+          "description": "Use the alternate screen unless the SSH terminal needs native scrollback for text selection and copying.",
           "enum": [
             "auto"
           ],
@@ -1405,6 +1405,9 @@
             "retain_client_tool_outputs": {
               "type": "boolean"
             },
+            "reuse_executor_config_for_mcp": {
+              "type": "boolean"
+            },
             "rollout_budget": {
               "$ref": "#/definitions/FeatureToml_for_RolloutBudgetConfigToml"
             },
@@ -2423,14 +2426,14 @@
           "description": "Deprecated and ignored; asynchronous classification always uses conversations."
         },
         "async_elastic_budgeting": {
-          "description": "Enable elastic allocation for asynchronous Guardian requests. Defaults to false.",
+          "description": "Use the shared elastic limits for asynchronous scoring. Defaults to false.",
           "type": "boolean"
         },
         "async_elastic_sections": {
           "additionalProperties": {
             "$ref": "#/definitions/GuardianElasticSectionConfigToml"
           },
-          "description": "Section limits validated when asynchronous elastic budgeting is enabled.",
+          "description": "Deprecated and ignored. Use `sync_elastic_sections` with an explicit `sync_elastic_budgeting` setting.",
           "type": "object"
         },
         "classifier_instructions": {
@@ -2493,7 +2496,7 @@
           "additionalProperties": {
             "$ref": "#/definitions/GuardianElasticSectionConfigToml"
           },
-          "description": "Named section limits, decoded and validated by Guardian when the switch is enabled.",
+          "description": "Section limits shared by synchronous review and asynchronous scoring.",
           "type": "object"
         },
         "thread_context": {
@@ -2771,6 +2774,10 @@
               "default": null,
               "type": "string"
             },
+            "includeWorkspaceRoots": {
+              "description": "Include `workspace_roots` in PreToolUse, PostToolUse, Stop and SubagentStop input. Defaults to the legacy payload. Opted-in handlers receive an array, including `[]`. Older hosts may ignore this flag; roots-dependent hooks must check input presence.",
+              "type": "boolean"
+            },
             "onFailure": {
               "allOf": [
                 {
@@ -2810,6 +2817,10 @@
               "maximum": 10000.0,
               "minimum": 1.0,
               "type": "integer"
+            },
+            "includeWorkspaceRoots": {
+              "description": "Include `workspace_roots` in PreToolUse, PostToolUse, Stop and SubagentStop input. Defaults to the legacy payload. Opted-in handlers receive an array, including `[]`. Older hosts may ignore this flag; roots-dependent hooks must check input presence.",
+              "type": "boolean"
             },
             "input": {
               "additionalProperties": true,
@@ -5655,7 +5666,7 @@
             }
           ],
           "default": "auto",
-          "description": "Controls whether the TUI uses the terminal's alternate screen buffer.\n\n- `auto` (default): Use alternate screen. - `always`: Always use alternate screen. - `never`: Never use alternate screen (inline mode only, preserves scrollback)."
+          "description": "Controls whether the TUI uses the terminal's alternate screen buffer.\n\n- `auto` (default): Use the alternate screen unless the SSH terminal needs native scrollback for text selection and copying. - `always`: Always use alternate screen. - `never`: Never use alternate screen (inline mode only, preserves scrollback)."
         },
         "animations": {
           "default": true,
@@ -9008,6 +9019,9 @@
           "type": "boolean"
         },
         "retain_client_tool_outputs": {
+          "type": "boolean"
+        },
+        "reuse_executor_config_for_mcp": {
           "type": "boolean"
         },
         "rollout_budget": {

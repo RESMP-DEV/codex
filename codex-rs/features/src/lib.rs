@@ -136,7 +136,7 @@ pub enum Feature {
     TuiMultiBackend,
     /// Enable workspace behavior for side conversations in the owned TUI.
     TuiWorkspace,
-    /// Enable experimental MCP status line providers.
+    /// Enable custom MCP status line providers.
     TuiExtensionsStatusLine,
     /// Enable negotiated zstd compression for app-server WebSocket and UDS connections.
     AppServerWebSocketCompression,
@@ -171,7 +171,7 @@ pub enum Feature {
     CodeModeHostOutputTruncation,
     /// Establish the code-mode host connection during session startup.
     CodeModePrewarm,
-    /// Warm persisted thread history before the first generation on cold resume.
+    /// Use a base warm-up on cold resume after history restoration.
     RestoredHistoryPrewarm,
     /// Terminate active code mode cells when their turn is interrupted.
     CodeModeInterrupt,
@@ -241,6 +241,8 @@ pub enum Feature {
     CwdRelativeTurnDiffs,
     /// Enable runtime metrics snapshots via a manual reader.
     RuntimeMetrics,
+    /// Reuse completed executor config reads during MCP discovery.
+    ReuseExecutorConfigForMcp,
     /// Record the causes consumed by successful MCP runtime refreshes.
     McpRefreshReasonTelemetry,
     /// Capture internal direct-tool dependency paths for turn attribution.
@@ -1291,12 +1293,8 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::TuiExtensionsStatusLine,
         key: "tui_extensions_statusline",
-        stage: Stage::Experimental {
-            name: "Custom status line",
-            menu_description: "Restart the TUI, then use /statusline.",
-            announcement: "",
-        },
-        default_enabled: false,
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::AppServerWebSocketCompression,
@@ -1618,6 +1616,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::RuntimeMetrics,
         key: "runtime_metrics",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::ReuseExecutorConfigForMcp,
+        key: "reuse_executor_config_for_mcp",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },

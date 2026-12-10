@@ -85,13 +85,35 @@ pub(super) fn startup_config_cwd<'a>(
     }
 }
 
-pub(super) fn statusline_enabled(config: &codex_app_server_protocol::Config) -> bool {
-    config
+/// Resolve once for the initial server. A missing config response (Cloud or a failed
+/// optional resume/fork read) keeps the built-in footer.
+pub(super) fn statusline_enabled(
+    bootstrap: &AppServerBootstrap,
+    startup_config: Option<&crate::config_update::EffectiveConfig>,
+    cli_kv_overrides: &[(String, TomlValue)],
+) -> bool {
+    let Some(response) = startup_config else {
+        return false;
+    };
+    if let Some(required) = bootstrap.required_statusline_enabled {
+        return required;
+    }
+    let feature = Feature::TuiExtensionsStatusLine;
+    match response
+        .config
         .additional
         .get("features")
-        .and_then(|features| features.get(Feature::TuiExtensionsStatusLine.key()))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+        .and_then(|features| features.get(feature.key()))
+    {
+        Some(value) => value.as_bool() == Some(true),
+        // A remote server or an older daemon can omit the key even when the
+        // user explicitly passed --disable for this invocation.
+        None => codex_config::build_cli_overrides_layer(cli_kv_overrides)
+            .get("features")
+            .and_then(|features| features.get(feature.key()))
+            .and_then(TomlValue::as_bool)
+            .unwrap_or_else(|| feature.default_enabled()),
+    }
 }
 
 pub(super) fn prepare_fresh_startup_config(
@@ -463,9 +485,6 @@ impl App {
                 return shutdown_on_startup_error(app_server, &mut other_backends, err).await;
             }
         };
-        let statusline_feature_enabled = startup_config
-            .as_ref()
-            .is_some_and(|response| statusline_enabled(&response.config));
         let startup_defaults = match startup_config.as_ref() {
             Some(defaults) if fresh_start => prepare_fresh_startup_config(
                 &mut config,
@@ -529,6 +548,8 @@ impl App {
                 }
             },
         };
+        let statusline_feature_enabled =
+            statusline_enabled(&bootstrap, startup_config.as_ref(), &cli_kv_overrides);
         if let Some(defaults) = startup_config.as_ref() {
             super::new_session::overlay_reasoning_summary(
                 &mut config,
@@ -1417,7 +1438,7 @@ See the Codex keymap documentation for supported actions and examples."
                 app.chat_widget.security_setup_request_id,
             );
         }
-        if app.chat_widget.should_prefetch_rate_limits() {
+        if app.rate_limit_source() == Some(RateLimitSource::Account) {
             let reset_hint_request_id = app.chat_widget.start_rate_limit_reset_startup_check();
             app.refresh_rate_limits(
                 &app_server,
@@ -1606,21 +1627,7 @@ See the Codex keymap documentation for supported actions and examples."
                     let presentation = app.reconnect.presentation;
                     let wait_for_drain =
                         app.pending_startup_thread_start && backends.is_listening(displayed_owner);
-                    let attempt = reconnect::reconnect(
-                        displayed_owner,
-                        app.app_server_target.clone(),
-                        app.config.clone(),
-                        app.local_settings.clone(),
-                        app.reconnect_thread_id(),
-                        backends
-                            .session_at(displayed_session)
-                            .remote_cwd_override()
-                            .map(Path::to_path_buf),
-                        backends
-                            .session_at(displayed_session)
-                            .thread_tool_transport(),
-                        presentation,
-                    );
+                    let attempt = app.prepare_reconnect(backends.session_at(displayed_session));
                     let future = Box::pin(async move {
                         if let reconnect::ReconnectPresentation::Startup(deadline) = presentation
                             && wait_for_drain
@@ -1679,10 +1686,7 @@ See the Codex keymap documentation for supported actions and examples."
                         Some((size, Instant::now() + Duration::from_secs(/*secs*/ 15)));
                 }
                 last_screen_size = size;
-                let rate_limit_poll_deadline = app
-                    .chat_widget
-                    .rate_limit_refresh_interval()
-                    .and_then(|interval| app.rate_limit_refresh_state.poll_deadline(interval));
+                let rate_limit_poll_deadline = app.rate_limit_poll_deadline();
                 let cloud_owner = app
                     .visible_cloud_inventory_owner()
                     .filter(|&owner| backends.is_listening(owner));

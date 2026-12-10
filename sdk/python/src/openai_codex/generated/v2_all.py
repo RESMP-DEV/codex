@@ -1070,6 +1070,13 @@ class CommandConfiguredHookHandler(BaseModel):
     async_: Annotated[bool, Field(alias="async")]
     command: str
     command_windows: Annotated[str | None, Field(alias="commandWindows")] = None
+    include_workspace_roots: Annotated[
+        bool | None,
+        Field(
+            alias="includeWorkspaceRoots",
+            description="Request authoritative workspace roots in supported hook events.",
+        ),
+    ] = None
     on_failure: Annotated[ConfiguredHookFailurePolicy | None, Field(alias="onFailure")] = None
     status_message: Annotated[str | None, Field(alias="statusMessage")] = None
     timeout_sec: Annotated[int | None, Field(alias="timeoutSec", ge=0)] = None
@@ -1086,6 +1093,13 @@ class McpToolConfiguredHookHandler(BaseModel):
             alias="additionalContextLimit",
             description="Approximate token threshold for spilling plaintext `additionalContext` to disk. Defaults to 2,500. For MCP hooks, `0` and values above 10,000 trigger a warning and use 10,000. Command hooks can disable spilling with `0` or set a higher threshold. The MCP ceiling mirrors the current default tool-output budget and may change in the future. Encrypted hook output has a separate byte limit.",
             ge=0,
+        ),
+    ] = None
+    include_workspace_roots: Annotated[
+        bool | None,
+        Field(
+            alias="includeWorkspaceRoots",
+            description="Request authoritative workspace roots in supported hook events.",
         ),
     ] = None
     input: dict[str, Any]
@@ -6990,6 +7004,95 @@ class TurnStartedThreadTimelineEntry(BaseModel):
     type: Annotated[Literal["turnStarted"], Field(title="TurnStartedThreadTimelineEntryType")]
 
 
+class LifecycleThreadTurnAgentActivity(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    agent_path: Annotated[str, Field(alias="agentPath")]
+    agent_thread_id: Annotated[str, Field(alias="agentThreadId")]
+    kind: SubAgentActivityKind
+    model: str | None = None
+    type: Annotated[Literal["lifecycle"], Field(title="LifecycleThreadTurnAgentActivityType")]
+
+
+class CollaborationThreadTurnAgentActivity(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    assignment_preview: Annotated[
+        str | None,
+        Field(
+            alias="assignmentPreview",
+            description="Bounded title input for each recipient. Null preserves the prior assignment unless deferred.",
+        ),
+    ] = None
+    assignment_preview_deferred: Annotated[
+        bool | None,
+        Field(
+            alias="assignmentPreviewDeferred",
+            description="The assignment changed. Read the source item to display its title.",
+        ),
+    ] = None
+    model: str | None = None
+    sender_thread_id: Annotated[str, Field(alias="senderThreadId")]
+    status: CollabAgentToolCallStatus
+    tool: CollabAgentTool
+    type: Annotated[
+        Literal["collaboration"], Field(title="CollaborationThreadTurnAgentActivityType")
+    ]
+
+
+class ParticipantThreadTurnAgentActivity(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    receiver_index: Annotated[int | None, Field(alias="receiverIndex", ge=0)] = None
+    status: CollabAgentStatus | None = None
+    thread_id: Annotated[str, Field(alias="threadId")]
+    type: Annotated[Literal["participant"], Field(title="ParticipantThreadTurnAgentActivityType")]
+
+
+class ThreadTurnAgentActivity(
+    RootModel[
+        LifecycleThreadTurnAgentActivity
+        | CollaborationThreadTurnAgentActivity
+        | ParticipantThreadTurnAgentActivity
+    ]
+):
+    root: (
+        LifecycleThreadTurnAgentActivity
+        | CollaborationThreadTurnAgentActivity
+        | ParticipantThreadTurnAgentActivity
+    )
+
+
+class ThreadTurnMetadataFileEdit(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    added: Annotated[int | None, Field(ge=0)] = None
+    path: LegacyAppPathString
+    removed: Annotated[int | None, Field(ge=0)] = None
+    renamed_to: Annotated[LegacyAppPathString | None, Field(alias="renamedTo")] = None
+
+
+class FileEditsThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    cwd: LegacyAppPathString | None = None
+    files: list[ThreadTurnMetadataFileEdit]
+    type: Annotated[Literal["fileEdits"], Field(title="FileEditsThreadTurnMetadataRecordType")]
+
+
+class AgentThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    activity: ThreadTurnAgentActivity
+    type: Annotated[Literal["agent"], Field(title="AgentThreadTurnMetadataRecordType")]
+
+
 class CommandThreadTurnMetadataRecord(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11902,7 +12005,9 @@ class WebSearchThreadTurnMetadataRecord(BaseModel):
 
 class ThreadTurnMetadataRecord(
     RootModel[
-        CommandThreadTurnMetadataRecord
+        FileEditsThreadTurnMetadataRecord
+        | AgentThreadTurnMetadataRecord
+        | CommandThreadTurnMetadataRecord
         | ReasoningThreadTurnMetadataRecord
         | CommentaryThreadTurnMetadataRecord
         | SteerThreadTurnMetadataRecord
@@ -11913,7 +12018,9 @@ class ThreadTurnMetadataRecord(
     ]
 ):
     root: (
-        CommandThreadTurnMetadataRecord
+        FileEditsThreadTurnMetadataRecord
+        | AgentThreadTurnMetadataRecord
+        | CommandThreadTurnMetadataRecord
         | ReasoningThreadTurnMetadataRecord
         | CommentaryThreadTurnMetadataRecord
         | SteerThreadTurnMetadataRecord

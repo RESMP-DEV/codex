@@ -1486,7 +1486,15 @@ impl ThreadRequestProcessor {
     }
 
     pub(crate) async fn clear_all_thread_listeners(&self) {
-        self.thread_state_manager.clear_all_listeners().await;
+        let registrations = self.thread_state_manager.clear_all_listeners().await;
+        // Stopping filesystem watches can block for seconds on macOS.
+        // Keep the watcher alive on the blocking worker so cleanup
+        // doesn't delay SessionEnd hooks.
+        let watcher = Arc::clone(&self.skills_watcher);
+        tokio::task::spawn_blocking(move || {
+            drop(registrations);
+            drop(watcher);
+        });
     }
 
     pub(crate) async fn shutdown_threads(&self) {
@@ -6377,9 +6385,7 @@ impl ThreadRequestProcessor {
                         .as_ref()
                         .is_none_or(|filter| source_kind_matches(&source, filter))
                     && cwd_filters.as_ref().is_none_or(|expected_cwds| {
-                        expected_cwds.iter().any(|expected_cwd| {
-                            path_utils::paths_match_after_normalization(&it.cwd, expected_cwd)
-                        })
+                        codex_rollout::matches_cwd_filters(&it.cwd, expected_cwds)
                     })
                 {
                     filtered.push(it);

@@ -1,10 +1,13 @@
 //! Derives ordered facts from one projected item. Unsupported items leave the turn unavailable.
+//! Keep the combined records smaller than their source item apart from minor encoding overhead.
 
 use crate::ThreadItemPayload;
 use crate::ThreadTurnMetadataRecord;
 
 mod activity;
+mod agents;
 mod attachments;
+pub(crate) mod file_edits;
 mod images;
 mod web_search;
 
@@ -27,6 +30,10 @@ pub fn extract(item: ThreadItemPayload, in_summary: bool) -> Option<Vec<ThreadTu
         }
         ThreadItemPayload::WebSearch(search) => web_search::collect(search, &mut records),
         ThreadItemPayload::ImageGeneration(image) => images::collect(image, &mut records),
+        item @ (ThreadItemPayload::SubAgentActivity { .. }
+        | ThreadItemPayload::CollabAgentToolCall { .. }) => {
+            agents::collect(item, &mut records)?;
+        }
         item => activity::collect(item, &mut records)?,
     }
     Some(records)

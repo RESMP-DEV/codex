@@ -1269,7 +1269,7 @@ impl App {
             .set_queue_submissions_until_session_configured(/*queue*/ false);
         match result {
             Ok(started) => {
-                self.chat_widget.mark_fresh_task_for_sparkle(&started);
+                self.chat_widget.mark_fresh_task(&started);
                 let thread_id = started.session.thread_id;
                 if started.task_tools_available {
                     app_server.remember_task_tool_thread(thread_id);
@@ -1891,14 +1891,14 @@ impl App {
             self.install_thread_widget(
                 started.session.thread_id,
                 init,
-                Some(&started.session.model_provider_id),
+                Some(&started.session),
                 /*retain_previous*/ true,
             );
             self.thread_views.detach();
         } else {
-            self.replace_chat_widget_for_provider(
+            self.replace_chat_widget_for_session(
                 ChatWidget::new_with_app_event(init),
-                Some(&started.session.model_provider_id),
+                Some(&started.session),
                 /*thread_id*/ None,
             );
         }
@@ -1907,7 +1907,7 @@ impl App {
             presentation,
             ThreadAttachPresentation::Fresh | ThreadAttachPresentation::FreshWithDraft
         ) {
-            self.chat_widget.mark_fresh_task_for_sparkle(&started);
+            self.chat_widget.mark_fresh_task(&started);
             // FreshWithDraft inherits its provisional replay at the handoff.
             if matches!(presentation, ThreadAttachPresentation::Fresh) {
                 self.chat_widget

@@ -48,6 +48,7 @@ use codex_config::types::AuthCredentialsStoreMode;
 use codex_config::types::AuthKeyringBackendKind;
 use codex_config::types::History;
 use codex_config::types::ImageGenerationSettings;
+use codex_config::types::LocalEpochCompactionConfig;
 use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerTransportConfig;
 use codex_config::types::MemoriesConfig;
@@ -1055,6 +1056,9 @@ pub struct Config {
 
     /// Memories subsystem settings.
     pub memories: MemoriesConfig,
+
+    /// Zero-LLM local epoch compaction settings.
+    pub local_epoch_compaction: LocalEpochCompactionConfig,
 
     /// Directory containing all Codex state (defaults to `~/.codex` but can be
     /// overridden by the `CODEX_HOME` environment variable).
@@ -4968,6 +4972,10 @@ impl Config {
                 })
                 .transpose()?,
             memories: memories_config,
+            local_epoch_compaction: cfg
+                .local_epoch_compaction
+                .map(Into::into)
+                .unwrap_or_default(),
             agent_interrupt_message_enabled,
             codex_home,
             sqlite,

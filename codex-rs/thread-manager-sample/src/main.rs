@@ -33,6 +33,7 @@ use codex_core_api::Feature;
 use codex_core_api::Features;
 use codex_core_api::GhostSnapshotConfig;
 use codex_core_api::History;
+use codex_core_api::LocalEpochCompactionConfig;
 use codex_core_api::MemoriesConfig;
 use codex_core_api::ModelAvailabilityNuxConfig;
 use codex_core_api::ModelCatalogSettings;
@@ -351,6 +352,7 @@ async fn new_config(
         agent_max_depth: 1,
         agent_roles: BTreeMap::new(),
         memories: MemoriesConfig::default(),
+        local_epoch_compaction: LocalEpochCompactionConfig::default(),
         sqlite: SqliteConfig::from_sqlite_home_with_nfs_enforcement(
             codex_home.clone(),
             /*enforce_delete_on_nfs*/ false,

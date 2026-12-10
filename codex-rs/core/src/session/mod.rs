@@ -6425,6 +6425,19 @@ impl Session {
         }
     }
 
+    pub(crate) async fn last_cache_economics(&self) -> Option<codex_api::CacheEconomicsSnapshot> {
+        let state = self.state.lock().await;
+        state.last_cache_economics().cloned()
+    }
+
+    pub(crate) async fn set_last_cache_economics(
+        &self,
+        snapshot: codex_api::CacheEconomicsSnapshot,
+    ) {
+        let mut state = self.state.lock().await;
+        state.set_last_cache_economics(snapshot);
+    }
+
     pub(crate) async fn mcp_dependency_prompted(&self) -> HashSet<String> {
         let state = self.state.lock().await;
         state.mcp_dependency_prompted()

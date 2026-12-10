@@ -96,6 +96,7 @@ pub(crate) struct SessionState {
     pub(crate) history_reset: CancellationToken,
     pub(crate) latest_rate_limits: Option<RateLimitSnapshot>,
     pub(crate) latest_token_usage_record: Option<TokenUsageRecord>,
+    pub(crate) last_cache_economics: Option<codex_api::CacheEconomicsSnapshot>,
     pub(crate) mcp_dependency_prompted: HashSet<String>,
     /// Settings used by the latest regular user turn, used for turn-to-turn
     /// model/realtime handling on subsequent regular turns (including full-context
@@ -158,6 +159,7 @@ impl SessionState {
             history_reset: CancellationToken::new(),
             latest_rate_limits: None,
             latest_token_usage_record: None,
+            last_cache_economics: None,
             last_sampling_cot_removed: None,
             mcp_dependency_prompted: HashSet::new(),
             previous_turn_settings: None,
@@ -419,6 +421,14 @@ impl SessionState {
             self.latest_rate_limits.as_ref(),
             snapshot,
         ));
+    }
+
+    pub(crate) fn last_cache_economics(&self) -> Option<&codex_api::CacheEconomicsSnapshot> {
+        self.last_cache_economics.as_ref()
+    }
+
+    pub(crate) fn set_last_cache_economics(&mut self, snapshot: codex_api::CacheEconomicsSnapshot) {
+        self.last_cache_economics = Some(snapshot);
     }
 
     pub(crate) fn token_info_and_rate_limits(

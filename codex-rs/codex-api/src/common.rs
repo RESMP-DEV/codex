@@ -255,6 +255,7 @@ pub enum ResponseEvent {
     },
     RateLimits(RateLimitSnapshot),
     ModelsEtag(String),
+    CacheEconomics(crate::cache_economics::CacheEconomicsSnapshot),
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

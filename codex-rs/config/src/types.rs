@@ -474,6 +474,96 @@ impl From<MemoriesToml> for MemoriesConfig {
     }
 }
 
+/// Configuration for `[local_epoch_compaction]` in `config.toml`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct LocalEpochCompactionToml {
+    /// Enable zero-LLM local epoch compaction before falling back to LLM compaction. Defaults to `false`.
+    pub enabled: Option<bool>,
+    /// Minimum evictable token mass required before local epoch compaction triggers.
+    pub min_evictable_tokens: Option<usize>,
+    /// Number of newest assistant/tool steps retained verbatim.
+    pub keep_recent_steps: Option<usize>,
+    /// Minimum raw output byte size required before a compressible tool output is evicted.
+    pub min_output_bytes: Option<usize>,
+    /// Expected remaining turns in the session used for break-even gating.
+    pub expected_remaining_turns: Option<usize>,
+    /// Maximum allowable break-even turns `k*` to trigger compaction.
+    pub max_break_even_turns: Option<f64>,
+    /// Fallback cache read discount `alpha` when no live `x-ccr-cache-economics` header is present.
+    pub default_cache_read_discount: Option<f64>,
+    /// Fallback cache write multiplier `beta` when no live `x-ccr-cache-economics` header is present.
+    pub default_cache_write_multiplier: Option<f64>,
+    /// Whether evicted tool outputs are spooled to disk for lossless inspection. Defaults to `true`.
+    pub spool_outputs: Option<bool>,
+}
+
+/// Effective local epoch compaction settings after defaults are applied.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalEpochCompactionConfig {
+    pub enabled: bool,
+    pub min_evictable_tokens: usize,
+    pub keep_recent_steps: usize,
+    pub min_output_bytes: usize,
+    pub expected_remaining_turns: usize,
+    pub max_break_even_turns: f64,
+    pub default_cache_read_discount: f64,
+    pub default_cache_write_multiplier: f64,
+    pub spool_outputs: bool,
+}
+
+impl Default for LocalEpochCompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_evictable_tokens: 90_000,
+            keep_recent_steps: 6,
+            min_output_bytes: 1_024,
+            expected_remaining_turns: 20,
+            max_break_even_turns: 6.0,
+            default_cache_read_discount: 0.10,
+            default_cache_write_multiplier: 1.0,
+            spool_outputs: true,
+        }
+    }
+}
+
+impl From<LocalEpochCompactionToml> for LocalEpochCompactionConfig {
+    fn from(toml: LocalEpochCompactionToml) -> Self {
+        let defaults = Self::default();
+        let default_cache_read_discount = toml
+            .default_cache_read_discount
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+            .unwrap_or(defaults.default_cache_read_discount);
+        let default_cache_write_multiplier = toml
+            .default_cache_write_multiplier
+            .filter(|v| v.is_finite() && *v >= default_cache_read_discount && *v <= 10.0)
+            .unwrap_or_else(|| {
+                defaults
+                    .default_cache_write_multiplier
+                    .max(default_cache_read_discount)
+            });
+        Self {
+            enabled: toml.enabled.unwrap_or(defaults.enabled),
+            min_evictable_tokens: toml
+                .min_evictable_tokens
+                .unwrap_or(defaults.min_evictable_tokens),
+            keep_recent_steps: toml.keep_recent_steps.unwrap_or(defaults.keep_recent_steps),
+            min_output_bytes: toml.min_output_bytes.unwrap_or(defaults.min_output_bytes),
+            expected_remaining_turns: toml
+                .expected_remaining_turns
+                .unwrap_or(defaults.expected_remaining_turns),
+            max_break_even_turns: toml
+                .max_break_even_turns
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(defaults.max_break_even_turns),
+            default_cache_read_discount,
+            default_cache_write_multiplier,
+            spool_outputs: toml.spool_outputs.unwrap_or(defaults.spool_outputs),
+        }
+    }
+}
+
 /// Default settings that apply to all apps.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]

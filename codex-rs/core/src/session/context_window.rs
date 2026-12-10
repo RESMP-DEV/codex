@@ -65,7 +65,9 @@ async fn context_window_token_status_with_config(
         match config.model_auto_compact_token_limit_scope {
             AutoCompactTokenLimitScope::Total => (
                 active_context_tokens,
-                model_info.auto_compact_token_limit(),
+                config
+                    .model_auto_compact_token_limit
+                    .or_else(|| model_info.auto_compact_token_limit()),
                 None,
             ),
             AutoCompactTokenLimitScope::BodyAfterPrefix => {
@@ -129,5 +131,76 @@ async fn context_window_token_status_with_config(
         full_context_window_limit_reached,
         token_limit_reached,
         turn_end_compaction_threshold_reached,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::tests::make_session_and_context;
+    use crate::session::tests::update_turn_settings_for_test;
+    use codex_protocol::protocol::TokenUsage;
+    use pretty_assertions::assert_eq;
+
+    #[tokio::test]
+    async fn total_scope_honors_explicit_config_limit_over_model_default() {
+        let (sess, mut turn) = make_session_and_context().await;
+        let mut config = (*turn.config).clone();
+        config.model_auto_compact_token_limit = Some(50_000);
+        config.model_auto_compact_token_limit_scope = AutoCompactTokenLimitScope::Total;
+        turn.config = std::sync::Arc::new(config);
+        update_turn_settings_for_test(&mut turn, |settings| {
+            let model_info = std::sync::Arc::make_mut(&mut settings.model_info);
+            model_info.context_window = Some(200_000);
+            model_info.auto_compact_token_limit = Some(150_000);
+        });
+        sess.update_token_usage_info(
+            &turn,
+            TokenUsage {
+                input_tokens: 60_000,
+                total_tokens: 60_000,
+                ..Default::default()
+            }
+            .into(),
+            /*includes_reasoning*/ false,
+        )
+        .await
+        .expect("record usage");
+
+        let status = context_window_token_status(&sess, &turn).await;
+        assert_eq!(status.auto_compact_scope_limit, Some(50_000));
+        assert_eq!(status.auto_compact_scope_tokens, 60_000);
+        assert!(status.token_limit_reached);
+    }
+
+    #[tokio::test]
+    async fn total_scope_falls_back_to_model_limit_when_config_unset() {
+        let (sess, mut turn) = make_session_and_context().await;
+        let mut config = (*turn.config).clone();
+        config.model_auto_compact_token_limit = None;
+        config.model_auto_compact_token_limit_scope = AutoCompactTokenLimitScope::Total;
+        turn.config = std::sync::Arc::new(config);
+        update_turn_settings_for_test(&mut turn, |settings| {
+            let model_info = std::sync::Arc::make_mut(&mut settings.model_info);
+            model_info.context_window = Some(200_000);
+            model_info.auto_compact_token_limit = Some(150_000);
+        });
+        sess.update_token_usage_info(
+            &turn,
+            TokenUsage {
+                input_tokens: 60_000,
+                total_tokens: 60_000,
+                ..Default::default()
+            }
+            .into(),
+            /*includes_reasoning*/ false,
+        )
+        .await
+        .expect("record usage");
+
+        let status = context_window_token_status(&sess, &turn).await;
+        assert_eq!(status.auto_compact_scope_limit, Some(150_000));
+        assert_eq!(status.auto_compact_scope_tokens, 60_000);
+        assert!(!status.token_limit_reached);
     }
 }

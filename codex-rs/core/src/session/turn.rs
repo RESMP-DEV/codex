@@ -762,21 +762,6 @@ pub(crate) async fn run_turn(
                 let needs_follow_up = model_needs_follow_up || has_pending_input;
                 let token_limit_reached = token_status.token_limit_reached;
 
-                super::async_compaction::maybe_start(
-                    &sess,
-                    &step_context,
-                    &world_state,
-                    if needs_follow_up {
-                        CompactionPhase::MidTurn
-                    } else {
-                        CompactionPhase::PostTurn
-                    },
-                    &cancellation_token,
-                    &token_status,
-                    client_session.turn_state_with_auth_owner(),
-                )
-                .await;
-
                 trace!(
                     turn_id = %turn_context.sub_id,
                     total_usage_tokens = token_status.active_context_tokens,
@@ -818,12 +803,90 @@ pub(crate) async fn run_turn(
                 let reset_requested = auto_compaction_enabled
                     && (needs_follow_up || worker_self_stop)
                     && sess.take_new_context_window_request().await;
+                let mut local_epoch_compacted = false;
+                if auto_compaction_enabled
+                    && needs_follow_up
+                    && !reset_requested
+                    && turn_context.config.local_epoch_compaction.enabled
+                {
+                    let history = sess.clone_history().await;
+                    let economics = sess.last_cache_economics().await;
+                    let breakdown = crate::compact_local_epoch::analyze_absorbed_tokens(
+                        history.annotated_items(),
+                        &turn_context.config.local_epoch_compaction,
+                    );
+                    if let Some(decision) =
+                        crate::compact_local_epoch::evaluate_local_epoch_compaction(
+                            &breakdown,
+                            economics.as_ref(),
+                            &turn_context.config.local_epoch_compaction,
+                        )
+                    {
+                        let local_world_state = Arc::new(
+                            sess.build_world_state_for_step(&step_context, /*new_window*/ true)
+                                .await?,
+                        );
+                        match crate::compact_local_epoch::run_local_epoch_compact_task(
+                            Arc::clone(&sess),
+                            Arc::clone(&step_context),
+                            local_world_state,
+                            codex_analytics::CompactionTrigger::Auto,
+                            &decision,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                local_epoch_compacted = true;
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                if crate::tasks::ends_turn_as_interrupted(&err) {
+                                    return Err(err);
+                                }
+                                let error = err.to_codex_protocol_error();
+                                sess.emit_turn_error_lifecycle(
+                                    turn_context.as_ref(),
+                                    error.clone(),
+                                    err.details(),
+                                )
+                                .await;
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+                let token_status = if local_epoch_compacted {
+                    super::context_window::context_window_token_status(
+                        sess.as_ref(),
+                        turn_context.as_ref(),
+                    )
+                    .await
+                } else {
+                    token_status
+                };
                 let should_roll_over = reset_requested
                     || (auto_compaction_enabled
                         && needs_follow_up
-                        && (token_limit_reached || candidate.is_some()));
+                        && (token_status.token_limit_reached
+                            || (!local_epoch_compacted && candidate.is_some())));
+                if !local_epoch_compacted && !should_roll_over {
+                    super::async_compaction::maybe_start(
+                        &sess,
+                        &step_context,
+                        &world_state,
+                        if needs_follow_up {
+                            CompactionPhase::MidTurn
+                        } else {
+                            CompactionPhase::PostTurn
+                        },
+                        &cancellation_token,
+                        &token_status,
+                        client_session.turn_state_with_auth_owner(),
+                    )
+                    .await;
+                }
                 if auto_compaction_enabled {
-                    let allow_auto_compact_fallback = !should_roll_over && !token_limit_reached;
+                    let allow_auto_compact_fallback = !should_roll_over && !token_status.token_limit_reached;
                     super::token_budget::maybe_record(
                         sess.as_ref(),
                         turn_context.as_ref(),
@@ -834,17 +897,21 @@ pub(crate) async fn run_turn(
                 }
 
                 // as long as compaction works well in getting us way below the token limit, we shouldn't worry about being in an infinite loop.
-                if should_roll_over {
-                    let compacted = run_auto_compact(
-                        &sess,
-                        Arc::clone(&step_context),
-                        Arc::clone(&step_context),
-                        &mut client_session,
-                        CompactionReason::ContextLimit,
-                        CompactionPhase::MidTurn,
-                        candidate,
-                    )
-                    .await;
+                if should_roll_over || local_epoch_compacted {
+                    let compacted = if should_roll_over {
+                        run_auto_compact(
+                            &sess,
+                            Arc::clone(&step_context),
+                            Arc::clone(&step_context),
+                            &mut client_session,
+                            CompactionReason::ContextLimit,
+                            CompactionPhase::MidTurn,
+                            candidate,
+                        )
+                        .await
+                    } else {
+                        Ok(true)
+                    };
                     match compacted {
                         Ok(true) if needs_follow_up => {
                             if run_pending_session_start_hooks(
@@ -1847,12 +1914,42 @@ async fn run_pre_sampling_compact(
 ) -> CodexResult<()> {
     maybe_run_previous_model_inline_compact(sess, turn_context, client_session, cancellation_token)
         .await?;
+    let mut local_epoch_compacted = false;
+    if turn_context.config.local_epoch_compaction.enabled {
+        let history = sess.clone_history().await;
+        let economics = sess.last_cache_economics().await;
+        let breakdown = crate::compact_local_epoch::analyze_absorbed_tokens(
+            history.annotated_items(),
+            &turn_context.config.local_epoch_compaction,
+        );
+        if let Some(decision) = crate::compact_local_epoch::evaluate_local_epoch_compaction(
+            &breakdown,
+            economics.as_ref(),
+            &turn_context.config.local_epoch_compaction,
+        ) {
+            let step_context = sess
+                .capture_step_context(Arc::clone(turn_context), cancellation_token)
+                .await?;
+            let world_state = Arc::new(
+                sess.build_world_state_for_step(&step_context, /*new_window*/ true)
+                    .await?,
+            );
+            local_epoch_compacted = crate::compact_local_epoch::run_local_epoch_compact_task(
+                Arc::clone(sess),
+                step_context,
+                world_state,
+                codex_analytics::CompactionTrigger::Auto,
+                &decision,
+            )
+            .await?;
+        }
+    }
     let token_status =
         super::context_window::context_window_token_status(sess.as_ref(), turn_context.as_ref())
             .await;
     let candidate = super::async_compaction::take_ready(sess, turn_context).await;
     // Compact if the configured auto-compaction budget or usable context window is exhausted.
-    if token_status.token_limit_reached || candidate.is_some() {
+    if token_status.token_limit_reached || (!local_epoch_compacted && candidate.is_some()) {
         // Pre-turn compaction runs before run_turn creates the normal sampling step.
         let step_context = sess
             .capture_step_context(Arc::clone(turn_context), cancellation_token)
@@ -3950,6 +4047,9 @@ async fn try_run_sampling_request(
                     .models_manager
                     .refresh_if_new_etag(etag, turn_context.config.http_client_factory())
                     .await;
+            }
+            ResponseEvent::CacheEconomics(snapshot) => {
+                sess.set_last_cache_economics(snapshot).await;
             }
             ResponseEvent::Completed {
                 response_id,

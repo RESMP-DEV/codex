@@ -3036,6 +3036,60 @@
     "LegacyAppPathString": {
       "type": "string"
     },
+    "LocalEpochCompactionToml": {
+      "additionalProperties": false,
+      "description": "Configuration for `[local_epoch_compaction]` in `config.toml`.",
+      "properties": {
+        "default_cache_read_discount": {
+          "description": "Fallback cache read discount `alpha` when no live `x-ccr-cache-economics` header is present.",
+          "format": "double",
+          "type": "number"
+        },
+        "default_cache_write_multiplier": {
+          "description": "Fallback cache write multiplier `beta` when no live `x-ccr-cache-economics` header is present.",
+          "format": "double",
+          "type": "number"
+        },
+        "enabled": {
+          "description": "Enable zero-LLM local epoch compaction before falling back to LLM compaction. Defaults to `false`.",
+          "type": "boolean"
+        },
+        "expected_remaining_turns": {
+          "description": "Expected remaining turns in the session used for break-even gating.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "keep_recent_steps": {
+          "description": "Number of newest assistant/tool steps retained verbatim.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_break_even_turns": {
+          "description": "Maximum allowable break-even turns `k*` to trigger compaction.",
+          "format": "double",
+          "type": "number"
+        },
+        "min_evictable_tokens": {
+          "description": "Minimum evictable token mass required before local epoch compaction triggers.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "min_output_bytes": {
+          "description": "Minimum raw output byte size required before a compressible tool output is evicted.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "spool_outputs": {
+          "description": "Whether evicted tool outputs are spooled to disk for lossless inspection. Defaults to `true`.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "MarketplaceConfig": {
       "additionalProperties": false,
       "properties": {
@@ -9336,6 +9390,14 @@
     "instructions": {
       "description": "System instructions.",
       "type": "string"
+    },
+    "local_epoch_compaction": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/LocalEpochCompactionToml"
+        }
+      ],
+      "description": "Zero-LLM local epoch compaction settings."
     },
     "log_dir": {
       "allOf": [

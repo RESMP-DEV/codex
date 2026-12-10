@@ -1,5 +1,6 @@
 pub(crate) mod api_bridge;
 pub(crate) mod auth;
+mod cache_economics;
 pub(crate) mod common;
 pub(crate) mod endpoint;
 mod engine_timing;
@@ -29,6 +30,9 @@ pub use codex_client::ReqwestTransport;
 pub use codex_client::TransportError;
 
 pub use crate::api_bridge::map_api_error;
+pub use crate::cache_economics::CacheEconomicsSnapshot;
+pub use crate::cache_economics::X_CCR_CACHE_ECONOMICS_HEADER;
+pub use crate::cache_economics::parse_cache_economics_header;
 pub use crate::auth::AgentIdentityTelemetry;
 pub use crate::auth::AuthError;
 pub use crate::auth::AuthHeaderTelemetry;

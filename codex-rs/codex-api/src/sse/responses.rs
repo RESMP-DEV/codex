@@ -59,6 +59,8 @@ pub fn spawn_response_stream(
         .headers
         .get(X_REASONING_INCLUDED_HEADER)
         .is_some();
+    let cache_economics =
+        crate::cache_economics::parse_cache_economics_header(&stream_response.headers);
     let upstream_request_id = CodexHeaderMap::from_http(&stream_response.headers)
         .preferred_request_id()
         .map(str::to_string);
@@ -86,6 +88,11 @@ pub fn spawn_response_stream(
         if reasoning_included {
             let _ = tx_event
                 .send(Ok(ResponseEvent::ServerReasoningIncluded(true)))
+                .await;
+        }
+        if let Some(snapshot) = cache_economics {
+            let _ = tx_event
+                .send(Ok(ResponseEvent::CacheEconomics(snapshot)))
                 .await;
         }
         process_sse_with_treatment(
@@ -2184,4 +2191,41 @@ mod tests {
     }
 
     const CYBER_RESTRICTED_MODEL_FOR_TESTS: &str = "gpt-5.3-codex";
+
+    #[tokio::test]
+    async fn spawn_response_stream_emits_cache_economics_event() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::cache_economics::X_CCR_CACHE_ECONOMICS_HEADER,
+            HeaderValue::from_static(
+                r#"{"tier":"zai,glm-5.4","provider":"zai","alpha":0.1,"beta":1.0,"effort_in_cache_key":true,"effective_max_prompt_tokens":135000}"#,
+            ),
+        );
+        let body = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n";
+        let bytes = Box::pin(stream::iter(vec![Ok::<Bytes, TransportError>(
+            Bytes::from_static(body),
+        )]));
+        let stream_response = StreamResponse {
+            status: StatusCode::OK,
+            headers,
+            bytes,
+        };
+        let mut resp_stream =
+            spawn_response_stream(stream_response, Duration::from_secs(5), None, None);
+        let mut events = Vec::new();
+        while let Some(ev) = resp_stream.next().await {
+            events.push(ev.expect("stream event"));
+        }
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                ResponseEvent::CacheEconomics(snapshot)
+                    if snapshot.alpha == 0.1
+                        && snapshot.beta == 1.0
+                        && snapshot.effort_in_cache_key
+                        && snapshot.effective_max_prompt_tokens == Some(135_000)
+            )),
+            "expected CacheEconomics event, got {events:?}"
+        );
+    }
 }

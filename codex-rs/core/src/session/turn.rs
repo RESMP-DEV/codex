@@ -823,8 +823,11 @@ pub(crate) async fn run_turn(
                         )
                     {
                         let local_world_state = Arc::new(
-                            sess.build_world_state_for_step(&step_context, /*new_window*/ true)
-                                .await?,
+                            sess.build_world_state_for_step(
+                                &step_context,
+                                /*new_window*/ true,
+                            )
+                            .await?,
                         );
                         match crate::compact_local_epoch::run_local_epoch_compact_task(
                             Arc::clone(&sess),
@@ -886,7 +889,8 @@ pub(crate) async fn run_turn(
                     .await;
                 }
                 if auto_compaction_enabled {
-                    let allow_auto_compact_fallback = !should_roll_over && !token_status.token_limit_reached;
+                    let allow_auto_compact_fallback =
+                        !should_roll_over && !token_status.token_limit_reached;
                     super::token_budget::maybe_record(
                         sess.as_ref(),
                         turn_context.as_ref(),

@@ -313,6 +313,8 @@ mod thread_goal_actions;
 mod thread_links;
 mod thread_open;
 use thread_open::ThreadOpenState;
+mod thread_rename;
+use thread_rename::RenameOrigin;
 mod thread_routing;
 mod thread_session_state;
 mod thread_settings;
@@ -348,6 +350,7 @@ use self::side::SideThreadState;
 use self::startup_prompts::*;
 pub(crate) use self::thread_events::ThreadInterruptFailure;
 use self::thread_events::*;
+use self::thread_views::ParkedView;
 use self::thread_views::ThreadView;
 use self::thread_views::ThreadViews;
 

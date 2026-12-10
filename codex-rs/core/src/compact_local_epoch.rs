@@ -567,8 +567,8 @@ pub(crate) fn analyze_absorbed_tokens(
                         if is_superseded_message_part(part, idx, latest_agents_md_idx)
                             && let ContentItem::InputText { text } = part
                         {
-                            dropped_tokens = dropped_tokens
-                                .saturating_add(approx_tokens_usize(text.len()));
+                            dropped_tokens =
+                                dropped_tokens.saturating_add(approx_tokens_usize(text.len()));
                         }
                     }
                     let dropped = dropped_tokens.min(tokens);
@@ -628,7 +628,8 @@ pub(crate) fn evaluate_local_epoch_compaction(
     let total = total_tokens as f64;
     let retained = retained_tokens as f64;
     let rho = retained / total_tokens.max(1) as f64;
-    let k_star = ((beta - alpha) * rho) / (alpha.clamp(MIN_ALPHA, 1.0) * (1.0 - rho).max(MIN_ALPHA));
+    let k_star =
+        ((beta - alpha) * rho) / (alpha.clamp(MIN_ALPHA, 1.0) * (1.0 - rho).max(MIN_ALPHA));
 
     let triggers = (beta * retained <= alpha * total)
         || (k_star <= cfg.max_break_even_turns + 1e-9
@@ -1601,7 +1602,10 @@ mod tests {
             ..Default::default()
         };
         let tmp = TempDir::new().expect("temp dir");
-        let patch_text = format!("Success. Updated the following files:\n{}", "+line\n".repeat(200));
+        let patch_text = format!(
+            "Success. Updated the following files:\n{}",
+            "+line\n".repeat(200)
+        );
         let plan_text = format!("Plan updated:\n{}", "step\n".repeat(200));
         let small_diff = format!("diff --git a/foo.rs b/foo.rs\n{}", "+a\n".repeat(100));
         let tiny_out = "ok\n".repeat(20);
@@ -1738,8 +1742,10 @@ mod tests {
             keep_recent_steps: 1,
             ..Default::default()
         };
-        let agents_md_1 = user_msg("# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nv1\n</INSTRUCTIONS>");
-        let agents_md_2 = user_msg("# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nv2\n</INSTRUCTIONS>");
+        let agents_md_1 =
+            user_msg("# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nv1\n</INSTRUCTIONS>");
+        let agents_md_2 =
+            user_msg("# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nv2\n</INSTRUCTIONS>");
         let items = vec![
             agents_md_1,
             user_msg("Do the task"),
@@ -1872,8 +1878,10 @@ mod tests {
         let tokens_before = sess.get_total_token_usage().await;
 
         let history = sess.clone_history().await;
-        let breakdown =
-            analyze_absorbed_tokens(history.annotated_items(), &turn.config.local_epoch_compaction);
+        let breakdown = analyze_absorbed_tokens(
+            history.annotated_items(),
+            &turn.config.local_epoch_compaction,
+        );
         let decision = evaluate_local_epoch_compaction(
             &breakdown,
             Some(&econ),
@@ -1962,10 +1970,8 @@ spool_outputs = false
 "#,
         )
         .expect("parse local_epoch_compaction");
-        let resolved: LocalEpochCompactionConfig = parsed
-            .local_epoch_compaction
-            .expect("table present")
-            .into();
+        let resolved: LocalEpochCompactionConfig =
+            parsed.local_epoch_compaction.expect("table present").into();
         assert!(resolved.enabled);
         assert_eq!(resolved.min_evictable_tokens, 120_000);
         assert_eq!(resolved.keep_recent_steps, 4);
@@ -1985,10 +1991,10 @@ spool_outputs = false
             &"compiling module alpha...\n".repeat(769),
         ] {
             assert_eq!(
-            count_lines_fast(sample),
-            sample.lines().count(),
-            "sample={sample:?}"
-        );
+                count_lines_fast(sample),
+                sample.lines().count(),
+                "sample={sample:?}"
+            );
         }
     }
 
@@ -2374,8 +2380,10 @@ spool_outputs = false
         sess.replace_history(initial_items, None).await;
 
         let history = sess.clone_history().await;
-        let breakdown =
-            analyze_absorbed_tokens(history.annotated_items(), &turn.config.local_epoch_compaction);
+        let breakdown = analyze_absorbed_tokens(
+            history.annotated_items(),
+            &turn.config.local_epoch_compaction,
+        );
         let decision = evaluate_local_epoch_compaction(
             &breakdown,
             Some(&econ),

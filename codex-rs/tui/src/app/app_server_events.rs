@@ -174,8 +174,11 @@ impl App {
         app_server_client: &AppServerSession,
         event: AppServerEvent,
     ) {
-        self.observe_parked_root_event(app_server_client.backend_id(), &event)
-            .await;
+        let owner = app_server_client.backend_id();
+        if self.observe_rename(owner, &event).await {
+            return;
+        }
+        self.observe_parked_root_event(owner, &event).await;
         match event {
             AppServerEvent::CloudInventoryChanged(lifecycle) => {
                 self.invalidate_cloud_inventory(app_server_client, lifecycle.as_deref());
@@ -473,6 +476,17 @@ impl App {
             }
         }
 
+        let target = server_notification_thread_target(&notification);
+        // Capture delivery before discovery can promote the parked subscription.
+        let delivered = if let ServerNotificationThreadTarget::Thread(id) = target {
+            let key = app_server_client.backend_id().thread(id);
+            self.threads
+                .parked_stores
+                .get(&key)
+                .is_some_and(|parked| self.thread_views.owns_parked_view(key, &parked.store))
+        } else {
+            false
+        };
         self.observe_sidebar_agent_event(&notification);
         if let ServerNotification::ThreadStatusChanged(status) = &notification {
             let _ = self.dynamic_tool_status_updates.send(status.clone());
@@ -488,7 +502,6 @@ impl App {
             return;
         }
         // Hidden helper threads must not enter visible thread routing or overview refreshes.
-        let target = server_notification_thread_target(&notification);
         if let ServerNotificationThreadTarget::Thread(thread_id) = target
             && let Some((_, sender)) = self.threads.temporary_structured_requests.get(&thread_id)
         {
@@ -789,6 +802,9 @@ impl App {
                     && !self.pending_startup_thread_start
                     && !background_voice
                 {
+                    return;
+                }
+                if delivered {
                     return;
                 }
                 let untracked_thread =

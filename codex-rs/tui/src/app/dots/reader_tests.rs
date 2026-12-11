@@ -929,14 +929,30 @@ fn dot_header_sanitizes_display_and_copy_text() {
     );
 }
 #[tokio::test]
-async fn dot_reconnect_targets_parked_coding_thread() {
-    let mut app = make_test_app().await;
+async fn dot_reconnect_targets_parked_coding_thread() -> Result<()> {
+    let (mut app, mut events, _) = crate::app::tests::make_test_app_with_channels().await;
     let coding_thread = ThreadId::new();
     app.chat_widget.dot_room = Some("room".into());
     assert_eq!(app.reconnect_thread_id(), None);
+    app.app_server_target = AppServerTarget::LocalDaemon {
+        allow_embedded_fallback: true,
+        endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
+    };
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    app.begin_reconnect();
+    app.reconnect_failed();
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Enter.into()))
+        .await?;
+    while let Ok(event) = events.try_recv() {
+        app.handle_event(&mut tui, &mut server, event).await?;
+    }
+    assert!(app.is_offline() && !app.reconnect.failed);
+
     app.threads.dots.origin = Some(coding_thread);
     assert_eq!(app.reconnect_thread_id(), Some(coding_thread));
     assert_eq!(app.current_displayed_thread_id(), None);
+    Ok(())
 }
 
 #[tokio::test]
@@ -3276,8 +3292,12 @@ async fn reconnect_retains_the_publication_identity_of_a_replaced_image() -> Res
             .await;
     }
     app.config.chatgpt_base_url = http.uri();
-    seed_dot_login(&app);
-    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let token = seed_dot_login(&app);
+    let (mut server, rpc) = connect_with_stable_fixture_login(
+        token,
+        crate::app_server_session::ThreadParamsMode::Embedded,
+    )
+    .await?;
     let client = Client::connect(&app.config, &server.request_handle())
         .await
         .expect("connect with fixture login");
@@ -3444,5 +3464,6 @@ async fn reconnect_retains_the_publication_identity_of_a_replaced_image() -> Res
         [255, 0, 0]
     );
     server.shutdown().await?;
+    tokio::time::timeout(Duration::from_secs(10), rpc).await???;
     Ok(())
 }

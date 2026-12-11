@@ -367,6 +367,15 @@ struct ResolvedFileSystemEntry {
     optional_read: bool,
 }
 
+impl ResolvedFileSystemEntry {
+    fn matches_write_access(&self, matching: &LocalFileSystemPolicyMatcher<'_>) -> bool {
+        self.access.can_write()
+            == matching
+                .can_write_path(&PathUri::from_abs_path(&self.path))
+                .unwrap_or(false)
+    }
+}
+
 struct PreparedFileSystemEntry<'a> {
     entry: &'a ResolvedFileSystemEntry,
     effective_path: AbsolutePathBuf,
@@ -1675,6 +1684,28 @@ impl FileSystemSandboxPolicy {
                 .any(|(path, access)| access.can_write() && self.can_write_path(&path, context))
     }
 
+    /// Return local writable paths for display, without resolving metadata carveouts.
+    /// Launchers must still resolve and protect metadata targets before execution.
+    pub fn configured_writable_roots_with_cwd(&self, cwd: &Path) -> Vec<AbsolutePathBuf> {
+        if self.has_full_disk_write_access() {
+            return Vec::new();
+        }
+        let Some(context) = LocalPolicyContext::new(cwd) else {
+            return Vec::new();
+        };
+        let Ok(matching) = self.prepare_local_matching(&context.as_context()) else {
+            return Vec::new();
+        };
+        dedup_absolute_paths(
+            self.resolved_entries_with_cwd(cwd)
+                .into_iter()
+                .filter(|entry| entry.access.can_write() && entry.matches_write_access(&matching))
+                .map(|entry| entry.path)
+                .collect(),
+            /*normalize_effective_paths*/ true,
+        )
+    }
+
     /// Returns writable roots without following attacker-mutable path components.
     ///
     /// Trusted top-level aliases such as `/tmp -> /private/tmp` are still
@@ -1740,16 +1771,22 @@ impl FileSystemSandboxPolicy {
                 resolution,
                 RootResolution::Compatibility(FileSystemPolicyProjection::Native)
             );
+        let scratch = resolution.scratch();
+        let defaults = scratch
+            .iter()
+            .map(|path| ResolvedFileSystemEntry {
+                path: path.clone(),
+                access: FileSystemAccessMode::Write,
+                ambient_temp_root: true,
+                optional_read: false,
+            })
+            .collect::<Vec<_>>();
         // Resolve precedence and filesystem aliases once per entry, rather than repeating
         // that work for every writable root while collecting its read-only carveouts.
         let mut prepared_entries: Vec<PreparedFileSystemEntry<'_>> = resolved_entries
             .iter()
-            .filter(|entry| {
-                entry.access.can_write()
-                    == matching
-                        .can_write_path(&PathUri::from_abs_path(&entry.path))
-                        .unwrap_or(false)
-            })
+            .filter(|entry| entry.matches_write_access(matching))
+            .chain(&defaults)
             .map(|entry| PreparedFileSystemEntry {
                 entry,
                 effective_path: projection.resolve_writable_path(entry.path.clone()),
@@ -2040,6 +2077,50 @@ impl FileSystemSandboxPolicy {
                 is_source,
                 inherited.chain(boundaries.cloned()),
             )?;
+            if !scratch.is_empty()
+                || cfg!(target_os = "macos") && roots.iter().any(|r| !is_source(&r.root))
+            {
+                // Broader defaults must respect configured restrictions and project metadata.
+                // Never copy a shared directory's own exclusions into the other default.
+                let mut exclusions = prepared_entries
+                    .iter()
+                    // As in unreadable_roots, a default root denial allows narrower grants.
+                    .filter(|entry| match entry.entry.access {
+                        FileSystemAccessMode::Write => false,
+                        FileSystemAccessMode::Read => true,
+                        FileSystemAccessMode::Deny => entry.entry.path.parent().is_some(),
+                    })
+                    .map(|entry| entry.entry.path.clone())
+                    .collect::<Vec<_>>();
+                let mut metadata = Vec::new();
+                for root in roots.iter().filter(|root| is_source(&root.root)) {
+                    exclusions.extend(root.read_only_subpaths.iter().cloned());
+                    metadata.extend(
+                        root.protected_metadata_names
+                            .iter()
+                            .map(|name| root.root.join(name)),
+                    );
+                }
+                for root in roots
+                    .iter_mut()
+                    .filter(|root| scratch.contains(&root.root) || !is_source(&root.root))
+                {
+                    if scratch.contains(&root.root)
+                        && !is_source(&root.root)
+                        && !matching.can_write_path(&PathUri::from_abs_path(&root.root))?
+                    {
+                        root.read_only_subpaths.extend(exclusions.iter().cloned());
+                    }
+                    // Seatbelt unions writable grants. A broad, explicit scratch root
+                    // must not reopen a nested project's protected names.
+                    root.read_only_subpaths.extend(
+                        metadata
+                            .iter()
+                            .filter(|path| path.starts_with(&root.root))
+                            .cloned(),
+                    );
+                }
+            }
         }
         Ok(roots)
     }

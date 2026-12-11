@@ -3,6 +3,7 @@
 //! This module contains the exhaustive `AppEvent` dispatcher and exit-mode handling. Large domain
 //! actions are delegated to focused app submodules so the central match remains the routing layer.
 
+use super::model_defaults::ModelSelectionScope;
 use super::rate_limit_refresh::RateLimitReadStatus;
 use super::rate_limit_refresh::RateLimitRefreshOutcome;
 use super::session_lifecycle::FreshSessionStart;
@@ -123,7 +124,9 @@ impl App {
         if self.reconnect.offline
             && !matches!(
                 &event,
-                AppEvent::OpenDaemonMenu
+                AppEvent::RetryReconnect
+                    | AppEvent::ExitFromReconnect
+                    | AppEvent::OpenDaemonMenu
                     | AppEvent::OpenWarnings
                     | AppEvent::StatusLineSetup { .. }
                     | AppEvent::OpenStatuslinePicker(_)
@@ -313,6 +316,16 @@ impl App {
             AppEvent::ThreadViewEvent { .. } | AppEvent::BackendCompletion { .. } => {}
             AppEvent::ThreadInterruptFailed(failure) => {
                 self.report_interrupt_failure(failure);
+            }
+            AppEvent::RetryReconnect => {
+                if self.can_retry_reconnect() {
+                    self.retry_reconnect();
+                }
+            }
+            AppEvent::ExitFromReconnect => {
+                if self.can_retry_reconnect() {
+                    self.confirm_reconnect_exit();
+                }
             }
             AppEvent::OpenDaemonMenu => {
                 let policy_error = if self.daemon_cli_executable.is_some()
@@ -1231,6 +1244,11 @@ impl App {
                 {
                     self.refresh_sidebar_files(app_server, id).await;
                     tui.frame_requester().schedule_frame();
+                }
+            }
+            AppEvent::FocusParentAfterAgentReplay { parent, agent } => {
+                if self.pending_thread_switch_resets == 0 && self.displayed_docked_agent() == Some((parent, agent)) {
+                    self.select_agent_thread(tui, app_server, parent).await?;
                 }
             }
             AppEvent::SidePanePressAfterReplay { peer, thread_id, area, mut press, draft_cursor } => {
@@ -2600,6 +2618,7 @@ impl App {
                         model,
                         effort,
                         /*service_tier*/ None,
+                        ModelSelectionScope::CloudDefault,
                     )
                     .await;
                 } else {
@@ -2836,6 +2855,7 @@ impl App {
                         model,
                         Some(effort),
                         /*service_tier*/ None,
+                        ModelSelectionScope::CloudDefault,
                     )
                     .await;
                     if let Some(model) = sparkle_model.as_ref() {
@@ -2896,8 +2916,14 @@ impl App {
             }
             AppEvent::OpenPlanReasoningScopePrompt { model, effort } => {
                 if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud {
-                    self.select_session_model(app_server, model, effort, /*service_tier*/ None)
-                        .await;
+                    self.select_session_model(
+                        app_server,
+                        model,
+                        effort,
+                        /*service_tier*/ None,
+                        ModelSelectionScope::CloudDefault,
+                    )
+                    .await;
                 } else {
                     self.chat_widget
                         .open_plan_reasoning_scope_prompt(model, effort);
@@ -3129,7 +3155,14 @@ impl App {
             }
             AppEvent::SelectSessionModel { model, effort, service_tier } => {
                 self.request_follow_transcript();
-                self.select_session_model(app_server, model, effort, service_tier).await;
+                self.select_session_model(
+                    app_server,
+                    model,
+                    effort,
+                    service_tier,
+                    ModelSelectionScope::Session,
+                )
+                .await;
             }
             AppEvent::OpenQuickDialEditor { target, dial } => {
                 self.chat_widget.open_quick_dial_editor(target, dial);
@@ -3765,7 +3798,7 @@ impl App {
                 )
                     && self.sidebar_agent_link_root(tui, link.source) == Some(primary_thread_id)
                 {
-                    self.open_sidebar_agent(tui, app_server, link.agent).await?;
+                    self.follow_sidebar_link(tui, app_server, sidebar_visibility::Link::Agent(link.agent)).await?;
                 }
             }
             AppEvent::SelectAgentThread(thread_id) => {
@@ -3846,7 +3879,7 @@ impl App {
                     && let Some(root) = self.sidebar_agent_link_root(tui, source)
                 {
                     if self.is_confirmed_sidebar_agent(root, agent) {
-                        self.open_sidebar_agent(tui, app_server, agent).await?;
+                        self.follow_sidebar_link(tui, app_server, sidebar_visibility::Link::Agent(agent)).await?;
                     } else if self.threads.agent_navigation.picker_refresh.as_ref().is_some_and(|refresh| refresh.root == root) {
                         // Resume can paint a link before its owning thread list returns.
                         self.sidebar_mut().agents.pending_link = Some(sidebar_subagents::PendingLink { backend, source, agent });

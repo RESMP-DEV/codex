@@ -200,7 +200,7 @@ impl App {
         cached: &ThreadSessionState,
     ) {
         if self.current_displayed_thread_id() != Some(session.thread_id)
-            && self.primary_thread_id != Some(session.thread_id)
+            && self.root_thread_id() != Some(session.thread_id)
         {
             return;
         }
@@ -626,8 +626,8 @@ impl App {
                 self.pending_managed_worktree_creation = false;
             }
         }
-        self.threads.agent_navigation.picker_refresh = None;
-        self.last_subagent_backfill_attempt = None;
+        self.agents_mut().picker_refresh = None;
+        self.agents_mut().backfilled = false;
         self.rate_limit_refresh_state.invalidate_recovery();
         session.inherit_task_tool_capabilities(app_server);
         *app_server = session;
@@ -695,7 +695,7 @@ impl App {
             }
             self.runtime_permission_profile_override = None;
         }
-        self.pending_primary_events.clear();
+        self.thread_views.current_mut().startup_events.clear();
         self.reconnect.startup_cloud_losses.clear();
         self.pending_plugin_enabled_writes.clear();
         self.pending_hook_enabled_writes.clear();
@@ -793,20 +793,19 @@ impl App {
                 .iter()
                 .any(|turn| turn.status == TurnStatus::InProgress)
             {
-                self.threads.agent_navigation.mark_running(id);
+                self.agents_mut().mark_running(id);
             } else {
-                self.threads.agent_navigation.mark_stopped(id);
+                self.agents_mut().mark_stopped(id);
             }
-            if self.primary_thread_id == Some(id) {
+            if self.root_thread_id() == Some(id) {
                 self.restore_sidebar_agent_outcomes(
                     id,
                     &started.turns,
                     super::sidebar_subagents::OutcomeReplay::Reconnect,
                 );
-                self.primary_session_configured = Some(started.session.clone());
             }
             if started.blocks_direct_input {
-                self.threads.agent_navigation.mark_parent_owned(id);
+                self.agents_mut().mark_parent_owned(id);
             }
             let mut channel = ThreadEventChannel::new(THREAD_EVENT_CHANNEL_CAPACITY);
             channel.backend_id = Some(app_server.backend_id());
@@ -836,7 +835,7 @@ impl App {
             }
             self.config = self.chat_widget.config_ref().clone();
             if self.thread_unavailable(id) && !self.chat_widget.is_read_only_view() {
-                self.threads.agent_navigation.mark_stopped(id);
+                self.agents_mut().mark_stopped(id);
                 self.chat_widget.pause_unavailable_thread();
                 self.chat_widget.add_info_message("This conversation is unavailable. Its cached transcript and draft remain here; input is paused. Open the agent picker or return to the parent to continue.".into(), /*hint*/ None);
             } else {
@@ -844,8 +843,7 @@ impl App {
             }
         } else {
             self.thread_views.detach();
-            self.primary_thread_id = None;
-            self.primary_session_configured = None;
+            self.task_root = None;
             self.park_dot();
             let init = self.chatwidget_init_for_forked_or_resumed_thread(
                 tui,

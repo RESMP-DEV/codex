@@ -55,6 +55,10 @@ impl CloudPluginCatalog {
             .ok())
     }
 
+    pub(crate) fn supports_recovery(&self) -> bool {
+        self.login.supports_recovery()
+    }
+
     /// Preview clients remain bound to their original token even when the independent
     /// plugin catalog can use refreshed credentials for the same account.
     pub(crate) async fn bound_login_is_current(&self) -> bool {
@@ -66,6 +70,25 @@ impl CloudPluginCatalog {
                 .is_ok_and(|token| token == self.login.token)
         });
         current && self.login.permit.check().is_ok()
+    }
+
+    pub(super) async fn builtin_skill_files(&self, uris: &[String]) -> Result<Vec<String>> {
+        let changed = |_| {
+            super::PreflightRejection(
+                "Reopen Cloud to load skills with your current ChatGPT sign-in.",
+            )
+        };
+        let catalog = self.catalog.as_ref().ok_or(super::PreflightRejection(
+            "Could not load your ChatGPT account skills.",
+        ))?;
+        let auth = self.current_auth().await.map_err(changed)?;
+        let files = catalog.builtin_skill_files(&auth, uris).await;
+        self.current_auth().await.map_err(changed)?;
+        files.map_err(|_| {
+            super::PreflightRejection(
+            "Could not load the selected ChatGPT skill as text. Try again or remove the mention.",
+        ).into()
+        })
     }
 
     async fn current_auth(&self) -> io::Result<CodexAuth> {

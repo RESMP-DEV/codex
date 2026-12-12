@@ -36,7 +36,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
         };
         app.config.model = Some("gpt-test".into());
         app.bind_thread_view(previous_thread);
-        app.primary_thread_id = previous_thread;
+        app.task_root = previous_thread.map(|id| app.selected_backend_id().thread(id));
         if let Some(id) = previous_thread {
             app.config
                 .permissions
@@ -49,7 +49,6 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
             let mut session = test_thread_session(id, app.config.cwd.to_path_buf());
             session.approval_policy = AskForApproval::OnRequest;
             session.permission_profile = PermissionProfile::read_only();
-            app.primary_session_configured = Some(session.clone());
             app.chat_widget.handle_thread_session(session.clone());
             app.ensure_thread_channel(id)
                 .store
@@ -574,7 +573,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
             app.select_agent_thread(&mut tui, &mut session, child)
                 .await?;
             assert_eq!(app.recap.progress(), child_recap);
-            assert_eq!(app.primary_thread_id, Some(id));
+            assert_eq!(app.root_thread_id(), Some(id));
             assert_eq!(
                 app.chat_widget
                     .config_ref()
@@ -608,17 +607,10 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
             ))
             .await?;
             assert!(!app.thread_unavailable(id));
-            assert_eq!(
-                app.primary_session_configured,
-                app.threads.thread_event_channels[&id]
-                    .store
-                    .lock()
-                    .await
-                    .session
-            );
-            assert!(!app.threads.agent_navigation.get(&id).unwrap().is_closed);
-            app.threads.agent_navigation.mark_running(id);
-            assert!(app.threads.agent_navigation.get(&id).unwrap().is_running);
+            assert_eq!(app.root_session().await.unwrap().thread_id, id);
+            assert!(!app.agents().get(&id).unwrap().is_closed);
+            app.agents_mut().mark_running(id);
+            assert!(app.agents().get(&id).unwrap().is_running);
             assert_eq!(
                 app.chat_widget.composer_text_with_pending(),
                 "latest draft!"

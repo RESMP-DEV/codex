@@ -227,6 +227,7 @@ pub(crate) mod backend_sessions;
 mod background_requests;
 mod cloud_environments;
 mod cloud_open;
+mod cloud_rows;
 mod cloud_switch_wait;
 mod dynamic_tool_tasks;
 #[cfg(test)]
@@ -253,6 +254,8 @@ mod loaded_threads;
 mod managed_worktree_creation;
 mod misalignment_policy;
 mod model_defaults;
+mod model_welcome;
+pub(crate) use model_welcome::ModelWelcome;
 mod new_session;
 mod quick_dials;
 pub(crate) mod remote_control;
@@ -318,6 +321,7 @@ mod thread_open;
 use thread_open::ThreadOpenState;
 mod thread_rename;
 use thread_rename::RenameOrigin;
+mod task_agents;
 mod thread_routing;
 mod thread_session_state;
 mod thread_settings;
@@ -343,7 +347,7 @@ mod workspace_hud;
 use self::agent_navigation::AgentNavigationDirection;
 use self::agent_navigation::AgentNavigationState;
 use self::app_server_requests::PendingAppServerRequests;
-use self::loaded_threads::find_loaded_subagent_threads_for_primary;
+use self::loaded_threads::find_loaded_subagent_threads;
 use self::pending_interactive_replay::PendingInteractiveReplayState;
 pub(crate) use self::platform_actions::WindowsSandboxHost;
 use self::platform_actions::*;
@@ -605,6 +609,7 @@ pub(crate) struct App {
     /// IDE context route resolved once at TUI process startup and reused by every widget
     /// replacement, so `/ide` never re-reads the ambient environment.
     ide_context_endpoint: crate::ide_context::IdeContextEndpoint,
+    model_offers: model_welcome::Introductions,
     workspace_command_runner: Option<WorkspaceCommandRunner>,
     /// Legacy bootstrap and server-setting inputs; local preferences live in `local_settings`.
     pub(crate) config: Config,
@@ -688,10 +693,6 @@ pub(crate) struct App {
     pane_resize: Option<side_pane::PaneResize>,
     passive_link_drag: Option<(ThreadId, Rect)>,
     sidebar_press: Option<side_focus::SidebarPress>,
-    primary_thread_id: Option<ThreadId>,
-    last_subagent_backfill_attempt: Option<ThreadId>,
-    primary_session_configured: Option<ThreadSessionState>,
-    pending_primary_events: VecDeque<ThreadBufferedEvent>,
     dynamic_tool_status_updates:
         tokio::sync::broadcast::Sender<codex_app_server_protocol::ThreadStatusChangedNotification>,
     pending_startup_thread_start: bool,
@@ -1335,6 +1336,12 @@ impl App {
             return Ok(AppRunControl::Continue);
         }
         self.cancel_primed_browsing_for_event(&event);
+        // Route against the last presented frame, before transcript input can redraw it.
+        if matches!(event, TuiEvent::Key(_) | TuiEvent::Mouse(_))
+            && self.try_model_welcome(tui, app_server, &event).await
+        {
+            return Ok(AppRunControl::Continue);
+        }
         // Transcript interactions consume otherwise-unhandled keys; let enabled voice controls
         // reach App.
         if !matches!(&event, TuiEvent::Key(key)
@@ -1375,6 +1382,7 @@ impl App {
         }
         if let TuiEvent::Key(key_event) = &event
             && key_event.kind == KeyEventKind::Press
+            && !self.chat_widget.cloud_connection_pending()
             && self
                 .active_keymap_contexts()
                 .contains(crate::keymap::KeymapContext::Voice)
@@ -1574,6 +1582,9 @@ impl App {
                         self.finish_thread_input_drain(tui, ThreadTransition::DiscardTypeahead);
                     }
                     if tui.is_owned_screen()
+                        && (!app_server.pages_on_demand(self.chat_widget.thread_id())
+                            || self.browsing_needs_history()
+                            || self.transcript_view.has_active_interaction())
                         && self.transcript_view.history
                             != crate::pager_overlay::TranscriptHistoryState::Failed
                     {
@@ -1710,6 +1721,7 @@ impl App {
         if tui.is_owned_screen() {
             return self.render_owned_frame(tui, screen_size, preserve_pet);
         }
+        self.agents_overview.view().rendered_threads.clear();
         self.prepare_frame_images(tui);
         self.chat_widget
             .empty_state_animation
@@ -1726,7 +1738,7 @@ impl App {
         // Rebuild it once when returning to a content-height chat viewport.
         let restoring_inline_viewport = !tui.is_alt_screen_active()
             && tui.terminal.viewport_area.height == screen_size.height
-            && self.with_chat_widget_frame(screen_size.width, width, |height, _| height)
+            && self.with_chat_widget_frame(screen_size.width, width, |height, _, _| height)
                 < screen_size.height;
         if !dashboard_visible && (dashboard_was_visible || restoring_inline_viewport) {
             self.schedule_immediate_resize_reflow(tui);
@@ -1735,11 +1747,13 @@ impl App {
         let hud = self.workspace_hud(tui, screen_size.into());
         self.chat_widget.begin_steer_hint_draw();
         let mut rendered_area = Rect::default();
-        self.with_chat_widget_frame(screen_size.width, width, |desired_height, chat_widget| {
+        let mut welcome = None;
+        let viewport = screen_size.width;
+        self.with_chat_widget_frame(viewport, width, |height, chat_widget, hint| {
             let desired_height = if dashboard_visible {
                 screen_size.height
             } else {
-                desired_height
+                height
             };
             tui.draw_with_resize_reflow(desired_height, screen_size, hud, |frame| {
                 let area = Rect {
@@ -1749,6 +1763,11 @@ impl App {
                 rendered_area = area;
                 let widget_area = frame.area();
                 chat_widget.render(widget_area, frame.buffer);
+                if let Some((offer, gap)) = hint {
+                    let mut row = gap.area.get();
+                    row.width = row.width.min(self.chat_widget.history_wrap_width(width));
+                    welcome = offer.render_inline(row, frame.buffer);
+                }
                 if let Some(previews) = &self.chat_widget.composer_images {
                     frame.image_placements = previews.placements.take();
                 }
@@ -1759,6 +1778,7 @@ impl App {
                 }
             })
         })?;
+        self.present_model_welcome(welcome);
         self.chat_widget.finish_steer_hint_draw();
         Ok(rendered_area)
     }
@@ -1775,21 +1795,40 @@ impl App {
         &self,
         viewport_width: u16,
         width: u16,
-        render: impl FnOnce(u16, &dyn Renderable) -> T,
+        render: impl FnOnce(
+            u16,
+            &dyn Renderable,
+            Option<(model_welcome::Offer, &crate::bottom_pane::ComposerGap)>,
+        ) -> T,
     ) -> T {
         let footer = self.scrollback_cycle_footer(width);
+        let hint_width = usize::from(self.chat_widget.history_wrap_width(width));
+        let offer = self
+            .model_offer(/*fresh*/ None, /*owned*/ false)
+            .filter(|offer| footer.is_none() && offer.compact_hint().width() + 2 <= hint_width);
+        let gap = crate::bottom_pane::ComposerGap {
+            needs_separator: true,
+            ..Default::default()
+        };
         let options = match &footer {
             Some(footer) => crate::bottom_pane::ComposerRenderOptions {
                 footer: Some(footer),
                 command_popup_placement: crate::bottom_pane::CommandPopupPlacement::Hidden,
                 ..Default::default()
             },
-            None => Default::default(),
+            None => crate::bottom_pane::ComposerRenderOptions {
+                composer_gap: offer.as_ref().map(|_| &gap),
+                ..Default::default()
+            },
         };
         let chat_widget = self
             .chat_widget
             .as_renderable_with_options(options, viewport_width.saturating_sub(width));
-        render(chat_widget.desired_height(viewport_width), &chat_widget)
+        render(
+            chat_widget.desired_height(viewport_width),
+            &chat_widget,
+            offer.map(|offer| (offer, &gap)),
+        )
     }
 }
 

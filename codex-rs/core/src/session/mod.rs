@@ -4474,6 +4474,7 @@ impl Session {
             .map(|envelope| envelope.item.clone())
             .collect::<Vec<_>>();
         let mut review_write = None;
+        let mut pending_handoff = None;
         {
             let mut state = self.state.lock().await;
             let pending_orders = turn_context
@@ -4509,7 +4510,7 @@ impl Session {
                         });
                 }
             }
-            if let Some(RealtimeRecord::Handoff(prepared)) = &realtime {
+            if let Some(RealtimeRecord::Handoff(prepared)) = realtime {
                 let envelope = if let Some(cached) = &prepared.cached_envelope {
                     cached.clone()
                 } else {
@@ -4520,7 +4521,7 @@ impl Session {
                     };
                     envelope.clone()
                 };
-                let envelope = self
+                let (envelope, guard) = self
                     .record_realtime_handoff_input(
                         &mut state,
                         &turn_context.sub_id,
@@ -4530,6 +4531,7 @@ impl Session {
                         policy,
                     )
                     .await?;
+                pending_handoff = Some((prepared, guard));
                 response_items = vec![envelope.item.clone()];
                 items = vec![envelope];
             } else if matches!(&realtime, Some(RealtimeRecord::Chunk)) {
@@ -4579,8 +4581,9 @@ impl Session {
                     metadata: image,
                 });
         }
-        if let Some(RealtimeRecord::Handoff(prepared)) = &realtime {
-            self.finish_realtime_handoff(prepared, &items[0]).await;
+        if let Some((prepared, guard)) = pending_handoff {
+            self.finish_realtime_handoff(prepared, &items[0], guard)
+                .await;
         } else if !matches!(&realtime, Some(RealtimeRecord::Chunk)) {
             let settings_guard = if !prepare_before_recording
                 && has_user_turn_boundary
@@ -6166,23 +6169,31 @@ impl Session {
     /// Compaction also establishes that reference when it installs full initial context
     /// into replacement history. Live world-state changes may
     /// independently advance their in-memory baseline within a turn.
+    ///
+    /// With `with_input`, record AGENTS.md and its grouped environment context
+    /// after the accepted submission's additional context.
     #[instrument(level = "trace", skip_all)]
-    pub(crate) async fn record_context_updates_and_set_reference_context_item(
+    pub(crate) async fn record_step_context(
         &self,
         step_context: &StepContext,
+        with_input: bool,
     ) -> CodexResult<Arc<WorldState>> {
         let previous = loop {
             if let Some(previous) = self.reference_context_item().await {
                 break previous;
             }
-            if let Some(world_state) = self.try_publish_initial_context(step_context).await? {
+            if let Some(world_state) = self
+                .try_publish_initial_context(step_context, with_input)
+                .await?
+            {
                 return Ok(world_state);
             }
             // Another publisher installed the prefix. Render this turn against its baseline.
         };
-        let world_state = self
+        let mut world_state = self
             .build_world_state_for_step(step_context, /*new_window*/ false)
             .await?;
+        world_state.with_input = with_input;
         let (snapshot, mut fragments, world_state_item) = self
             .state
             .lock()
@@ -6190,7 +6201,9 @@ impl Session {
             .history
             .render_step_world_state(&world_state);
         world_state.resolve_host_roster(&mut fragments).await;
+        world_state.prepare_input_roster().await;
         let items = crate::context_manager::updates::merge_world_state_updates(fragments);
+        let world_state = Self::share_step_context(step_context, world_state);
         self.state
             .lock()
             .await
@@ -6198,7 +6211,7 @@ impl Session {
             .set_world_state_baseline(snapshot);
         self.publish_step_context(step_context, items, world_state_item, Some(&previous))
             .await;
-        Ok(Arc::new(world_state))
+        Ok(world_state)
     }
 
     /// Render before acquiring the publication permit so extension and host reads can progress concurrently.
@@ -6206,13 +6219,16 @@ impl Session {
     async fn try_publish_initial_context(
         &self,
         step_context: &StepContext,
+        with_input: bool,
     ) -> CodexResult<Option<Arc<WorldState>>> {
-        let world_state = self
+        let mut world_state = self
             .build_world_state_for_step(step_context, /*new_window*/ true)
             .await?;
+        world_state.with_input = with_input;
         let (updates, snapshot) = self
             .build_initial_context_with_world_state(step_context, &world_state)
             .await;
+        world_state.prepare_input_roster().await;
         let _permit = self
             .initial_context_publication
             .acquire()
@@ -6221,6 +6237,7 @@ impl Session {
         if self.reference_context_item().await.is_some() {
             return Ok(None);
         }
+        let world_state = Self::share_step_context(step_context, world_state);
         let mut items = crate::context_manager::updates::merge_world_state_updates(updates);
         {
             let mut state = self.state.lock().await;
@@ -6237,7 +6254,16 @@ impl Session {
             /*previous*/ None,
         )
         .await;
-        Ok(Some(Arc::new(world_state)))
+        Ok(Some(world_state))
+    }
+
+    fn share_step_context(step: &StepContext, mut state: WorldState) -> Arc<WorldState> {
+        let with_input = std::mem::take(&mut state.with_input);
+        let state = Arc::new(state);
+        if with_input {
+            step.turn.extension_data.insert_arc(Arc::clone(&state));
+        }
+        state
     }
 
     async fn publish_step_context(

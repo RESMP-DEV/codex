@@ -239,6 +239,30 @@ pub(crate) async fn run_turn(
     prewarmed_client_session: Option<ModelClientSession>,
     cancellation_token: CancellationToken,
 ) -> CodexResult<Option<String>> {
+    if sess.is_resumed
+        && !sess
+            .plan_update_emitted
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        match crate::plan_store::load_plan(&turn_context.config.codex_home, sess.thread_id) {
+            Ok(Some(doc))
+                if !sess
+                    .plan_update_emitted
+                    .swap(true, std::sync::atomic::Ordering::AcqRel) =>
+            {
+                sess.send_event(&turn_context, EventMsg::PlanUpdate(doc.into_update_plan_args()))
+                    .await;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    thread_id = %sess.thread_id,
+                    error = %err,
+                    "failed to load persisted plan document on resume"
+                );
+            }
+        }
+    }
     let model_info = turn_context.capture_current_model_info();
     if !model_info.input_modalities.contains(&InputModality::Audio)
         && input.iter().any(turn_input_has_uploaded_audio_file)

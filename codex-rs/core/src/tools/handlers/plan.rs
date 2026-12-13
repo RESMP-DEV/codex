@@ -89,6 +89,18 @@ impl PlanHandler {
         }
 
         let args = parse_update_plan_arguments(&arguments)?;
+        if let Err(err) =
+            crate::plan_store::save_plan(&turn.config.codex_home, session.thread_id, &args)
+        {
+            tracing::warn!(
+                thread_id = %session.thread_id,
+                error = %err,
+                "failed to persist plan document"
+            );
+        }
+        session
+            .plan_update_emitted
+            .store(true, std::sync::atomic::Ordering::Release);
         session
             .send_event(turn.as_ref(), EventMsg::PlanUpdate(args))
             .await;

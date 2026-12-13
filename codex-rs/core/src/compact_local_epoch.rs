@@ -2451,4 +2451,34 @@ spool_outputs = false
             "expected at most 1 permissions.instructions part, got {permissions_kind_count}"
         );
     }
+
+    #[test]
+    fn plan_update_survives_local_compaction() {
+        let big_output = "x".repeat(5_000);
+        let mut items = vec![
+            user_msg("start"),
+            fn_call("call_plan", "update_plan", "{}"),
+            fn_output("call_plan", Some("update_plan"), "Plan updated"),
+        ];
+        for i in 0..10 {
+            let call_id = format!("call_shell_{i}");
+            items.push(fn_call(&call_id, "shell", r#"{"command":"cargo test"}"#));
+            items.push(fn_output(&call_id, None, &big_output));
+        }
+        let cfg = LocalEpochCompactionConfig {
+            keep_recent_steps: 2,
+            min_output_bytes: 1_024,
+            ..LocalEpochCompactionConfig::default()
+        };
+        let result = compact_history_locally(&items, &cfg, None);
+        assert!(result.evicted_outputs > 0);
+        assert!(result.compacted_items.iter().any(|env| matches!(
+            &env.item,
+            ResponseItem::FunctionCall { call_id, .. } if call_id == "call_plan"
+        )));
+        assert!(result.compacted_items.iter().any(|env| matches!(
+            &env.item,
+            ResponseItem::FunctionCallOutput { call_id: Some(cid), .. } if cid == "call_plan"
+        )));
+    }
 }

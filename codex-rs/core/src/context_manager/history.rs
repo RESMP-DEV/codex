@@ -1117,6 +1117,22 @@ impl ContextManager {
         }
     }
 
+    /// Removes model-visible items classified with the given content kind.
+    ///
+    /// Context that must stay singular uses this so a newer copy replaces the
+    /// earlier one instead of leaving two blocks in the model's context.
+    pub(crate) fn remove_content_kind(&mut self, kind: &str) -> usize {
+        let items = Arc::make_mut(&mut self.items);
+        let before = items.len();
+        items.retain(|envelope| !item_has_content_kind(&envelope.item, kind));
+        let removed = before - items.len();
+        if removed > 0 {
+            self.history_version = self.history_version.saturating_add(1);
+            self.guardian_evidence_changes.notify();
+        }
+        removed
+    }
+
     #[cfg(test)]
     pub(crate) fn replace(&mut self, items: Vec<ResponseItem>) {
         self.replace_annotated(items.into_iter().map(ResponseItemEnvelope::new).collect());
@@ -1530,6 +1546,21 @@ fn is_api_message(message: &ResponseItem, metadata: Option<&CodexHarnessMetadata
         ResponseItem::CompactionTrigger { .. } => false,
         ResponseItem::Other => false,
     }
+}
+
+/// Whether the item carries a content part classified with the given kind.
+fn item_has_content_kind(item: &ResponseItem, kind: &str) -> bool {
+    let ResponseItem::Message {
+        internal_chat_message_metadata_passthrough: Some(metadata),
+        ..
+    } = item
+    else {
+        return false;
+    };
+    metadata
+        .content_item_kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.iter().any(|item_kind| item_kind.0 == kind))
 }
 
 fn estimate_reasoning_length(encoded_len: usize) -> usize {

@@ -1136,6 +1136,7 @@ fn is_world_state_developer_kind(kind: &ContentItemKind) -> bool {
             | "permissions.approved_command_prefix_saved"
             | "skills.catalog"
             | "memories.instructions"
+            | "plan.context"
     ) || kind.0.ends_with(".instructions")
 }
 

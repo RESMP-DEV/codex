@@ -282,6 +282,7 @@ use submission::SubmissionOp;
 mod cloud_plugins;
 mod input_origin;
 mod input_queue;
+mod intent_context;
 mod mcp;
 mod mcp_prewarm;
 mod mcp_refresh;
@@ -5459,6 +5460,10 @@ impl Session {
             let mut state = self.state.lock().await;
             let complete_replacement =
                 matches!(&installation, CompactedHistoryInstallation::Complete(..));
+            let preserves_history = !matches!(
+                &installation,
+                CompactedHistoryInstallation::AudioBudget { .. }
+            );
             let replacement = match installation {
                 CompactedHistoryInstallation::AudioBudget {
                     snapshot,
@@ -5548,6 +5553,31 @@ impl Session {
                         })
                         .cloned(),
                 );
+            }
+            // The intent file keeps asks a summary compaction is about to drop. A
+            // pass that already retained the anchor block leaves it alone.
+            if preserves_history && !crate::context::contains_intent_anchor(&items) {
+                let stored = intent_context::stored_asks(
+                    state.session_configuration.codex_home().as_path(),
+                    self.thread_id,
+                );
+                let asks = crate::context::extract_operator_asks(
+                    state.history.annotated_items(),
+                    None,
+                    &stored,
+                );
+                let anchor =
+                    crate::context::OperatorIntentAnchor::new(self.thread_id.to_string(), asks);
+                if anchor.has_open_asks() {
+                    let mut envelope = ResponseItemEnvelope::new(
+                        crate::context::ContextualUserFragment::into(anchor),
+                    );
+                    envelope
+                        .metadata
+                        .get_or_insert_default()
+                        .retain_across_windows = Some(true);
+                    items.push(envelope);
+                }
             }
             state.history.checkpoint_sampling(&mut items);
             let replacement_history = items.clone();
@@ -6978,6 +7008,10 @@ mod elicitation_holders_tests;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "intent_context_tests.rs"]
+mod intent_context_tests;
 
 #[cfg(test)]
 #[path = "plan_context_tests.rs"]

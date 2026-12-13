@@ -551,6 +551,8 @@ pub(crate) async fn run_turn(
         .await;
     sess.record_plan_context(&turn_context, &first_step_context.settings.model_info)
         .await;
+    sess.record_open_work_view(&turn_context, &first_step_context.settings.model_info)
+        .await;
 
     if super::async_compaction::enabled(&sess, &turn_context) {
         let token_status = super::context_window::context_window_token_status(

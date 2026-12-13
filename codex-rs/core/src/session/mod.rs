@@ -290,6 +290,7 @@ mod mcp_runtime;
 mod model_catalog_settings;
 mod model_id_mapping;
 pub(crate) mod multi_agents;
+mod open_work;
 mod plan_context;
 mod plugin_selection;
 pub(crate) mod prompts;
@@ -7016,6 +7017,10 @@ mod intent_context_tests;
 #[cfg(test)]
 #[path = "plan_context_tests.rs"]
 mod plan_context_tests;
+
+#[cfg(test)]
+#[path = "open_work_tests.rs"]
+mod open_work_tests;
 
 #[cfg(test)]
 #[path = "world_state_item_tests.rs"]

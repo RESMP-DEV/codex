@@ -1,0 +1,190 @@
+//! Tests for the per-turn open-work block: what the model sees, and what it
+//! does not, for the items this thread raised and the items others left open.
+
+use super::tests::make_session_and_context;
+use super::turn_context::TurnContext;
+use crate::context::OpenWorkView;
+use crate::context::WorkGateItem;
+use codex_history::ResponseItemEnvelope;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ResponseItem;
+
+fn gate_item(id: &str, session: Option<&str>, cwd: Option<&str>) -> WorkGateItem {
+    WorkGateItem {
+        id: id.to_string(),
+        kind: Some("fix".to_string()),
+        surface: Some("/repo/src/lib.rs".to_string()),
+        reason: Some("build died mid-flight".to_string()),
+        status: Some("open".to_string()),
+        cwd: cwd.map(str::to_string),
+        session: session.map(str::to_string),
+    }
+}
+
+/// Returns the text of every open-work block in the model's history.
+fn open_work_blocks(items: &[ResponseItemEnvelope]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|envelope| {
+            let ResponseItem::Message {
+                role,
+                content,
+                internal_chat_message_metadata_passthrough: Some(metadata),
+                ..
+            } = &envelope.item
+            else {
+                return None;
+            };
+            if role != "developer" {
+                return None;
+            }
+            let kinds = metadata.content_item_kinds.as_ref()?;
+            if !kinds.iter().any(|kind| kind.0 == OpenWorkView::KIND) {
+                return None;
+            }
+            let mut text = String::new();
+            for part in content {
+                if let ContentItem::InputText { text: part } = part {
+                    text.push_str(part);
+                }
+            }
+            Some(text)
+        })
+        .collect()
+}
+
+async fn record_items(
+    session: &super::session::Session,
+    turn_context: &TurnContext,
+    items: Vec<WorkGateItem>,
+) {
+    session
+        .record_open_work_items(turn_context, turn_context.model_info(), items)
+        .await;
+}
+
+async fn blocks(session: &super::session::Session) -> Vec<String> {
+    let history = session.clone_history().await;
+    open_work_blocks(history.annotated_items())
+}
+
+#[tokio::test]
+async fn an_empty_ledger_emits_no_block() {
+    let (session, turn_context) = make_session_and_context().await;
+
+    record_items(&session, &turn_context, Vec::new()).await;
+
+    assert!(blocks(&session).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_item_of_this_thread_is_listed_and_listed_once() {
+    let (session, turn_context) = make_session_and_context().await;
+    let thread_id = session.thread_id.to_string();
+    // Raised by this thread; its recorded directory need not match the session's.
+    let item = gate_item("wf-own", Some(&thread_id), Some("/elsewhere/entirely"));
+
+    record_items(&session, &turn_context, vec![item.clone()]).await;
+    record_items(&session, &turn_context, vec![item]).await;
+
+    let blocks = blocks(&session).await;
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert!(
+        blocks[0].contains("Raised by this thread and still open"),
+        "{blocks:?}"
+    );
+    assert!(
+        blocks[0].contains("- wf-own (fix) /repo/src/lib.rs -- build died mid-flight"),
+        "{blocks:?}"
+    );
+    assert!(!blocks[0].contains("from other sessions ("), "{blocks:?}");
+}
+
+#[tokio::test]
+async fn closing_the_item_removes_the_block() {
+    let (session, turn_context) = make_session_and_context().await;
+    let thread_id = session.thread_id.to_string();
+    record_items(
+        &session,
+        &turn_context,
+        vec![gate_item("wf-own", Some(&thread_id), None)],
+    )
+    .await;
+    assert_eq!(blocks(&session).await.len(), 1);
+
+    let mut closed = gate_item("wf-own", Some(&thread_id), None);
+    closed.status = Some("fixed".to_string());
+    record_items(&session, &turn_context, vec![closed]).await;
+
+    assert!(
+        blocks(&session).await.is_empty(),
+        "a closed ledger must not leave a stale block"
+    );
+}
+
+#[tokio::test]
+async fn another_threads_item_is_shown_as_not_this_threads_to_close() {
+    let (session, turn_context) = make_session_and_context().await;
+    let cwd = session.get_config().await.cwd.to_string_lossy().to_string();
+
+    record_items(
+        &session,
+        &turn_context,
+        vec![
+            gate_item("wf-other", Some("another-thread"), Some(&cwd)),
+            gate_item(
+                "wf-elsewhere",
+                Some("another-thread"),
+                Some("/definitely/not/here"),
+            ),
+        ],
+    )
+    .await;
+
+    let blocks = blocks(&session).await;
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert!(
+        blocks[0].contains("not this thread's to close"),
+        "{blocks:?}"
+    );
+    assert!(blocks[0].contains("- wf-other (fix)"), "{blocks:?}");
+    assert!(!blocks[0].contains("wf-elsewhere"), "{blocks:?}");
+    assert!(
+        blocks[0].contains("Leave the other sessions' items to their owners"),
+        "{blocks:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_live_probe_leaves_a_fresh_directory_clean() {
+    // A new thread's directory holds no open item, so the real probe must
+    // produce no block for it, whatever other sessions left open elsewhere.
+    let (session, turn_context) = make_session_and_context().await;
+
+    session
+        .record_open_work_view(&turn_context, turn_context.model_info())
+        .await;
+
+    let blocks = blocks(&session).await;
+    let kinds = session
+        .clone_history()
+        .await
+        .annotated_items()
+        .iter()
+        .filter_map(|envelope| match &envelope.item {
+            ResponseItem::Message {
+                internal_chat_message_metadata_passthrough: Some(metadata),
+                ..
+            } => metadata
+                .content_item_kinds
+                .as_ref()
+                .filter(|kinds| kinds.iter().any(|kind| kind.0 == OpenWorkView::KIND))
+                .cloned(),
+            _ => None,
+        })
+        .flatten()
+        .collect::<Vec<ContentItemKind>>();
+    assert_eq!(kinds.len(), blocks.len());
+    assert!(blocks.is_empty(), "{blocks:?}");
+}

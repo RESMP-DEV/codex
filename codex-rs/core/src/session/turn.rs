@@ -546,6 +546,9 @@ pub(crate) async fn run_turn(
 
     // Restate the stored plan after the turn's own input so the newest message
     // cannot displace the objective. The earlier block is replaced, not repeated.
+    // The operator intent anchor is recorded first, so the plan block follows it.
+    sess.record_operator_intent_anchor(&turn_context, &first_step_context.settings.model_info)
+        .await;
     sess.record_plan_context(&turn_context, &first_step_context.settings.model_info)
         .await;
 

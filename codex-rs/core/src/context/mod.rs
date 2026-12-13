@@ -11,6 +11,7 @@ mod content_filter_guidance;
 mod contextual_user_message;
 mod current_time_reminder;
 mod developer_instructions;
+mod drift_signal;
 mod environment_context;
 mod environments_instructions;
 mod guardian_approved_action;
@@ -81,6 +82,14 @@ pub(crate) use contextual_user_message::parse_visible_hook_prompt_message;
 pub(crate) use current_time_reminder::CurrentTimeReminder;
 pub(crate) use current_time_reminder::CurrentTimeUnavailable;
 pub(crate) use developer_instructions::DeveloperInstructions;
+#[allow(unused_imports)]
+pub(crate) use drift_signal::extract_surface_paths;
+#[allow(unused_imports)]
+pub(crate) use drift_signal::is_out_of_scope;
+#[allow(unused_imports)]
+pub(crate) use drift_signal::should_note;
+#[allow(unused_imports)]
+pub(crate) use drift_signal::surface_note;
 pub(crate) use environments_instructions::EnvironmentsInstructions;
 pub(crate) use guardian_approved_action::GuardianApprovedAction;
 pub use guardian_assistant_context::render_original_assistant_context;

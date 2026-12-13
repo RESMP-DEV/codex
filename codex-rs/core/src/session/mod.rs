@@ -289,6 +289,7 @@ mod mcp_runtime;
 mod model_catalog_settings;
 mod model_id_mapping;
 pub(crate) mod multi_agents;
+mod plan_context;
 mod plugin_selection;
 pub(crate) mod prompts;
 mod realtime_handoff;
@@ -6977,6 +6978,10 @@ mod elicitation_holders_tests;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "plan_context_tests.rs"]
+mod plan_context_tests;
 
 #[cfg(test)]
 #[path = "world_state_item_tests.rs"]

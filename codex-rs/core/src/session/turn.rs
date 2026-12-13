@@ -250,8 +250,11 @@ pub(crate) async fn run_turn(
                     .plan_update_emitted
                     .swap(true, std::sync::atomic::Ordering::AcqRel) =>
             {
-                sess.send_event(&turn_context, EventMsg::PlanUpdate(doc.into_update_plan_args()))
-                    .await;
+                sess.send_event(
+                    &turn_context,
+                    EventMsg::PlanUpdate(doc.into_update_plan_args()),
+                )
+                .await;
             }
             Ok(_) => {}
             Err(err) => {
@@ -540,6 +543,11 @@ pub(crate) async fn run_turn(
         )
         .await;
     }
+
+    // Restate the stored plan after the turn's own input so the newest message
+    // cannot displace the objective. The earlier block is replaced, not repeated.
+    sess.record_plan_context(&turn_context, &first_step_context.settings.model_info)
+        .await;
 
     if super::async_compaction::enabled(&sess, &turn_context) {
         let token_status = super::context_window::context_window_token_status(

@@ -584,6 +584,9 @@ pub(crate) async fn run_turn(
     // A turn that starts from a Stop hook block continues that chain, so its
     // Stop hook observes the block as active.
     let mut stop_hook_active = sess.input_queue.take_next_turn_stop_hook_active().await;
+    // Core continues a turn that would end on an unfinished plan; this holds
+    // the per-turn allowance and the progress evidence for that decision.
+    let mut plan_continuation = super::plan_continuation::PlanContinuation::new();
     // A steer can reopen sampling within the same turn. Keep its aggregate until the turn ends.
     let turn_diff_tracker = turn_context.extension_data.get_or_init(|| {
         let subscribed = sess
@@ -1032,6 +1035,37 @@ pub(crate) async fn run_turn(
                 }
 
                 if !needs_follow_up {
+                    // Core-level continuation, no hook: a turn that would end while the
+                    // stored plan has unfinished steps gets one more instruction and
+                    // samples again. Bounded by super::plan_continuation.
+                    if !cancellation_token.is_cancelled()
+                        && let Some(reminder) = super::plan_continuation::continuation_item(
+                            &sess,
+                            &turn_context,
+                            &mut plan_continuation,
+                            completion_hooks.last_assistant_message.as_deref(),
+                        )
+                        .await
+                    {
+                        tracing::info!(
+                            turn_id = %turn_context.sub_id,
+                            reminders = plan_continuation.reminders(),
+                            "continuing the turn on an unfinished plan"
+                        );
+                        sess.record_response_item_and_emit_turn_item(
+                            &turn_context,
+                            &step_context.settings.model_info,
+                            reminder,
+                        )
+                        .await;
+                        sess.input_queue
+                            .accept_mailbox_delivery_for_current_turn(
+                                &sess.active_turn,
+                                &turn_context.sub_id,
+                            )
+                            .await;
+                        continue;
+                    }
                     last_agent_message.clone_from(&completion_hooks.last_assistant_message);
                     let stop_outcome = completion_hooks
                         .run_stop(&sess, &step_context, stop_hook_active)

@@ -292,6 +292,7 @@ mod model_id_mapping;
 pub(crate) mod multi_agents;
 mod open_work;
 mod plan_context;
+mod plan_continuation;
 mod plugin_selection;
 pub(crate) mod prompts;
 mod realtime_handoff;

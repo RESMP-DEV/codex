@@ -7044,6 +7044,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
     let session = Session {
         thread_id,
         is_resumed: false,
+        plan_update_emitted: std::sync::atomic::AtomicBool::new(false),
         context_ids,
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
         outcome_reporting: None,
@@ -9353,6 +9354,7 @@ where
     let session = Arc::new(Session {
         thread_id,
         is_resumed: false,
+        plan_update_emitted: std::sync::atomic::AtomicBool::new(false),
         context_ids,
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
         outcome_reporting: None,

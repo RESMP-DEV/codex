@@ -98,6 +98,10 @@ test-core *args:
 test-core-integration *args:
     {{ python }} {{ justfile_directory() }}/scripts/test_core.py --integration "$@"
 
+# The runner's own tests: the descriptor-limit handling in particular.
+test-core-runner:
+    {{ python }} -m unittest discover -s {{ justfile_directory() }}/scripts/tests -p 'test_*.py'
+
 [windows]
 test *args:
     $env:RUST_MIN_STACK = "{{ rust_min_stack }}"; $env:NEXTEST_PROFILE = "local"; cargo nextest run --no-fail-fast @($args | Select-Object -Skip 1)

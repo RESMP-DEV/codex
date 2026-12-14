@@ -265,6 +265,11 @@ pub struct ConfigToml {
     #[serde(default)]
     pub developer_instructions: Option<String>,
 
+    /// Standing constraints injected as a `developer` role message outside
+    /// compaction.
+    #[serde(default)]
+    pub standing_constraints: Option<String>,
+
     /// Whether to inject the `<permissions instructions>` developer block.
     pub include_permissions_instructions: Option<bool>,
 

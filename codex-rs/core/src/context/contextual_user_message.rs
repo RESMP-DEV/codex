@@ -9,6 +9,7 @@ use super::GuardianRetainedInstructions;
 use super::InternalModelContextFragment;
 use super::OperatorIntentAnchor;
 use super::RecommendedPluginsInstructions;
+use super::StandingConstraints;
 use super::SubagentNotification;
 use super::TurnAborted;
 use super::UnsupportedMedia;
@@ -32,6 +33,7 @@ const CONTEXTUAL_USER_FRAGMENT_MATCHERS: &[fn(&str) -> bool] = &[
     InternalModelContextFragment::matches_text,
     // compatibility for user-role recommendation messages in existing rollouts
     RecommendedPluginsInstructions::matches_text,
+    StandingConstraints::matches_text,
     is_legacy_warning,
 ];
 

@@ -156,7 +156,8 @@ async fn another_threads_item_is_shown_as_not_this_threads_to_close() {
     );
 }
 
-fn probe(script: &'static str) -> tokio::process::Command {
+#[cfg(unix)]
+fn probe(script: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("/bin/sh");
     command.args(["-c", script]).kill_on_drop(true);
     command
@@ -181,16 +182,21 @@ async fn a_failed_probe_keeps_the_block_already_in_context() {
     assert_eq!(blocks(&session).await.len(), 1);
 
     for script in [
-        "exit 3",
-        "sleep 30",
-        "printf '%0.sx' $(seq 1 300000); echo",
-        "echo '[{\"nope\":1}]'",
+        "exit 3".to_string(),
+        "sleep 30".to_string(),
+        // A stream, not an argument list: 300000 shell words exceed ARG_MAX
+        // on macOS, and the probe would then fail for the wrong reason.
+        format!(
+            "head -c {} /dev/zero | tr '\\0' x",
+            super::open_work::WORK_GATE_MAX_OUTPUT_BYTES + 10
+        ),
+        "echo '[{\"nope\":1}]'".to_string(),
     ] {
         session
             .record_open_work_view_from(
                 &turn_context,
                 turn_context.model_info(),
-                &mut probe(script),
+                &mut probe(&script),
             )
             .await;
         assert_eq!(

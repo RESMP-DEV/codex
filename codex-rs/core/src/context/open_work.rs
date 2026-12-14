@@ -8,6 +8,8 @@
 //! the two apart, which is how a session ends up either ignoring its own open
 //! items or closing another session's.
 
+use std::collections::HashMap;
+
 use super::ContextualUserFragment;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
@@ -90,14 +92,33 @@ impl OpenWorkView {
     ) -> (Vec<WorkGateItem>, Vec<WorkGateItem>) {
         let mut own = Vec::new();
         let mut other = Vec::new();
-        // The session directory is resolved once, not once per item.
+        // Each directory is resolved on the filesystem once, not once per
+        // item: this runs at the start of every turn, and a ledger can hold
+        // many items in the same directory.
         let session_real = std::fs::canonicalize(session_cwd).ok();
+        let mut resolved: HashMap<String, Option<std::path::PathBuf>> = HashMap::new();
         for item in items {
             if !is_open(item.status.as_deref()) {
                 continue;
             }
-            let in_session_directory =
-                || in_directory(item.cwd.as_deref(), session_cwd, session_real.as_deref());
+            let item_real = item
+                .cwd
+                .as_deref()
+                .filter(|cwd| !cwd.is_empty())
+                .and_then(|cwd| {
+                    resolved
+                        .entry(cwd.to_string())
+                        .or_insert_with(|| std::fs::canonicalize(cwd).ok())
+                        .clone()
+                });
+            let in_session_directory = || {
+                in_directory(
+                    item.cwd.as_deref(),
+                    session_cwd,
+                    session_real.as_deref(),
+                    item_real.as_deref(),
+                )
+            };
             match item.session.as_deref() {
                 Some(session) if !session.is_empty() => {
                     if session == thread_id {
@@ -128,7 +149,7 @@ impl OpenWorkView {
         let mut other_items = other_items;
         let by_creation = |a: &WorkGateItem, b: &WorkGateItem| match (&a.created_at, &b.created_at)
         {
-            (Some(a), Some(b)) => a.cmp(b),
+            (Some(a), Some(b)) => creation_order(a, b),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,
@@ -185,6 +206,20 @@ impl OpenWorkView {
     }
 }
 
+/// Orders two timestamps as instants, so `23:00-03:00` and `01:00+00:00` sort
+/// by the moment they name and not by their text. A time this build cannot
+/// parse falls back to text order, so a mixed ledger sorts the same way on
+/// every turn.
+fn creation_order(a: &str, b: &str) -> std::cmp::Ordering {
+    match (
+        chrono::DateTime::parse_from_rfc3339(a),
+        chrono::DateTime::parse_from_rfc3339(b),
+    ) {
+        (Ok(a), Ok(b)) => a.cmp(&b),
+        _ => a.cmp(b),
+    }
+}
+
 /// Whether an item counts as open. Status is matched case-insensitively and
 /// trimmed; an unknown status is treated as open, because hiding an item that
 /// is not known to be closed is the failure this block exists to prevent.
@@ -208,20 +243,23 @@ fn is_open(status: Option<&str>) -> bool {
     true
 }
 
+/// Whether an item's directory is the session's. `item_real` is the item's
+/// directory as the filesystem resolved it, when it resolved.
 fn in_directory(
     item_cwd: Option<&str>,
     session_cwd: &std::path::Path,
     session_real: Option<&std::path::Path>,
+    item_real: Option<&std::path::Path>,
 ) -> bool {
     let Some(item_cwd) = item_cwd.filter(|cwd| !cwd.is_empty()) else {
         return false;
     };
-    let item_path = std::path::Path::new(item_cwd);
-    if let (Some(item), Some(session)) = (std::fs::canonicalize(item_path).ok(), session_real)
+    if let (Some(item), Some(session)) = (item_real, session_real)
         && item == session
     {
         return true;
     }
+    let item_path = std::path::Path::new(item_cwd);
     // A directory that no longer exists cannot be canonicalized. Compare
     // lexically, so `a/b` and `a/./b` and `a/x/../b` still match.
     lexical(item_path) == lexical(session_cwd)
@@ -338,6 +376,29 @@ mod tests {
             cwd: cwd.map(str::to_string),
             session: session.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn items_sort_by_the_instant_not_by_the_timestamp_text() {
+        // 23:00 at -03:00 is 02:00 UTC: later than 01:00 UTC, though its text
+        // sorts first. A time that does not parse keeps text order.
+        let mut late = item("late", Some("thread-1"), None);
+        late.created_at = Some("2026-12-13T23:00:00-03:00".to_string());
+        let mut early = item("early", Some("thread-1"), None);
+        early.created_at = Some("2026-12-14T01:00:00+00:00".to_string());
+        let mut undated = item("undated", Some("thread-1"), None);
+        undated.created_at = Some("yesterday".to_string());
+
+        let (own, other) = OpenWorkView::split(
+            vec![late, early, undated],
+            "thread-1",
+            std::path::Path::new("/"),
+        );
+        // The order is decided when the view is built.
+        let view = OpenWorkView::new("thread-1", own, other);
+
+        let ids: Vec<&str> = view.own_items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec!["early", "late", "undated"]);
     }
 
     #[test]

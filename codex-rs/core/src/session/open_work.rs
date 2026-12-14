@@ -93,7 +93,13 @@ impl Session {
         let items = match work_gate_program() {
             Some(program) => {
                 let mut command = tokio::process::Command::new(program);
-                command.args(["list", "--json"]).kill_on_drop(true);
+                // The ledger is read from the session's directory, which is
+                // also what the result is filtered against: a daemon started
+                // elsewhere must not list another directory's items.
+                command
+                    .args(["list", "--json"])
+                    .current_dir(turn_context.config.cwd.as_path())
+                    .kill_on_drop(true);
                 match self.open_work_items_from(&mut command).await {
                     ProbeOutcome::Items(items) => items,
                     ProbeOutcome::KeepPrevious => return,
@@ -239,7 +245,18 @@ fn is_executable_file(path: &Path) -> bool {
 pub(super) async fn run_work_gate(
     command: &mut tokio::process::Command,
 ) -> Result<Vec<WorkGateItem>, WorkGateProbeError> {
-    let output = match tokio::time::timeout(WORK_GATE_TIMEOUT, command.output()).await {
+    run_work_gate_with_timeout(command, WORK_GATE_TIMEOUT).await
+}
+
+/// [`run_work_gate`] with the timeout given. Production uses
+/// [`WORK_GATE_TIMEOUT`]; the tests give a well-behaved probe more time, so
+/// that a suite of thousands of tests on a loaded machine measures the probe
+/// and not the scheduler.
+pub(super) async fn run_work_gate_with_timeout(
+    command: &mut tokio::process::Command,
+    timeout: Duration,
+) -> Result<Vec<WorkGateItem>, WorkGateProbeError> {
+    let output = match tokio::time::timeout(timeout, command.output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(err)) => return Err(WorkGateProbeError::NotStarted(err)),
         Err(_) => return Err(WorkGateProbeError::TimedOut),
@@ -307,10 +324,20 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
 
+    #[cfg(unix)]
     fn shell(script: &str) -> tokio::process::Command {
         let mut command = tokio::process::Command::new("/bin/sh");
         command.args(["-c", script]).kill_on_drop(true);
         command
+    }
+
+    /// The probe with a test timeout: a shell that only echoes must not be
+    /// reported as hung because the machine is busy running other tests.
+    #[cfg(unix)]
+    async fn run(
+        command: &mut tokio::process::Command,
+    ) -> Result<Vec<WorkGateItem>, WorkGateProbeError> {
+        run_work_gate_with_timeout(command, Duration::from_secs(20)).await
     }
 
     #[cfg(unix)]
@@ -319,7 +346,7 @@ mod tests {
         let mut command = tokio::process::Command::new("definitely-not-work-gate-binary");
         command.args(["list", "--json"]).kill_on_drop(true);
         assert!(matches!(
-            run_work_gate(&mut command).await,
+            run(&mut command).await,
             Err(WorkGateProbeError::NotStarted(_))
         ));
     }
@@ -329,7 +356,7 @@ mod tests {
     async fn a_hung_probe_is_abandoned_at_the_timeout() {
         let started = std::time::Instant::now();
         assert!(matches!(
-            run_work_gate(&mut shell("sleep 30")).await,
+            run_work_gate_with_timeout(&mut shell("sleep 30"), Duration::from_millis(200)).await,
             Err(WorkGateProbeError::TimedOut)
         ));
         assert!(
@@ -342,7 +369,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failing_exit_keeps_its_status_in_the_error() {
-        let error = run_work_gate(&mut shell("echo boom >&2; exit 3")).await;
+        let error = run(&mut shell("echo boom >&2; exit 3")).await;
         assert!(
             matches!(&error, Err(WorkGateProbeError::ExitFailed { status, stderr }) if status.contains("3") && stderr.contains("boom")),
             "{error:?}"
@@ -353,7 +380,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn output_of_another_shape_is_reported_not_mistaken_for_an_empty_list() {
-        let error = run_work_gate(&mut shell("echo '{\"items\": []}'")).await;
+        let error = run(&mut shell("echo '{\"items\": []}'")).await;
         assert!(
             matches!(
                 &error,
@@ -366,7 +393,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_printed_list_is_parsed_with_its_owner_fields() {
-        let items = run_work_gate(&mut shell(
+        let items = run(&mut shell(
             "echo '[{\"id\":\"wf-1\",\"status\":\"open\",\"cwd\":\"/tmp\",\"session\":\"thread-9\",\"surface\":\"/x/y\"}, {\"id\":\"wf-2\"}]'",
         ))
         .await
@@ -389,7 +416,7 @@ mod tests {
             "head -c {} /dev/zero | tr '\\0' x",
             WORK_GATE_MAX_OUTPUT_BYTES + 10
         );
-        let error = run_work_gate(&mut shell(&script)).await;
+        let error = run(&mut shell(&script)).await;
         assert!(
             matches!(&error, Err(WorkGateProbeError::TooLarge { bytes }) if *bytes > WORK_GATE_MAX_OUTPUT_BYTES),
             "{error:?}"
@@ -399,7 +426,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn an_entry_of_another_shape_is_skipped_not_fatal() {
-        let items = run_work_gate(&mut shell(
+        let items = run(&mut shell(
             r#"echo '[{"id":"wf-1"},{"nope":1},{"id":"wf-2","status":"open"}]'"#,
         ))
         .await
@@ -411,7 +438,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_list_where_nothing_parses_is_an_unexpected_shape() {
-        let error = run_work_gate(&mut shell(r#"echo '[{"nope":1}]'"#)).await;
+        let error = run(&mut shell(r#"echo '[{"nope":1}]'"#)).await;
         assert!(
             matches!(&error, Err(WorkGateProbeError::UnexpectedOutput { .. })),
             "{error:?}"

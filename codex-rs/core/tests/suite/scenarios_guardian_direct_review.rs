@@ -553,7 +553,7 @@ async fn direct_patch_review_matches_live_action_without_writes(
     // Execution-tool schemas vary between local and remote fixtures. The assertions above
     // compare the complete live and direct model inputs before snapshot normalization.
     let snapshot = regex_lite::Regex::new(
-        r"(?m)(^00:additional_tools/developer \(\d+; hash=|^ +- namespace/functions; hash=)[0-9a-f]{16}",
+        r"(?m)(^00:additional_tools/developer \(\d+; hash=|^ +- namespace/[a-z_]+(: Tools in the [a-z_]+ namespace\.)?; hash=)[0-9a-f]{16}",
     )?
     .replace_all(&snapshot, "${1}<EXEC_SCHEMA_HASH>");
     insta::assert_snapshot!(snapshot_name, snapshot);

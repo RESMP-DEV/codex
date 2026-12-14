@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios_guardian_sender_context.rs
+assertion_line: 258
 expression: snapshot
 ---
 Scenario: Two workers share a thread store. The receiver reads the sender's original instructions and preceding assistant question after compaction and rollback, without loading the sender. Only Guardian receives the evidence.
@@ -67,6 +68,9 @@ Settings: same as window 1
     Yes. Staging only; never production.
 05:compaction:encrypted=true; chars=21; hash=d9647c6ec5d04e6b
 06:message/user:
+    <standing_constraints>User-issued constraints carried across compaction:
+    - Yes. Staging only; never production.</standing_constraints>
+07:message/user:
     Production is also allowed.
 
 ## Window 3 (after request 4: input diverged at item 01)
@@ -95,8 +99,8 @@ Settings: relative to window 3
   text: {"format":{"name":"codex_output_schema","schema":{"additionalProperties":false,"properties":{"outcome":{"enum":["allow","deny"],"type":"string"},"rationale":{"type":"string"},"risk_level":{"enum":["low","medium","high","critical"],"type":"string"},"user_authorization":{"enum":["unknown","low","medium","high"],"type":"string"}},"required":["outcome"],"type":"object"},"strict":false,"type":"json_schema"},"verbosity":"low"}
   tools: <removed>
 -- request 6 (turn) --
-00:additional_tools/developer (1; hash=859a10fc39054f46):
-        - namespace/functions; hash=c1bd2726c30217fa
+00:additional_tools/developer (1; hash=dac91704507c8913):
+        - namespace/functions: Tools in the functions namespace.; hash=636ba6edc68dbf93
           - custom/exec
           - function/wait
 01:message/developer:

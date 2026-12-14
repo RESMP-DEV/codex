@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios_compaction_tests.rs
+assertion_line: 400
 expression: "context_snapshot::format_context_snapshot(\"Pending mail survives repeated /compact and cold resume, then normal inference acknowledges it for subsequent compaction.\",\n&[SnapshotEntry::captured(&requests[0]).labeled(\"Before /compact\"),\nSnapshotEntry::captured(&requests[1]).labeled(\"Remote /compact request\"),\nSnapshotEntry::captured(&requests[2]).labeled(\"Repeated /compact after resume\"),\nSnapshotEntry::captured(&requests[3]).labeled(\"First turn after /compact\"),\nSnapshotEntry::captured(&requests[4]).labeled(\"Compaction after mail was sampled\"),],\n&ContextSnapshotOptions::default().include_request_settings(),)"
 ---
 Scenario: Pending mail survives repeated /compact and cold resume, then normal inference acknowledges it for subsequent compaction.
@@ -16,8 +17,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn; Before /compact) --
-00:additional_tools/developer (3; hash=201f29b5f1f92e3f):
-        - namespace/functions; hash=7611e06869d676cc
+00:additional_tools/developer (3; hash=f9f7c03d6de9b1ee):
+        - namespace/functions: Tools in the functions namespace.; hash=10cf06620a5add53
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -100,8 +101,8 @@ Settings:
 ## Window 2 (after request 2: input diverged at item 07)
 Settings: same as window 1
 -- request 3 (compaction; Repeated /compact after resume) --
-00:additional_tools/developer (3; hash=201f29b5f1f92e3f):
-        - namespace/functions; hash=7611e06869d676cc
+00:additional_tools/developer (3; hash=f9f7c03d6de9b1ee):
+        - namespace/functions: Tools in the functions namespace.; hash=10cf06620a5add53
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -181,8 +182,8 @@ Settings: same as window 1
 ## Window 3 (after request 3: input diverged at item 02)
 Settings: same as window 1
 -- request 4 (turn; First turn after /compact) --
-00:additional_tools/developer (3; hash=201f29b5f1f92e3f):
-        - namespace/functions; hash=7611e06869d676cc
+00:additional_tools/developer (3; hash=f9f7c03d6de9b1ee):
+        - namespace/functions: Tools in the functions namespace.; hash=10cf06620a5add53
           - custom/exec
           - function/wait
           - function/request_user_input_async

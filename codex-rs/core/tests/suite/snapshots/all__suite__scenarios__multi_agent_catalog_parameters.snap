@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios.rs
+assertion_line: 2779
 expression: "context_snapshot::format_request_history_snapshot(description,\n&mock.requests(),\n&ContextSnapshotOptions::default().include_request_settings(),)"
 ---
 Scenario: Astra calls list_agents using the selected catalog parameter schema.
@@ -16,8 +17,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=7a1aee3fa5436681):
-        - namespace/functions; hash=7611e06869d676cc
+00:additional_tools/developer (3; hash=6dc8f415569c676c):
+        - namespace/functions: Tools in the functions namespace.; hash=10cf06620a5add53
           - custom/exec
           - function/wait
           - function/request_user_input_async

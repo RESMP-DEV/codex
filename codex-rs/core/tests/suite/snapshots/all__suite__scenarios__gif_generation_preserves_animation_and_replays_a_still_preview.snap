@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios.rs
+assertion_line: 558
 expression: "context_snapshot::format_request_history_snapshot(\"GIF generation exposes animation controls and guidance, preserves the animated artifact, and replays a still preview through a follow-up turn.\",\n&requests,\n&ContextSnapshotOptions::default().rewrite_known_segments().include_request_settings(),)"
 ---
 Scenario: GIF generation exposes animation controls and guidance, preserves the animated artifact, and replays a still preview through a follow-up turn.
@@ -16,8 +17,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=1eceb48fc2f46310):
-        - namespace/functions; hash=d4e82db084513a6a
+00:additional_tools/developer (3; hash=98ff038718d370b9):
+        - namespace/functions: Tools in the functions namespace.; hash=4e0d62b0a4119f3b
           - function/exec_command
           - function/write_stdin
           - custom/apply_patch

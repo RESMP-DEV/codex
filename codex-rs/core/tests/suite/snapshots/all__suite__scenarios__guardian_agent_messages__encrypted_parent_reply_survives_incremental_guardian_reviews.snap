@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios_guardian_agent_messages_tests.rs
+assertion_line: 454
 expression: snapshot
 ---
 Scenario: Both Guardian reviews contain the encrypted parent reply exactly once. With native MAv2 reviews enabled, the second review frames the pending send_message and its paired output. The ciphertext and verdicts are mocked.
@@ -29,8 +30,8 @@ Scenario: Both Guardian reviews contain the encrypted parent reply exactly once.
 
 ## Window 2 (after request 2: input diverged at item 00, settings changed (model, parallel_tool_calls, prompt_cache_key, reasoning, text, tools))
 -- request 3 (turn) --
-00:additional_tools/developer (1; hash=859a10fc39054f46):
-        - namespace/functions; hash=c1bd2726c30217fa
+00:additional_tools/developer (1; hash=dac91704507c8913):
+        - namespace/functions: Tools in the functions namespace.; hash=636ba6edc68dbf93
           - custom/exec
           - function/wait
 01:message/developer:
@@ -125,8 +126,8 @@ Scenario: Both Guardian reviews contain the encrypted parent reply exactly once.
 
 ## Window 4 (after request 4: input diverged at item 00, settings changed (model, parallel_tool_calls, prompt_cache_key, reasoning, text, tools))
 -- request 5 (turn) --
-00:additional_tools/developer (1; hash=859a10fc39054f46):
-        - namespace/functions; hash=c1bd2726c30217fa
+00:additional_tools/developer (1; hash=dac91704507c8913):
+        - namespace/functions: Tools in the functions namespace.; hash=636ba6edc68dbf93
           - custom/exec
           - function/wait
 01:message/developer:

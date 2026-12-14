@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios_incremental_tools_resume.rs
+assertion_line: 212
 expression: "context_snapshot::format_request_history_snapshot(\"Disabling incremental tools preserves updates in the existing window; after compaction the generated catalog survives resume.\",\n&requests,\n&ContextSnapshotOptions::default().rewrite_known_segments().include_request_settings(),)"
 ---
 Scenario: Disabling incremental tools preserves updates in the existing window; after compaction the generated catalog survives resume.
@@ -16,8 +17,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=b44756f2b8b84f6a):
-        - namespace/functions; hash=d4e82db084513a6a
+00:additional_tools/developer (2; hash=ad1d11621852d0c3):
+        - namespace/functions: Tools in the functions namespace.; hash=4e0d62b0a4119f3b
           - function/exec_command
           - function/write_stdin
           - custom/apply_patch
@@ -40,8 +41,8 @@ Settings:
 -- request 2 (turn) --
 05:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-06:additional_tools/developer (1; hash=b7fd89abae4195ad):
-        - namespace/functions; hash=174a13d856a6951d
+06:additional_tools/developer (1; hash=fec45119cc9005e2):
+        - namespace/functions: Tools in the functions namespace.; hash=64caefcd12a874c6
           - function/update_plan
 07:message/developer:
     The following tools are no longer available. Do not call them:
@@ -57,8 +58,8 @@ Settings:
 ## Window 2 (after request 3: input diverged at item 00)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=32e3b37fdc02fa1a):
-        - namespace/functions; hash=5adf6f5ac03f5c5a
+00:additional_tools/developer (2; hash=8d0ba7c7d25ea09f):
+        - namespace/functions: Tools in the functions namespace.; hash=f32f4a58e24d308b
           - function/update_plan
           - custom/apply_patch
           - function/view_image

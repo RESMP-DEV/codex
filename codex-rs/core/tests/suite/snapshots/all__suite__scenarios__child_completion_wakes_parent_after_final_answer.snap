@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios.rs
+assertion_line: 2430
 expression: "format!(\"{history}\\n\\nWoken parent mailbox:\\n{}\",\nserde_json::to_string_pretty(&mailbox)?,)"
 ---
 Scenario: The parent finishes at medium reasoning without persistent mode. A real child then completes its release check and wakes a new parent turn. Complete model streams are grouped as parent, then worker.
@@ -16,8 +17,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=4c16c43fd9239b73):
-        - namespace/functions; hash=7fe02d17aaa79e0c
+00:additional_tools/developer (3; hash=b7e20463aa259c14):
+        - namespace/functions: Tools in the functions namespace.; hash=441bd90b51f28037
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -57,8 +58,8 @@ Settings:
 ## Window 2 (after request 3: input diverged at item 00)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (3; hash=96aa7d11e84c729e):
-        - namespace/functions; hash=83f82954ca367353
+00:additional_tools/developer (3; hash=f3d5f4bbb3e49e51):
+        - namespace/functions: Tools in the functions namespace.; hash=24511d78d1942a3c
           - custom/exec
           - function/wait
           - function/list_agent_models

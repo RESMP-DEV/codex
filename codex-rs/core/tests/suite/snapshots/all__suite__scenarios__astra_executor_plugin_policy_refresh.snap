@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios.rs
+assertion_line: 2250
 expression: "context_snapshot::format_context_snapshot(description, &entries,\n&ContextSnapshotOptions::default().include_request_settings(),)"
 ---
 Scenario: Astra applies refreshed plugin policy to the next step while preserving earlier authorized skill context and tool output.
@@ -16,8 +17,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (request) --
-00:additional_tools/developer (3; hash=35de5345cce4d082):
-        - namespace/functions; hash=dcfe2bfabfacde9d
+00:additional_tools/developer (3; hash=714aae40222fc763):
+        - namespace/functions: Tools in the functions namespace.; hash=54e002035c845aea
           - custom/exec
           - function/wait
           - function/request_user_input_async

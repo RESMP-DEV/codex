@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios_guardian_direct_review.rs
+assertion_line: 559
 expression: snapshot
 ---
 Scenario: Live and direct Guardian review of a hook-rewritten patch; direct approval leaves the file unchanged.
@@ -23,7 +24,7 @@ Scenario: Live and direct Guardian review of a hook-rewritten patch; direct appr
 ## Window 2 (after request 1: input diverged at item 00, settings changed (model, parallel_tool_calls, prompt_cache_key, reasoning, text, tools))
 -- request 2 (turn) --
 00:additional_tools/developer (1; hash=<EXEC_SCHEMA_HASH>):
-        - namespace/functions; hash=<EXEC_SCHEMA_HASH>
+        - namespace/functions: Tools in the functions namespace.; hash=<EXEC_SCHEMA_HASH>
           - custom/exec
           - function/wait
 01:message/developer:
@@ -106,7 +107,7 @@ Scenario: Live and direct Guardian review of a hook-rewritten patch; direct appr
 ## Window 4 (after request 3: input diverged at item 00, settings changed (model, parallel_tool_calls, prompt_cache_key, reasoning, text, tools))
 -- request 4 (turn) --
 00:additional_tools/developer (1; hash=<EXEC_SCHEMA_HASH>):
-        - namespace/functions; hash=<EXEC_SCHEMA_HASH>
+        - namespace/functions: Tools in the functions namespace.; hash=<EXEC_SCHEMA_HASH>
           - custom/exec
           - function/wait
 01:message/developer:

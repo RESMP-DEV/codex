@@ -1,13 +1,14 @@
 ---
 source: core/tests/suite/scenarios.rs
+assertion_line: 3229
 expression: snapshot
 ---
 Scenario: Astra continues after new user input yields a running code cell, then waits for its result.
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=281da436e908a220):
-        - namespace/functions; hash=c1afd2dcb17838b1
+00:additional_tools/developer (3; hash=0f63606b11132a1b):
+        - namespace/functions: Tools in the functions namespace.; hash=fac3a9705aab430c
           - custom/exec
           - function/wait
           - function/request_user_input_async

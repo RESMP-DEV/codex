@@ -1,13 +1,14 @@
 ---
 source: core/tests/suite/scenarios.rs
+assertion_line: 1039
 expression: "context_snapshot::format_request_history_snapshot(\"Persistent renews the deadline at 12 and 24 hours without user input. The next turn starts its own budget at the same clock time.\",\n&requests, &ContextSnapshotOptions::default().rewrite_known_segments(),)"
 ---
 Scenario: Persistent renews the deadline at 12 and 24 hours without user input. The next turn starts its own budget at the same clock time.
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (4; hash=db7496de3eef848a):
-        - namespace/functions; hash=0fd0b8b78d51899b
+00:additional_tools/developer (4; hash=746922f5b66ba851):
+        - namespace/functions: Tools in the functions namespace.; hash=d4b83f4dc2b99d4e
           - function/exec_command
           - function/write_stdin
           - function/request_user_input_async

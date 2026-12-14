@@ -79,6 +79,43 @@ mod tests {
     use codex_protocol::plan_tool::StepStatus;
     use pretty_assertions::assert_eq;
 
+    fn plan_args(step: &str) -> UpdatePlanArgs {
+        UpdatePlanArgs {
+            explanation: None,
+            plan: vec![PlanItemArg {
+                step: step.to_string(),
+                status: StepStatus::InProgress,
+            }],
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_save_leaves_the_stored_plan_untouched() {
+        // The handler reports a failed save to the model instead of a new plan;
+        // that is only honest if the plan on disk is still the old one.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let thread_id = ThreadId::new();
+        save_plan(dir.path(), thread_id, &plan_args("Plan A")).expect("save plan A");
+
+        let plans_dir = dir.path().join("plans");
+        std::fs::set_permissions(&plans_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("make plans read-only");
+        let failed = save_plan(dir.path(), thread_id, &plan_args("Plan B"));
+        std::fs::set_permissions(&plans_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore plans directory");
+
+        assert!(
+            failed.is_err(),
+            "a read-only plans directory must fail the save"
+        );
+        let stored = load_plan(dir.path(), thread_id)
+            .expect("load")
+            .expect("plan A is still stored");
+        assert_eq!(stored.steps[0].step, "Plan A");
+    }
+
     #[test]
     fn save_and_load_round_trip() {
         let dir = tempfile::tempdir().expect("tempdir");

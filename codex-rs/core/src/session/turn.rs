@@ -239,16 +239,20 @@ pub(crate) async fn run_turn(
     prewarmed_client_session: Option<ModelClientSession>,
     cancellation_token: CancellationToken,
 ) -> CodexResult<Option<String>> {
-    if sess.is_resumed
-        && !sess
-            .plan_update_emitted
-            .load(std::sync::atomic::Ordering::Acquire)
-    {
+    if sess.is_resumed {
         match crate::plan_store::load_plan(&turn_context.config.codex_home, sess.thread_id) {
+            // compare_exchange makes the check and the claim one step, so two
+            // turns cannot both decide to emit the resumed plan.
             Ok(Some(doc))
-                if !sess
+                if sess
                     .plan_update_emitted
-                    .swap(true, std::sync::atomic::Ordering::AcqRel) =>
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_ok() =>
             {
                 sess.send_event(
                     &turn_context,

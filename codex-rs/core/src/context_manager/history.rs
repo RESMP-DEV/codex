@@ -1124,7 +1124,23 @@ impl ContextManager {
     pub(crate) fn remove_content_kind(&mut self, kind: &str) -> usize {
         let items = Arc::make_mut(&mut self.items);
         let before = items.len();
-        items.retain(|envelope| !item_has_content_kind(&envelope.item, kind));
+        // Items inside the server-reported prefix were counted in the last
+        // usage report. When one is removed, everything after it moves up by
+        // one, so the boundary moves with it; otherwise the first item after
+        // the removed one is never estimated.
+        let reported = self.last_server_reported_usage_item_count;
+        let mut index = 0_usize;
+        let mut removed_inside_reported = 0_usize;
+        items.retain(|envelope| {
+            let keep = !item_has_content_kind(&envelope.item, kind);
+            if !keep && index < reported {
+                removed_inside_reported += 1;
+            }
+            index += 1;
+            keep
+        });
+        self.last_server_reported_usage_item_count =
+            reported.saturating_sub(removed_inside_reported);
         let removed = before - items.len();
         if removed > 0 {
             self.history_version = self.history_version.saturating_add(1);

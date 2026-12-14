@@ -8,6 +8,7 @@ use super::session::Session;
 use super::turn_context::TurnContext;
 use crate::context::ContextualUserFragment;
 use crate::context::PlanContext;
+use codex_protocol::config_types::ModeKind;
 use codex_protocol::openai_models::ModelInfo;
 
 impl Session {
@@ -20,18 +21,22 @@ impl Session {
         turn_context: &TurnContext,
         model_info: &ModelInfo,
     ) {
-        let document =
-            match crate::plan_store::load_plan(&turn_context.config.codex_home, self.thread_id) {
-                Ok(document) => document,
-                Err(err) => {
-                    tracing::warn!(
-                        thread_id = %self.thread_id,
-                        error = %err,
-                        "failed to load the stored plan document"
-                    );
-                    None
-                }
-            };
+        // Load before touching history. A read error must not remove the plan
+        // block already in context: the stored plan exists and is unchanged.
+        let document = match crate::plan_store::load_plan(
+            &turn_context.config.codex_home,
+            self.thread_id,
+        ) {
+            Ok(document) => document,
+            Err(err) => {
+                tracing::warn!(
+                    thread_id = %self.thread_id,
+                    error = %err,
+                    "failed to load the stored plan document; keeping the plan block already in context"
+                );
+                return;
+            }
+        };
         {
             let mut state = self.state.lock().await;
             state.history.remove_content_kind(PlanContext::KIND);
@@ -39,8 +44,13 @@ impl Session {
         let Some(document) = document else {
             return;
         };
-        let item =
-            ContextualUserFragment::into(PlanContext::new(self.thread_id.to_string(), &document));
+        let update_plan_available =
+            turn_context.config.update_plan_enabled && turn_context.mode() != ModeKind::Plan;
+        let item = ContextualUserFragment::into(PlanContext::new(
+            self.thread_id.to_string(),
+            &document,
+            update_plan_available,
+        ));
         self.record_conversation_items(turn_context, model_info, std::slice::from_ref(&item))
             .await;
     }

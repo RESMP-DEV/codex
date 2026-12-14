@@ -2456,8 +2456,25 @@ spool_outputs = false
     #[test]
     fn plan_update_survives_local_compaction() {
         let big_output = "x".repeat(5_000);
+        let plan_document = crate::plan_store::PlanDocument {
+            explanation: None,
+            updated_at: "2026-12-14T00:00:00Z".to_string(),
+            steps: vec![],
+        };
+        let plan_block = ResponseItem::Message {
+            id: None,
+            role: "developer".to_string(),
+            content: vec![
+                crate::context::PlanContext::new("thread", &plan_document, true).render(),
+            ],
+            encrypted_content: None,
+            status: None,
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        };
         let mut items = vec![
             user_msg("start"),
+            ResponseItemEnvelope::new(plan_block),
             fn_call("call_plan", "update_plan", "{}"),
             fn_output("call_plan", Some("update_plan"), "Plan updated"),
         ];
@@ -2481,5 +2498,20 @@ spool_outputs = false
             &env.item,
             ResponseItem::FunctionCallOutput { call_id: Some(cid), .. } if cid == "call_plan"
         )));
+        // The plan block itself is world state, not a tool exchange: it is
+        // kept, so the model still holds the plan after the compaction.
+        assert!(
+            result.compacted_items.iter().any(|env| matches!(
+                &env.item,
+                ResponseItem::Message { role, content, .. }
+                    if role == "developer"
+                        && content.iter().any(|part| matches!(
+                            part,
+                            codex_protocol::models::ContentItem::InputText { text }
+                                if text.contains("<codex_plan_context>")
+                        ))
+            )),
+            "the plan context block should survive local compaction"
+        );
     }
 }

@@ -89,14 +89,23 @@ impl PlanHandler {
         }
 
         let args = parse_update_plan_arguments(&arguments)?;
-        if let Err(err) =
-            crate::plan_store::save_plan(&turn.config.codex_home, session.thread_id, &args)
+        // An ephemeral session promises to write no session files, so its plan
+        // lives in the conversation only.
+        if !turn.config.ephemeral
+            && let Err(err) =
+                crate::plan_store::save_plan(&turn.config.codex_home, session.thread_id, &args)
         {
             tracing::warn!(
                 thread_id = %session.thread_id,
                 error = %err,
                 "failed to persist plan document"
             );
+            // Reporting success here would leave the model and the operator on
+            // plan B while the stored plan, which the next turn restates, is
+            // still plan A.
+            return Err(FunctionCallError::RespondToModel(format!(
+                "the plan was not saved ({err}); the stored plan is unchanged"
+            )));
         }
         session
             .plan_update_emitted

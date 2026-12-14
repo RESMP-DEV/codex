@@ -4358,3 +4358,29 @@ fn text_only_items_count_decoded_content() {
 
     assert_eq!(estimated, "Hello, \"world\"!\nこんにちは".len() as i64);
 }
+
+#[test]
+fn removing_an_item_inside_the_reported_prefix_moves_the_boundary() {
+    // The server's usage report covers a prefix of the history. When an item
+    // inside that prefix is removed (the plan block is replaced every turn),
+    // every later item moves up, so the boundary must move with it.
+    let plan: ResponseItem =
+        crate::context::ContextualUserFragment::into(crate::context::PlanContext::new(
+            "thread",
+            &crate::plan_store::PlanDocument {
+                explanation: None,
+                updated_at: "2026-12-14T00:00:00Z".to_string(),
+                steps: Vec::new(),
+            },
+            true,
+        ));
+    let mut history = create_history_with_items(vec![plan, user_msg("a"), user_msg("b")]);
+    history.set_token_info_with_boundary(None, 3);
+
+    assert_eq!(
+        history.remove_content_kind(crate::context::PlanContext::KIND),
+        1
+    );
+    assert_eq!(history.raw_items().len(), 2);
+    assert_eq!(history.last_server_reported_usage_item_count, 2);
+}

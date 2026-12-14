@@ -101,8 +101,67 @@ async fn plan_context_is_absent_without_a_stored_plan() {
 }
 
 #[tokio::test]
-async fn plan_context_is_present_with_a_stored_plan() {
+async fn a_plan_load_error_keeps_the_block_already_in_context() {
+    // The stored plan is unchanged by a read failure, so the block the model
+    // already holds must survive it instead of being removed and not replaced.
+    let (session, mut turn_context) = make_session_and_context().await;
+    std::sync::Arc::make_mut(&mut turn_context.config).update_plan_enabled = true;
+    plan_store::save_plan(
+        &turn_context.config.codex_home,
+        session.thread_id,
+        &plan_args("Write the failing test"),
+    )
+    .expect("save plan");
+    record_plan_context(&session, &turn_context).await;
+    assert_eq!(
+        plan_blocks(session.clone_history().await.annotated_items()).len(),
+        1
+    );
+
+    std::fs::write(
+        plan_store::plan_file_path(&turn_context.config.codex_home, session.thread_id),
+        "not a plan document",
+    )
+    .expect("corrupt the stored plan");
+
+    record_plan_context(&session, &turn_context).await;
+
+    let blocks = plan_blocks(session.clone_history().await.annotated_items());
+    assert_eq!(
+        blocks.len(),
+        1,
+        "the existing block should be kept: {blocks:?}"
+    );
+    assert!(blocks[0].contains("Write the failing test"));
+}
+
+#[tokio::test]
+async fn plan_block_omits_the_reminder_when_update_plan_is_off() {
     let (session, turn_context) = make_session_and_context().await;
+    assert!(
+        !turn_context.config.update_plan_enabled,
+        "the harness default must leave update_plan off for this test"
+    );
+    plan_store::save_plan(
+        &turn_context.config.codex_home,
+        session.thread_id,
+        &plan_args("Write the failing test"),
+    )
+    .expect("save plan");
+
+    record_plan_context(&session, &turn_context).await;
+
+    let history = session.clone_history().await;
+    let blocks = plan_blocks(history.annotated_items());
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert!(blocks[0].contains("[in_progress] Write the failing test"));
+    assert!(!blocks[0].contains("call update_plan"), "{}", blocks[0]);
+}
+
+async fn plan_context_is_present_with_a_stored_plan() {
+    let (session, mut turn_context) = make_session_and_context().await;
+    // The reminder names update_plan, so it is only emitted when the tool is on.
+    std::sync::Arc::make_mut(&mut turn_context.config).update_plan_enabled = true;
     plan_store::save_plan(
         &turn_context.config.codex_home,
         session.thread_id,

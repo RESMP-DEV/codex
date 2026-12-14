@@ -22,18 +22,27 @@ pub(crate) struct PlanContext {
     updated_at: String,
     explanation: Option<String>,
     steps: Vec<PlanItemArg>,
+    /// False when `update_plan` cannot be called in this thread (the tool is
+    /// disabled, or the turn is in Plan mode, where the handler rejects it).
+    /// The plan stays visible; the sentence that asks for the call does not.
+    update_plan_available: bool,
 }
 
 impl PlanContext {
     /// Classification used to find and replace earlier plan blocks in history.
     pub(crate) const KIND: &str = "plan.context";
 
-    pub(crate) fn new(thread_id: impl Into<String>, document: &PlanDocument) -> Self {
+    pub(crate) fn new(
+        thread_id: impl Into<String>,
+        document: &PlanDocument,
+        update_plan_available: bool,
+    ) -> Self {
         Self {
             thread_id: thread_id.into(),
             updated_at: document.updated_at.clone(),
             explanation: document.explanation.clone(),
             steps: document.steps.clone(),
+            update_plan_available,
         }
     }
 
@@ -55,8 +64,10 @@ impl PlanContext {
                 step.step
             ));
         }
-        text.push_str(PLAN_REMINDER);
-        text.push('\n');
+        if self.update_plan_available {
+            text.push_str(PLAN_REMINDER);
+            text.push('\n');
+        }
         text
     }
 }
@@ -97,6 +108,20 @@ mod tests {
     use super::*;
     use codex_protocol::plan_tool::StepStatus;
 
+    #[test]
+    fn reminder_is_omitted_when_update_plan_cannot_be_called() {
+        let with_tool = PlanContext::new("thread", &document(), true).render_text();
+        let without_tool = PlanContext::new("thread", &document(), false).render_text();
+        assert!(with_tool.contains(PLAN_REMINDER));
+        assert!(!without_tool.contains(PLAN_REMINDER));
+        // The plan itself stays visible either way.
+        assert!(without_tool.contains("Write tests"));
+        assert_eq!(
+            with_tool.replace(&format!("{PLAN_REMINDER}\n"), ""),
+            without_tool
+        );
+    }
+
     fn document() -> PlanDocument {
         PlanDocument {
             explanation: Some("Ship the plan context".to_string()),
@@ -116,7 +141,7 @@ mod tests {
 
     #[test]
     fn renders_thread_id_update_time_steps_and_reminder() {
-        let context = PlanContext::new("thread-1", &document());
+        let context = PlanContext::new("thread-1", &document(), true);
         let text = context.render_text();
         assert!(text.contains("thread-1"), "{text}");
         assert!(text.contains("2026-12-13T00:00:00Z"), "{text}");

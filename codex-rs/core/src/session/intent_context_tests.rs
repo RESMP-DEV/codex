@@ -343,6 +343,75 @@ async fn the_turn_after_summary_compaction_keeps_the_root_ask_from_the_intent_fi
     );
 }
 
+#[tokio::test]
+async fn a_retained_anchor_is_replaced_by_one_holding_the_mid_turn_ask() {
+    // The replacement items carry the block an earlier pass retained. It was
+    // rendered before the ask that arrived during the compacting turn, so
+    // leaving it alone would drop that ask from the block and from the file.
+    let (session, turn_context) = make_session_and_context().await;
+    record_user_message(
+        &session,
+        &turn_context,
+        "u-1",
+        "Ensure compaction keeps asks.",
+    )
+    .await;
+    record_operator_intent_anchor(&session, &turn_context).await;
+    record_user_message(
+        &session,
+        &turn_context,
+        "u-mid",
+        "Keep the mid-turn operator ask.",
+    )
+    .await;
+    let retained = ResponseItemEnvelope::new(crate::context::ContextualUserFragment::into(
+        OperatorIntentAnchor::new(
+            session.thread_id.to_string(),
+            vec![crate::intent_store::IntentAsk {
+                text: "Ensure compaction keeps asks.".to_string(),
+            }],
+        ),
+    ));
+
+    let (window_number, window_ids) = session.advance_auto_compact_window().await;
+    session
+        .replace_compacted_history(
+            vec![
+                retained,
+                user_item("u-later", "Continue with the third operator ask."),
+            ],
+            turn_context.to_turn_context_item(),
+            WorldStateSnapshot::default(),
+            /*rejected_audio_file_ids*/ Default::default(),
+            CompactedHistoryMetadata {
+                input_goal_ids: Default::default(),
+                message: "summary".to_string(),
+                window_number,
+                window_ids,
+                compaction_response_id: None,
+                compaction_model_hash: None,
+                reviewer_compaction_hash: None,
+            },
+        )
+        .await;
+
+    let blocks = intent_blocks(session.clone_history().await.annotated_items());
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert!(
+        blocks[0].contains("Keep the mid-turn operator ask."),
+        "{blocks:?}"
+    );
+    let stored =
+        crate::intent_store::load_intent(&turn_context.config.codex_home, session.thread_id)
+            .expect("load intent")
+            .expect("intent document");
+    let stored_texts: Vec<&str> = stored.asks.iter().map(|ask| ask.text.as_str()).collect();
+    assert!(
+        stored_texts.contains(&"Keep the mid-turn operator ask."),
+        "{stored_texts:?}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_unreadable_intent_file_is_left_along_and_the_anchor_is_built_from_history() {

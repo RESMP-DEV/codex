@@ -10,7 +10,8 @@ use serde::Serialize;
 /// Maximum total byte size of ask text in one thread's intent document.
 pub const MAX_INTENT_ANCHOR_BYTES: usize = 2_048;
 
-/// One operator ask, normalized and truncated as the anchor renders it.
+/// One operator ask, normalized and bounded to the anchor's byte cap. The
+/// block renders a head and tail window of a long one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntentAsk {
     pub text: String,

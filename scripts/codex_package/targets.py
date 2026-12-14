@@ -184,6 +184,13 @@ def default_package_cache_root() -> Path:
 
     A variable that is set but empty or blank does not win: launchd exports
     empty strings, and an empty path resolves to the working directory.
+
+    `CODEX_PACKAGE_CACHE_ROOT` names the package cache itself and is used as it
+    is. `ALPHAHENG_CACHE_ROOT` is one machine cache shared by several caches,
+    so the package cache lives in its `codex-package` subdirectory. Both are
+    build configuration set by the operator or by the launcher, like
+    `CARGO_TARGET_DIR`: the paths are used as given and are not checked
+    against a list of allowed directories.
     """
     explicit = os.environ.get("CODEX_PACKAGE_CACHE_ROOT", "")
     if explicit.strip():

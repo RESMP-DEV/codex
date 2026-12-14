@@ -349,6 +349,17 @@ class DefaultCacheRootTest(unittest.TestCase):
                 v8.default_cache_root(), Path("/machine") / "codex-package"
             )
 
+    def test_empty_string_falls_through(self) -> None:
+        # Set to the empty string, as launchd exports it: the next priority wins.
+        with patch.dict(
+            "os.environ",
+            {"CODEX_PACKAGE_CACHE_ROOT": "", "ALPHAHENG_CACHE_ROOT": "/machine"},
+            clear=True,
+        ):
+            self.assertEqual(
+                v8.default_cache_root(), Path("/machine") / "codex-package"
+            )
+
     def test_dotslash_uses_the_same_root(self) -> None:
         # Both caches must resolve under one root, or one of them re-downloads
         # an artifact the other already verified.

@@ -1962,25 +1962,6 @@ async fn unavailable_slash_command_is_available_from_local_recall() {
 }
 
 #[tokio::test]
-async fn no_op_stub_slash_command_is_available_from_local_recall() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-
-    submit_composer_text(&mut chat, "/debug-m-drop");
-
-    let cells = drain_insert_history(&mut rx);
-    let rendered = cells
-        .iter()
-        .map(|cell| lines_to_single_string(cell))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        rendered.contains("Memory maintenance"),
-        "expected stub message, got: {rendered:?}"
-    );
-    assert_eq!(recall_latest_after_clearing(&mut chat), "/debug-m-drop");
-}
-
-#[tokio::test]
 async fn slash_exit_aliases_request_exit() {
     for command in [SlashCommand::Quit, SlashCommand::Exit] {
         let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
@@ -3323,28 +3304,6 @@ async fn slash_archive_cancellation_keeps_task_running() {
     assert!(chat.bottom_pane.is_task_running());
     assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
     assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
-}
-
-#[tokio::test]
-async fn slash_memory_maintenance_reports_stubbed_feature() {
-    for command in [SlashCommand::MemoryDrop, SlashCommand::MemoryUpdate] {
-        let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-
-        chat.dispatch_command(command);
-
-        let event = rx.try_recv().expect("expected unsupported-feature error");
-        match event {
-            AppEvent::InsertHistoryCell(cell) => {
-                let rendered = lines_to_single_string(&cell.display_lines(/*width*/ 80));
-                assert!(rendered.contains("Memory maintenance: Not available in TUI yet."));
-            }
-            other => panic!("expected InsertHistoryCell error, got {other:?}"),
-        }
-        assert!(
-            op_rx.try_recv().is_err(),
-            "expected no memory op to be sent"
-        );
-    }
 }
 
 #[tokio::test]

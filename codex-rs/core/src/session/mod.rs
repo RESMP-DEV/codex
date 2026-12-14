@@ -293,6 +293,21 @@ pub(crate) mod multi_agents;
 mod open_work;
 mod plan_context;
 mod plan_continuation;
+
+/// Whether the retained-context blocks (the operator intent anchor, the plan
+/// block, the open-work view) belong in this session's context.
+///
+/// They are for a session an operator drives. A guardian review runs on a copy
+/// of another thread's history, and a sub-agent starts from a machine-written
+/// brief: an anchor harvested from either restates machine-written prompts as
+/// outstanding operator asks, which is how a guardian approval request once
+/// appeared inside the guardian's own request.
+fn retained_context_applies(session_source: &SessionSource) -> bool {
+    !matches!(
+        session_source,
+        SessionSource::Internal(_) | SessionSource::SubAgent(_)
+    )
+}
 mod plugin_selection;
 pub(crate) mod prompts;
 mod realtime_handoff;

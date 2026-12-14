@@ -2,6 +2,9 @@
 
 use super::tests::make_session_and_context;
 use super::turn_context::TurnContext;
+use codex_features::Feature;
+use codex_login::CodexAuth;
+use codex_protocol::protocol::SessionSource;
 use crate::compact::CompactedHistoryMetadata;
 use crate::context::OperatorIntentAnchor;
 use crate::context::world_state::WorldStateSnapshot;
@@ -488,4 +491,33 @@ async fn a_corrupt_intent_file_is_rebuilt_from_history() {
             .expect("load intent")
             .expect("rebuilt document");
     assert_eq!(stored.asks[0].text, "Rebuild the anchor from history.");
+}
+
+#[test]
+fn retained_context_is_for_sessions_an_operator_drives() {
+    use codex_protocol::protocol::InternalSessionSource;
+    use codex_protocol::protocol::SubAgentSource;
+    use super::retained_context_applies;
+    use pretty_assertions::assert_eq;
+
+    for source in [
+        SessionSource::Cli,
+        SessionSource::VSCode,
+        SessionSource::Exec,
+        SessionSource::Mcp,
+        SessionSource::Custom("editor".to_string()),
+        SessionSource::Unknown,
+    ] {
+        assert_eq!(retained_context_applies(&source), true, "{source:?}");
+    }
+    // A guardian review and any sub-agent run on machine-written prompts: an
+    // anchor harvested there once put a guardian approval request inside the
+    // guardian's own request.
+    for source in [
+        SessionSource::Internal(InternalSessionSource::Guardian),
+        SessionSource::SubAgent(SubAgentSource::Other("guardian-reviewer".to_string())),
+        SessionSource::SubAgent(SubAgentSource::Review),
+    ] {
+        assert_eq!(retained_context_applies(&source), false, "{source:?}");
+    }
 }

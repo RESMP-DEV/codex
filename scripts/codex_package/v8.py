@@ -120,6 +120,22 @@ def resolved_v8_crate_version() -> str:
 
 
 def default_cache_root() -> Path:
+    """Where fetched V8 artifacts are cached.
+
+    An explicit `CODEX_PACKAGE_CACHE_ROOT` wins. Otherwise a machine cache
+    root (`ALPHAHENG_CACHE_ROOT`) is used when it is set, so a build started
+    by launchd (which has no session environment pointing elsewhere) finds the
+    same cache a shell build filled; a job once began a 24 MB download at
+    17 KB/s beside a verified copy. The system temp directory is the last
+    resort: it is per-user, not per-session, but nothing evicts from it
+    deliberately and a different TMPDIR misses it.
+    """
+    explicit = os.environ.get("CODEX_PACKAGE_CACHE_ROOT")
+    if explicit:
+        return Path(explicit)
+    machine = os.environ.get("ALPHAHENG_CACHE_ROOT")
+    if machine:
+        return Path(machine) / "codex-package"
     return Path(tempfile.gettempdir()) / "codex-package"
 
 

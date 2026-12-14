@@ -1,5 +1,6 @@
 import hashlib
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -310,3 +311,31 @@ class FetchCodexV8ArtifactsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DefaultCacheRootTest(unittest.TestCase):
+    def test_explicit_root_wins(self) -> None:
+        with patch.dict(
+            "os.environ",
+            {"CODEX_PACKAGE_CACHE_ROOT": "/explicit", "ALPHAHENG_CACHE_ROOT": "/machine"},
+        ):
+            self.assertEqual(v8.default_cache_root(), Path("/explicit"))
+
+    def test_machine_cache_root_is_used_when_set(self) -> None:
+        # A launchd job has no session environment; with the machine root set
+        # it finds the same cache a shell build filled.
+        with patch.dict(
+            "os.environ", {"ALPHAHENG_CACHE_ROOT": "/machine"}, clear=False
+        ):
+            os.environ.pop("CODEX_PACKAGE_CACHE_ROOT", None)
+            self.assertEqual(
+                v8.default_cache_root(), Path("/machine") / "codex-package"
+            )
+
+    def test_temp_directory_is_the_last_resort(self) -> None:
+        with patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("CODEX_PACKAGE_CACHE_ROOT", None)
+            os.environ.pop("ALPHAHENG_CACHE_ROOT", None)
+            self.assertEqual(
+                v8.default_cache_root(), Path(tempfile.gettempdir()) / "codex-package"
+            )

@@ -121,6 +121,7 @@ pub(crate) use node_repl_review_evidence::NodeReplReviewEvidenceMode;
 pub(crate) use node_repl_review_evidence::node_repl_review_evidence_mode;
 pub(crate) use open_work::OpenWorkView;
 pub(crate) use open_work::WorkGateItem;
+pub(crate) use open_work::is_open_work_item;
 pub(crate) use plan_context::PlanContext;
 pub(crate) use plugin_instructions::PluginInstructions;
 pub(crate) use realtime_delegation::RealtimeDelegation;

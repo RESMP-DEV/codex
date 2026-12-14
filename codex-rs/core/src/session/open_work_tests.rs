@@ -2,10 +2,15 @@
 //! does not, for the items this thread raised and the items others left open.
 
 use super::tests::make_session_and_context;
+use super::tests::make_session_and_context_with_auth_and_config_and_rx;
 use super::turn_context::TurnContext;
+use crate::compact::CompactedHistoryMetadata;
 use crate::context::OpenWorkView;
 use crate::context::WorkGateItem;
+use crate::context::world_state::WorldStateSnapshot;
+use codex_features::Feature;
 use codex_history::ResponseItemEnvelope;
+use codex_login::CodexAuth;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 
@@ -251,4 +256,70 @@ async fn the_probe_output_replaces_the_block_with_this_threads_items() {
     let blocks = blocks(&session).await;
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     assert!(blocks[0].contains("wf-probed"), "{blocks:?}");
+}
+
+fn user_item(id: &str, text: &str) -> ResponseItemEnvelope {
+    ResponseItemEnvelope::new(ResponseItem::Message {
+        status: None,
+        encrypted_content: None,
+        id: Some(codex_protocol::ResponseItemId::from_server(id.to_string())),
+        role: "user".to_string(),
+        content: vec![ContentItem::InputText {
+            text: text.to_string(),
+        }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    })
+}
+
+#[tokio::test]
+async fn a_summary_compaction_carries_the_open_work_block_over() {
+    // The block comes from a probe that must not run under the session lock,
+    // so the compaction carries the block the last probe recorded instead of
+    // asking again: the rest of the turn still sees what is open.
+    let (session, turn_context, _rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config
+                .features
+                .enable(Feature::RetainedOperatorContext)
+                .expect("enable retained operator context");
+        },
+    )
+    .await;
+    record_items(
+        &session,
+        &turn_context,
+        vec![gate_item(
+            "wf-own",
+            Some(&session.thread_id.to_string()),
+            None,
+        )],
+    )
+    .await;
+    assert_eq!(blocks(&session).await.len(), 1);
+
+    let (window_number, window_ids) = session.advance_auto_compact_window().await;
+    session
+        .replace_compacted_history(
+            vec![user_item("u-later", "Continue with the next step.")],
+            turn_context.to_turn_context_item(),
+            WorldStateSnapshot::default(),
+            /*rejected_audio_file_ids*/ Default::default(),
+            CompactedHistoryMetadata {
+                input_goal_ids: Default::default(),
+                message: "summary".to_string(),
+                window_number,
+                window_ids,
+                compaction_response_id: None,
+                compaction_model_hash: None,
+                reviewer_compaction_hash: None,
+            },
+        )
+        .await;
+
+    let blocks = blocks(&session).await;
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert!(blocks[0].contains("wf-own"), "{blocks:?}");
 }

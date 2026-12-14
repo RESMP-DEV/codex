@@ -5634,10 +5634,11 @@ impl Session {
                 );
             }
             // A summary compaction drops the retained-context blocks with the turn
-            // they were recorded in. They are put back from the per-thread
-            // stores, for the same sessions the turn path records them for: an
-            // internal or sub-agent session must not get an anchor harvested
-            // from the history it was handed.
+            // they were recorded in. They are put back for the same sessions the
+            // turn path records them for, so an internal or sub-agent session
+            // must not get an anchor harvested from the history it was handed:
+            // the anchor and the plan from the per-thread stores, the open-work
+            // view from the block its last probe recorded.
             //
             // The intent file keeps asks a summary compaction is about to drop.
             // The asks are merged from the pre-compaction history here, under
@@ -5692,16 +5693,33 @@ impl Session {
                     // adds it back.
                     let mut envelope =
                         ResponseItemEnvelope::new(crate::context::ContextualUserFragment::into(
-                            // No turn context here to tell whether update_plan can
-                            // be called, so the plan is restated without the
-                            // sentence that asks for the call; the next turn
-                            // adds it back.
                             crate::context::PlanContext::new(
                                 self.thread_id.to_string(),
                                 document,
                                 false,
                             ),
                         ));
+                    envelope
+                        .metadata
+                        .get_or_insert_default()
+                        .retain_across_windows = Some(true);
+                    items.push(envelope);
+                }
+                // The open-work view comes from a probe, which must not run
+                // under the session lock. The block the last probe recorded is
+                // carried over as it was, so the rest of this turn still sees
+                // what is open; the next turn's probe replaces it.
+                if !items
+                    .iter()
+                    .any(|item| crate::context::is_open_work_item(item))
+                    && let Some(previous) = state
+                        .history
+                        .annotated_items()
+                        .iter()
+                        .rev()
+                        .find(|envelope| crate::context::is_open_work_item(envelope))
+                {
+                    let mut envelope = previous.clone();
                     envelope
                         .metadata
                         .get_or_insert_default()

@@ -363,7 +363,18 @@ async fn a_retained_anchor_is_replaced_by_one_holding_the_mid_turn_ask() {
     // The replacement items carry the block an earlier pass retained. It was
     // rendered before the ask that arrived during the compacting turn, so
     // leaving it alone would drop that ask from the block and from the file.
-    let (session, turn_context) = make_session_and_context().await;
+    // The compaction carry belongs to the retained-context feature.
+    let (session, turn_context, _rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config
+                .features
+                .enable(Feature::RetainedOperatorContext)
+                .expect("enable retained operator context");
+        },
+    )
+    .await;
     record_user_message(
         &session,
         &turn_context,

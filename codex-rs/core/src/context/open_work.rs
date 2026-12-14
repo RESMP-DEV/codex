@@ -11,8 +11,10 @@
 use std::collections::HashMap;
 
 use super::ContextualUserFragment;
+use codex_history::ResponseItemEnvelope;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::models::input_text;
 use serde::Deserialize;
 
@@ -218,6 +220,22 @@ fn creation_order(a: &str, b: &str) -> std::cmp::Ordering {
         (Ok(a), Ok(b)) => a.cmp(&b),
         _ => a.cmp(b),
     }
+}
+
+/// Whether one item is an open-work block. A compaction pass uses it to carry
+/// the block the last probe recorded over a summary.
+pub(crate) fn is_open_work_item(envelope: &ResponseItemEnvelope) -> bool {
+    let ResponseItem::Message {
+        internal_chat_message_metadata_passthrough: Some(metadata),
+        ..
+    } = &envelope.item
+    else {
+        return false;
+    };
+    metadata
+        .content_item_kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.iter().any(|kind| kind.0 == OpenWorkView::KIND))
 }
 
 /// Whether an item counts as open. Status is matched case-insensitively and

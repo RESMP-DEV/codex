@@ -2,11 +2,14 @@
 //! start of every turn.
 //!
 //! The items come from `work-gate list --json`. The probe is bounded and a
-//! turn never blocks on it: any failure becomes an empty list. The failure is
-//! kept as a typed result until that point, so it reaches the log with its
-//! cause and a test can tell "nothing is open" from "the output changed shape".
+//! turn never blocks on it. A failed probe says nothing about the ledger, so
+//! the block recorded on an earlier turn is kept; only a successful empty list
+//! (or no installed tool) removes it. The failure is kept as a typed result
+//! until that point, so it reaches the log with its cause and a test can tell
+//! "nothing is open" from "the probe failed".
 //! The earlier block is removed first so the context holds exactly one.
 
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -19,6 +22,10 @@ use codex_protocol::openai_models::ModelInfo;
 
 /// How long the `work-gate` probe may run before it is abandoned.
 pub(super) const WORK_GATE_TIMEOUT: Duration = Duration::from_millis(750);
+
+/// Most bytes of `work-gate list` output that is read before the probe is
+/// treated as broken. The timeout bounds time, not size.
+pub(super) const WORK_GATE_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Where the toolbelt installs `work-gate`, used when the daemon's `PATH`
 /// does not carry `~/.local/bin`.
@@ -33,7 +40,9 @@ pub(super) enum WorkGateProbeError {
     TimedOut,
     /// It exited without success.
     ExitFailed { status: String, stderr: String },
-    /// It succeeded but stdout is not the list the view expects.
+    /// It printed more than [`WORK_GATE_MAX_OUTPUT_BYTES`].
+    TooLarge { bytes: usize },
+    /// It succeeded but nothing in stdout parsed as a list item.
     UnexpectedOutput {
         error: serde_json::Error,
         head: String,
@@ -52,6 +61,10 @@ impl std::fmt::Display for WorkGateProbeError {
             Self::ExitFailed { status, stderr } => {
                 write!(f, "work-gate list exited {status}: {stderr}")
             }
+            Self::TooLarge { bytes } => write!(
+                f,
+                "work-gate list printed {bytes} bytes, more than the {WORK_GATE_MAX_OUTPUT_BYTES} read"
+            ),
             Self::UnexpectedOutput { error, head } => {
                 write!(
                     f,
@@ -60,6 +73,12 @@ impl std::fmt::Display for WorkGateProbeError {
             }
         }
     }
+}
+
+/// What a probe produced: a list to render, or nothing to change.
+enum ProbeOutcome {
+    Items(Vec<WorkGateItem>),
+    KeepPrevious,
 }
 
 impl Session {
@@ -73,12 +92,9 @@ impl Session {
             Some(program) => {
                 let mut command = tokio::process::Command::new(program);
                 command.args(["list", "--json"]).kill_on_drop(true);
-                match run_work_gate(&mut command).await {
-                    Ok(items) => items,
-                    Err(err) => {
-                        tracing::debug!(error = %err, "treating the work-gate list as empty");
-                        Vec::new()
-                    }
+                match self.open_work_items_from(&mut command).await {
+                    ProbeOutcome::Items(items) => items,
+                    ProbeOutcome::KeepPrevious => return,
                 }
             }
             None => {
@@ -88,6 +104,40 @@ impl Session {
         };
         self.record_open_work_items(turn_context, model_info, items)
             .await;
+    }
+
+    /// Records the view from one probe command. A failed probe leaves the
+    /// history untouched. Tests pass a fake command here.
+    pub(super) async fn record_open_work_view_from(
+        &self,
+        turn_context: &TurnContext,
+        model_info: &ModelInfo,
+        command: &mut tokio::process::Command,
+    ) {
+        match self.open_work_items_from(command).await {
+            ProbeOutcome::Items(items) => {
+                self.record_open_work_items(turn_context, model_info, items)
+                    .await;
+            }
+            ProbeOutcome::KeepPrevious => {}
+        }
+    }
+
+    /// Runs the probe and maps a failure to "change nothing".
+    async fn open_work_items_from(&self, command: &mut tokio::process::Command) -> ProbeOutcome {
+        match run_work_gate(command).await {
+            Ok(items) => ProbeOutcome::Items(items),
+            Err(err) => {
+                // A failed probe says nothing about the ledger. Removing the
+                // block here would hide this thread's own open items for a
+                // turn, which is the opposite of what the block is for.
+                tracing::warn!(
+                    error = %err,
+                    "work-gate list failed; keeping the open-work block already in context"
+                );
+                ProbeOutcome::KeepPrevious
+            }
+        }
     }
 
     /// Replaces the earlier open-work block with one built from `items`.
@@ -118,23 +168,70 @@ impl Session {
     }
 }
 
-/// The `work-gate` executable: the first one on `PATH`, else the toolbelt's
-/// install location under the home directory.
+/// The `work-gate` executable: the first executable one on `PATH`, else the
+/// toolbelt's install location under the home directory.
 pub(super) fn work_gate_program() -> Option<PathBuf> {
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
+    work_gate_program_in(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// [`work_gate_program`] with its inputs as parameters, so the lookup is
+/// tested without the process environment.
+///
+/// Only absolute directories are consulted and only executable files are
+/// accepted. A relative or empty entry would resolve against the daemon's
+/// working directory, where a planted file named `work-gate` could stand in
+/// for the tool; a non-executable file of that name earlier on `PATH` would
+/// otherwise shadow a working install.
+pub(super) fn work_gate_program_in(
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(paths) = path {
+        for dir in std::env::split_paths(paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join("work-gate");
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
     }
-    let home = std::env::var_os("HOME")?;
-    let fallback = PathBuf::from(home).join(WORK_GATE_FALLBACK);
-    fallback.is_file().then_some(fallback)
+    let home = PathBuf::from(home?);
+    if !home.is_absolute() {
+        return None;
+    }
+    let fallback = home.join(WORK_GATE_FALLBACK);
+    is_executable_file(&fallback).then_some(fallback)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Runs `work-gate list --json` with a bounded timeout and parses its stdout.
+///
+/// Output beyond [`WORK_GATE_MAX_OUTPUT_BYTES`] is an error. Items are parsed
+/// one by one: an entry of an unexpected shape is skipped and counted, so one
+/// changed field does not discard the whole ledger. When nothing parses, the
+/// output is reported as an unexpected shape.
 pub(super) async fn run_work_gate(
     command: &mut tokio::process::Command,
 ) -> Result<Vec<WorkGateItem>, WorkGateProbeError> {
@@ -152,15 +249,53 @@ pub(super) async fn run_work_gate(
                 .collect(),
         });
     }
-    serde_json::from_slice::<Vec<WorkGateItem>>(&output.stdout).map_err(|error| {
+    if output.stdout.len() > WORK_GATE_MAX_OUTPUT_BYTES {
+        return Err(WorkGateProbeError::TooLarge {
+            bytes: output.stdout.len(),
+        });
+    }
+    let head = || {
+        String::from_utf8_lossy(&output.stdout)
+            .chars()
+            .take(120)
+            .collect()
+    };
+    let raw: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).map_err(|error| {
         WorkGateProbeError::UnexpectedOutput {
             error,
-            head: String::from_utf8_lossy(&output.stdout)
-                .chars()
-                .take(120)
-                .collect(),
+            head: head(),
         }
-    })
+    })?;
+    let mut items = Vec::with_capacity(raw.len());
+    let mut skipped = 0_usize;
+    let mut first_error = None;
+    for value in raw {
+        match serde_json::from_value::<WorkGateItem>(value) {
+            Ok(item) => items.push(item),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                skipped += 1;
+            }
+        }
+    }
+    if skipped > 0 {
+        tracing::debug!(
+            skipped,
+            kept = items.len(),
+            "work-gate list printed items of an unexpected shape"
+        );
+    }
+    if items.is_empty()
+        && let Some(error) = first_error
+    {
+        return Err(WorkGateProbeError::UnexpectedOutput {
+            error,
+            head: head(),
+        });
+    }
+    Ok(items)
 }
 
 #[cfg(test)]
@@ -237,24 +372,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_installed_tool_still_prints_the_expected_shape() {
-        let Some(program) = work_gate_program() else {
-            return; // nothing to probe on a machine without the toolbelt
-        };
-        let mut command = tokio::process::Command::new(program);
-        command.args(["list", "--json"]).kill_on_drop(true);
-        let items = run_work_gate(&mut command)
-            .await
-            .unwrap_or_else(|err| panic!("{err}"));
-        for item in &items {
-            assert!(!item.id.is_empty(), "{item:?}");
-            assert!(
-                matches!(
-                    item.status.as_deref(),
-                    None | Some("open") | Some("fixed") | Some("waived")
-                ),
-                "unknown status on {item:?}"
-            );
-        }
+    async fn output_beyond_the_cap_is_an_error_not_a_list() {
+        let script = format!(
+            "printf '%0.sx' $(seq 1 {}); echo",
+            WORK_GATE_MAX_OUTPUT_BYTES + 10
+        );
+        let error = run_work_gate(&mut shell(&script)).await;
+        assert!(
+            matches!(&error, Err(WorkGateProbeError::TooLarge { bytes }) if *bytes > WORK_GATE_MAX_OUTPUT_BYTES),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_entry_of_another_shape_is_skipped_not_fatal() {
+        let items = run_work_gate(&mut shell(
+            r#"echo '[{"id":"wf-1"},{"nope":1},{"id":"wf-2","status":"open"}]'"#,
+        ))
+        .await
+        .expect("the well-formed entries survive");
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec!["wf-1", "wf-2"]);
+    }
+
+    #[tokio::test]
+    async fn a_list_where_nothing_parses_is_an_unexpected_shape() {
+        let error = run_work_gate(&mut shell(r#"echo '[{"nope":1}]'"#)).await;
+        assert!(
+            matches!(&error, Err(WorkGateProbeError::UnexpectedOutput { .. })),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lookup_takes_only_an_executable_in_an_absolute_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let decoy = dir.path().join("work-gate");
+        std::fs::write(&decoy, "not a program").expect("write decoy");
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o644))
+            .expect("decoy stays non-executable");
+        let good_dir = dir.path().join("bin");
+        std::fs::create_dir(&good_dir).expect("mkdir");
+        let good = good_dir.join("work-gate");
+        std::fs::write(&good, "#!/bin/sh\nexit 0\n").expect("write program");
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755))
+            .expect("program is executable");
+
+        let joined = std::env::join_paths([
+            PathBuf::from("relative/dir"),
+            dir.path().to_path_buf(),
+            good_dir.clone(),
+        ])
+        .expect("join paths");
+
+        // The relative entry and the non-executable decoy are both skipped.
+        assert_eq!(
+            work_gate_program_in(Some(joined.as_os_str()), None),
+            Some(good)
+        );
+        // Nothing executable on PATH: the home fallback is used, never a decoy.
+        let home = dir.path().to_path_buf();
+        assert_eq!(work_gate_program_in(None, Some(home.as_os_str())), None);
+        let fallback_dir = home.join(".local/bin");
+        std::fs::create_dir_all(&fallback_dir).expect("mkdir fallback");
+        let fallback = fallback_dir.join("work-gate");
+        std::fs::write(&fallback, "#!/bin/sh\nexit 0\n").expect("write fallback");
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755))
+            .expect("fallback is executable");
+        assert_eq!(
+            work_gate_program_in(None, Some(home.as_os_str())),
+            Some(fallback)
+        );
     }
 }

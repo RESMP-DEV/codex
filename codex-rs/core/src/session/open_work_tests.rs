@@ -7,7 +7,6 @@ use crate::context::OpenWorkView;
 use crate::context::WorkGateItem;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::models::ContentItem;
-use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::ResponseItem;
 
 fn gate_item(id: &str, session: Option<&str>, cwd: Option<&str>) -> WorkGateItem {
@@ -17,6 +16,7 @@ fn gate_item(id: &str, session: Option<&str>, cwd: Option<&str>) -> WorkGateItem
         surface: Some("/repo/src/lib.rs".to_string()),
         reason: Some("build died mid-flight".to_string()),
         status: Some("open".to_string()),
+        created_at: None,
         cwd: cwd.map(str::to_string),
         session: session.map(str::to_string),
     }
@@ -156,35 +156,90 @@ async fn another_threads_item_is_shown_as_not_this_threads_to_close() {
     );
 }
 
+fn probe(script: &'static str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", script]).kill_on_drop(true);
+    command
+}
+
 #[tokio::test]
-async fn the_live_probe_leaves_a_fresh_directory_clean() {
-    // A new thread's directory holds no open item, so the real probe must
-    // produce no block for it, whatever other sessions left open elsewhere.
+async fn a_failed_probe_keeps_the_block_already_in_context() {
+    // A probe failure says nothing about the ledger. Removing the block would
+    // hide this thread's own open items for a turn.
     let (session, turn_context) = make_session_and_context().await;
+    record_items(
+        &session,
+        &turn_context,
+        vec![gate_item(
+            "wf-own",
+            Some(&session.thread_id.to_string()),
+            None,
+        )],
+    )
+    .await;
+    assert_eq!(blocks(&session).await.len(), 1);
+
+    for script in [
+        "exit 3",
+        "sleep 30",
+        "printf '%0.sx' $(seq 1 300000); echo",
+        "echo '[{\"nope\":1}]'",
+    ] {
+        session
+            .record_open_work_view_from(
+                &turn_context,
+                turn_context.model_info(),
+                &mut probe(script),
+            )
+            .await;
+        assert_eq!(
+            blocks(&session).await.len(),
+            1,
+            "a failing probe ({script}) must keep the block"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_successful_empty_list_removes_the_block() {
+    let (session, turn_context) = make_session_and_context().await;
+    record_items(
+        &session,
+        &turn_context,
+        vec![gate_item(
+            "wf-own",
+            Some(&session.thread_id.to_string()),
+            None,
+        )],
+    )
+    .await;
+    assert_eq!(blocks(&session).await.len(), 1);
 
     session
-        .record_open_work_view(&turn_context, turn_context.model_info())
+        .record_open_work_view_from(
+            &turn_context,
+            turn_context.model_info(),
+            &mut probe("echo '[]'"),
+        )
+        .await;
+
+    assert_eq!(blocks(&session).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn the_probe_output_replaces_the_block_with_this_threads_items() {
+    let (session, turn_context) = make_session_and_context().await;
+    let json = format!(
+        "echo '[{{\"id\":\"wf-probed\",\"status\":\"open\",\"session\":\"{}\"}}]'",
+        session.thread_id
+    );
+    // The script is owned by the test for the life of the call.
+    let script: &'static str = Box::leak(json.into_boxed_str());
+    session
+        .record_open_work_view_from(&turn_context, turn_context.model_info(), &mut probe(script))
         .await;
 
     let blocks = blocks(&session).await;
-    let kinds = session
-        .clone_history()
-        .await
-        .annotated_items()
-        .iter()
-        .filter_map(|envelope| match &envelope.item {
-            ResponseItem::Message {
-                internal_chat_message_metadata_passthrough: Some(metadata),
-                ..
-            } => metadata
-                .content_item_kinds
-                .as_ref()
-                .filter(|kinds| kinds.iter().any(|kind| kind.0 == OpenWorkView::KIND))
-                .cloned(),
-            _ => None,
-        })
-        .flatten()
-        .collect::<Vec<ContentItemKind>>();
-    assert_eq!(kinds.len(), blocks.len());
-    assert!(blocks.is_empty(), "{blocks:?}");
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert!(blocks[0].contains("wf-probed"), "{blocks:?}");
 }

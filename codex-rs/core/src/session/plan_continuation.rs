@@ -11,6 +11,9 @@
 //! progress since the previous one, and a turn gets at most a fixed number of
 //! reminders.
 
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
 use super::session::Session;
 use super::turn_context::TurnContext;
 use crate::plan_store::PlanDocument;
@@ -33,6 +36,48 @@ pub(super) const SOURCE: &str = "plan_continuation";
 /// Returns the hidden user-context item to record, or `None` when the turn
 /// should end. Internal sessions (memory consolidation and the like) have no
 /// operator waiting on a plan and are left alone.
+/// How many steps of a plan are not completed, for the telemetry line.
+fn unfinished_count(plan: &PlanDocument) -> usize {
+    plan.steps
+        .iter()
+        .filter(|step| !matches!(step.status, StepStatus::Completed))
+        .count()
+}
+
+/// Append one continuation decision to the broker's telemetry sink.
+///
+/// Best effort by design: telemetry must never break a turn, so every failure
+/// is ignored. The path is a parameter so a test can point it at a temp file.
+fn append_telemetry(path: &Path, reminders: usize, unfinished: usize, turn_id: &str) {
+    let at = chrono::Utc::now().to_rfc3339();
+    let line = format!(
+        "{{\"at\":\"{at}\",\"guard\":\"turn-continuation\",\"outcome\":\"continue\",\"action\":\"turn\",\"detail\":\"reminders={reminders} unfinished={unfinished} turn={turn_id}\"}}\n"
+    );
+    let Ok(mut handle) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    let _ = std::fs::File::write(&mut handle, line.as_bytes());
+}
+
+/// Record a continuation in the sink the guards also write to.
+fn record_continuation(reminders: usize, unfinished: usize, turn_id: &str) {
+    let path = std::env::var_os("PERMIT_EVENTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let mut path = match std::env::var_os("HOME") {
+                Some(home) => PathBuf::from(home),
+                None => PathBuf::from("/"),
+            };
+            path.push(".local/state/permctl/events.jsonl");
+            path
+        });
+    append_telemetry(&path, reminders, unfinished, turn_id);
+}
+
 pub(super) async fn continuation_item(
     sess: &Session,
     turn_context: &TurnContext,
@@ -68,6 +113,7 @@ pub(super) async fn continuation_item(
     }
     let tool_calls = sess.external_tool_call_count().await;
     let body = state.due(plan.as_ref(), last_message, tool_calls)?;
+    record_continuation(state.reminders(), plan.as_ref().map_or(0, unfinished_count), &turn_context.sub_id);
     let fragment = crate::context::InternalModelContextFragment::new(
         crate::context::InternalContextSource::from_static(SOURCE),
         body,
@@ -175,7 +221,8 @@ impl PlanContinuation {
         Some(render(&unfinished))
     }
 
-    /// Reminders issued so far in this turn.
+    
+/// Reminders issued so far in this turn.
     pub(super) fn reminders(&self) -> usize {
         self.reminders
     }
@@ -289,6 +336,20 @@ mod tests {
         // What a turn says is not what a turn does.
         assert!(!is_progress_call(&message("assistant")));
         assert!(!is_progress_call(&message("user")));
+    }
+
+    #[test]
+    fn telemetry_is_written_when_a_reminder_is_issued() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        append_telemetry(&path, 1, 2, "turn-1");
+        append_telemetry(&path, 2, 2, "turn-1");
+        let text = std::fs::read_to_string(&path).expect("read events");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"guard\":\"turn-continuation\""));
+        assert!(lines[0].contains("reminders=1 unfinished=2 turn=turn-1"));
+        assert!(lines[1].contains("reminders=2"));
     }
 
     #[test]

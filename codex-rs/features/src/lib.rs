@@ -155,6 +155,10 @@ pub enum Feature {
     UntrustedAsToolOutput,
     /// Record model-attempted tool calls in internal Responses metadata.
     ExecutedToolCallMetadata,
+    /// Restate the operator's asks, the stored plan, and the open work ledger
+    /// in the model's context each turn, and continue a turn that would end
+    /// while the plan has an unfinished step.
+    RetainedOperatorContext,
     /// Record executed tool calls and attach eligible connector results to their metadata.
     ConnectorToolResultPassthrough,
     /// Enable JavaScript code mode backed by the standalone host process.
@@ -1463,6 +1467,16 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::ExecutedToolCallMetadata,
         key: "executed_tool_call_metadata",
         stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::RetainedOperatorContext,
+        key: "retained_operator_context",
+        stage: Stage::Experimental {
+            name: "Retained operator context",
+            menu_description: "Keep the operator's asks, plan, and open work in context",
+            announcement: "Turns continue while the plan has unfinished steps",
+        },
         default_enabled: false,
     },
     FeatureSpec {

@@ -5480,7 +5480,11 @@ impl Session {
         // The intent file and the plan are read before the session lock: a
         // slow or hung codex_home must not stall every other task that needs
         // the lock, as the per-turn path already avoids.
-        let intent_inputs = if preserves_history {
+        let intent_inputs = if preserves_history
+            && self
+                .features
+                .enabled(codex_features::Feature::RetainedOperatorContext)
+        {
             // A brief lock for the path only; the reads run after it is released.
             let codex_home = self
                 .state

@@ -19,7 +19,6 @@ use codex_protocol::config_types::ModeKind;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::plan_tool::StepStatus;
-use codex_protocol::protocol::SessionSource;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;

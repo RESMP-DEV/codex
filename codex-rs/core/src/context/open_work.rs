@@ -50,8 +50,9 @@ pub(crate) struct WorkGateItem {
     pub(crate) reason: Option<String>,
     #[serde(default)]
     pub(crate) status: Option<String>,
-    /// When the item was raised. The oldest open item is listed first, so
-    /// "the first open item" is the one that has waited longest.
+    /// When the item was raised. Dated items are listed oldest first, so
+    /// "the first open item" is the one that has waited longest; an item
+    /// without a time is listed after them.
     #[serde(default)]
     pub(crate) created_at: Option<String>,
     #[serde(default)]
@@ -121,10 +122,17 @@ impl OpenWorkView {
         other_items: Vec<WorkGateItem>,
     ) -> Self {
         // `work-gate list` order is not a promise. Sort by creation time so
-        // the first item is the oldest; items without a time keep their order.
+        // the first item is the oldest. An item without a time is not older
+        // than everything else: it goes last and keeps its order there.
         let mut own_items = own_items;
         let mut other_items = other_items;
-        let by_creation = |a: &WorkGateItem, b: &WorkGateItem| a.created_at.cmp(&b.created_at);
+        let by_creation = |a: &WorkGateItem, b: &WorkGateItem| match (&a.created_at, &b.created_at)
+        {
+            (Some(a), Some(b)) => a.cmp(b),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
         own_items.sort_by(by_creation);
         other_items.sort_by(by_creation);
         Self {
@@ -184,10 +192,20 @@ fn is_open(status: Option<&str>) -> bool {
     let Some(status) = status else {
         return true;
     };
-    !matches!(
-        status.trim().to_ascii_lowercase().as_str(),
+    let normalized = status.trim().to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
         "fixed" | "waived" | "closed" | "done" | "cancelled" | "canceled"
-    )
+    ) {
+        return false;
+    }
+    if normalized != "open" {
+        tracing::debug!(
+            status = %status,
+            "work-gate item has a status this build does not know; treating it as open"
+        );
+    }
+    true
 }
 
 fn in_directory(
@@ -443,6 +461,18 @@ mod tests {
         let early_at = text.find("wf-early").expect("listed");
         let late_at = text.find("wf-late").expect("listed");
         assert!(early_at < late_at, "{text}");
+    }
+
+    #[test]
+    fn an_item_without_a_creation_time_is_listed_after_the_dated_ones() {
+        let mut undated = item("wf-undated", None, None);
+        undated.created_at = None;
+        let mut dated = item("wf-dated", None, None);
+        dated.created_at = Some("2026-12-14T02:00:00+00:00".to_string());
+        let text = OpenWorkView::new("thread-1", vec![undated, dated], vec![]).render_text();
+        let dated_at = text.find("wf-dated").expect("listed");
+        let undated_at = text.find("wf-undated").expect("listed");
+        assert!(dated_at < undated_at, "{text}");
     }
 
     #[test]

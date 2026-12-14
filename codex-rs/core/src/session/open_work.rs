@@ -1,8 +1,10 @@
 //! Injects the thread's open work-gate items into the model's context at the
 //! start of every turn.
 //!
-//! The items come from `work-gate list --json`. The probe is bounded and a
-//! turn never blocks on it. A failed probe says nothing about the ledger, so
+//! The items come from `work-gate list --json`. The probe is awaited at the
+//! start of the turn and is bounded by a timeout: a hanging tool delays the
+//! turn by at most that timeout, and a failed probe says nothing about the
+//! ledger, so
 //! the block recorded on an earlier turn is kept; only a successful empty list
 //! (or no installed tool) removes it. The failure is kept as a typed result
 //! until that point, so it reaches the log with its cause and a test can tell
@@ -311,6 +313,7 @@ mod tests {
         command
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_missing_binary_is_reported_as_not_started() {
         let mut command = tokio::process::Command::new("definitely-not-work-gate-binary");
@@ -321,6 +324,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_probe_is_abandoned_at_the_timeout() {
         let started = std::time::Instant::now();
@@ -335,6 +339,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_failing_exit_keeps_its_status_in_the_error() {
         let error = run_work_gate(&mut shell("echo boom >&2; exit 3")).await;
@@ -345,6 +350,7 @@ mod tests {
         assert!(error.unwrap_err().to_string().contains("boom"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn output_of_another_shape_is_reported_not_mistaken_for_an_empty_list() {
         let error = run_work_gate(&mut shell("echo '{\"items\": []}'")).await;
@@ -357,6 +363,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_printed_list_is_parsed_with_its_owner_fields() {
         let items = run_work_gate(&mut shell(
@@ -373,10 +380,13 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn output_beyond_the_cap_is_an_error_not_a_list() {
+        // Built from a stream, not from an argument list: a quarter of a
+        // million shell words would exceed the exec limit on Linux.
         let script = format!(
-            "printf '%0.sx' $(seq 1 {}); echo",
+            "head -c {} /dev/zero | tr '\\0' x",
             WORK_GATE_MAX_OUTPUT_BYTES + 10
         );
         let error = run_work_gate(&mut shell(&script)).await;
@@ -386,6 +396,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_entry_of_another_shape_is_skipped_not_fatal() {
         let items = run_work_gate(&mut shell(
@@ -397,6 +408,7 @@ mod tests {
         assert_eq!(ids, vec!["wf-1", "wf-2"]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_list_where_nothing_parses_is_an_unexpected_shape() {
         let error = run_work_gate(&mut shell(r#"echo '[{"nope":1}]'"#)).await;

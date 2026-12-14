@@ -162,6 +162,7 @@ fn probe(script: &'static str) -> tokio::process::Command {
     command
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_failed_probe_keeps_the_block_already_in_context() {
     // A probe failure says nothing about the ledger. Removing the block would
@@ -200,6 +201,7 @@ async fn a_failed_probe_keeps_the_block_already_in_context() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_successful_empty_list_removes_the_block() {
     let (session, turn_context) = make_session_and_context().await;
@@ -226,6 +228,7 @@ async fn a_successful_empty_list_removes_the_block() {
     assert_eq!(blocks(&session).await, Vec::<String>::new());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_probe_output_replaces_the_block_with_this_threads_items() {
     let (session, turn_context) = make_session_and_context().await;

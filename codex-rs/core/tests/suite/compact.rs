@@ -768,9 +768,7 @@ async fn summarize_context_three_requests_and_instructions(
                 // block the user issued is carried after it, outside the summary.
                 let summary_item = history
                     .iter()
-                    .map(|item| {
-                        serde_json::to_value(&item.item).expect("serialize compacted item")
-                    })
+                    .map(|item| serde_json::to_value(&item.item).expect("serialize compacted item"))
                     .find(|item| item["content"][0]["text"] == expected_summary_message)
                     .expect("compacted history should retain its summary");
                 let carried_constraints = history

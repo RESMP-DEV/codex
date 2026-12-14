@@ -1417,6 +1417,9 @@
             "retain_client_tool_outputs": {
               "type": "boolean"
             },
+            "retained_operator_context": {
+              "type": "boolean"
+            },
             "reuse_executor_config_for_mcp": {
               "type": "boolean"
             },
@@ -9162,6 +9165,9 @@
           "type": "boolean"
         },
         "retain_client_tool_outputs": {
+          "type": "boolean"
+        },
+        "retained_operator_context": {
           "type": "boolean"
         },
         "reuse_executor_config_for_mcp": {

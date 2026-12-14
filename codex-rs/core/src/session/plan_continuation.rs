@@ -41,6 +41,10 @@ pub(super) async fn continuation_item(
     last_message: Option<&str>,
 ) -> Option<ResponseItem> {
     if !turn_context.config.update_plan_enabled
+        || !turn_context
+            .config
+            .features
+            .enabled(codex_features::Feature::RetainedOperatorContext)
         || !super::retained_context_applies(&turn_context.session_source)
         || sess.work_budget().is_exhausted()
     {

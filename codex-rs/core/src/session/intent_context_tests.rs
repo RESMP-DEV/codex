@@ -1,7 +1,10 @@
 //! Tests for the per-turn operator intent anchor block.
 
 use super::tests::make_session_and_context;
+use super::tests::make_session_and_context_with_auth_and_config_and_rx;
 use super::turn_context::TurnContext;
+use codex_features::Feature;
+use codex_login::CodexAuth;
 use codex_protocol::protocol::SessionSource;
 use crate::compact::CompactedHistoryMetadata;
 use crate::context::OperatorIntentAnchor;
@@ -247,7 +250,18 @@ fn user_item(id: &str, text: &str) -> ResponseItemEnvelope {
 
 #[tokio::test]
 async fn the_turn_after_summary_compaction_keeps_the_root_ask_from_the_intent_file() {
-    let (session, turn_context) = make_session_and_context().await;
+    // The compaction carry belongs to the retained-context feature.
+    let (session, turn_context, _rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config
+                .features
+                .enable(Feature::RetainedOperatorContext)
+                .expect("enable retained operator context");
+        },
+    )
+    .await;
     record_user_message(
         &session,
         &turn_context,

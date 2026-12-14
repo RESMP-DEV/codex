@@ -9,6 +9,7 @@ use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_response_created;
+use codex_features::Feature;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 
@@ -38,7 +39,13 @@ async fn run_turn(model_responses: Vec<String>) -> Result<Vec<Value>> {
     let server = start_mock_server().await;
     let mock = responses::mount_sse_sequence(&server, model_responses).await;
     let fixture = test_codex()
-        .with_config(|config| config.update_plan_enabled = true)
+        .with_config(|config| {
+            config.update_plan_enabled = true;
+            config
+                .features
+                .enable(Feature::RetainedOperatorContext)
+                .expect("enable retained operator context");
+        })
         .with_model("gpt-5.4")
         .build(&server)
         .await?;

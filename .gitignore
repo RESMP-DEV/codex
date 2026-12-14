@@ -98,3 +98,8 @@ __pycache__/
 
 # Local semantic-search index
 .sindexer/
+# insta writes these beside a failing snapshot assertion. They are review
+# artifacts, never source: untracked, they made every worktree look dirty
+# and stamped package names with -dirty.
+*.snap.new
+*.pending-snap

@@ -90,15 +90,18 @@ test *args:
 # Core unit tests with the binary they drive. `cargo test -p codex-core` alone
 # never builds codex-code-mode-host (codex-core does not depend on it), so its
 # six host tests fail on a missing binary rather than on the code.
+[unix]
 test-core *args:
     {{ python }} {{ justfile_directory() }}/scripts/test_core.py "$@"
 
 # The whole `all` integration suite, with the helper binaries it spawns built
 # first and the file-descriptor soft limit raised.
+[unix]
 test-core-integration *args:
     {{ python }} {{ justfile_directory() }}/scripts/test_core.py --integration "$@"
 
 # The runner's own tests: the descriptor-limit handling in particular.
+[unix]
 test-core-runner:
     {{ python }} -m unittest discover -s {{ justfile_directory() }}/scripts/tests -p 'test_*.py'
 

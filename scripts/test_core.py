@@ -17,7 +17,8 @@ reasons that are not the code:
   how to fetch or find in its cache.
 
 This script raises the descriptor soft limit toward the hard limit, builds the
-three helpers with the assembler's V8 resolution, then runs the suite.
+helper binaries the chosen suite spawns with the assembler's V8 resolution,
+then runs the suite.
 
 Replaces: running `cargo test -p codex-core --lib` or `--test all` directly and
 reading missing-binary and TooManyOpenFiles failures as test failures.
@@ -45,9 +46,12 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from codex_package.targets import TARGET_SPECS, default_target  # noqa: E402
 from codex_package.v8 import resolve_codex_v8_cargo_env  # noqa: E402
 
-# (package, binary) pairs the suites spawn but cargo does not build for them.
+# (package, binary) pairs the unit suite spawns but cargo does not build for it.
 HELPER_BINS = (
     ("codex-code-mode-host", "codex-code-mode-host"),
+)
+# Only the `all` integration suite spawns these two.
+INTEGRATION_HELPER_BINS = (
     ("codex-rmcp-client", "test_stdio_server"),
     ("codex-cli", "codex"),
 )
@@ -84,6 +88,27 @@ def raise_fd_limit() -> int:
     return current
 
 
+def cargo_profile_flags(argv: list[str]) -> list[str]:
+    """The flags that decide where cargo puts a build.
+
+    A helper binary has to land in the same profile and target directory as
+    the tests that spawn it, or the suite looks for an executable that was
+    never built there.
+    """
+    flags: list[str] = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg in ("--target", "--profile") and index + 1 < len(argv):
+            flags.extend((arg, argv[index + 1]))
+            index += 2
+            continue
+        if arg == "--release":
+            flags.append(arg)
+        index += 1
+    return flags
+
+
 def main(argv: list[str]) -> int:
     integration = "--integration" in argv
     argv = [arg for arg in argv if arg != "--integration"]
@@ -94,10 +119,21 @@ def main(argv: list[str]) -> int:
         **resolve_codex_v8_cargo_env(TARGET_SPECS[default_target()]),
         "RUST_MIN_STACK": os.environ.get("RUST_MIN_STACK", RUST_MIN_STACK),
     }
-    for package, binary in HELPER_BINS:
-        build = ["cargo", "build", "-p", package, "--bin", binary]
+    helper_bins = HELPER_BINS + (INTEGRATION_HELPER_BINS if integration else ())
+    profile_flags = cargo_profile_flags(argv)
+    for package, binary in helper_bins:
+        build = ["cargo", "build", "-p", package, "--bin", binary, *profile_flags]
         print(f"+ {' '.join(build)}", flush=True)
-        subprocess.run(build, cwd=codex_rs, env=env, check=True)
+        try:
+            subprocess.run(build, cwd=codex_rs, env=env, check=True)
+        except subprocess.CalledProcessError as err:
+            # Report the failed command instead of a traceback from the runner.
+            print(
+                f"error: helper build failed (exit {err.returncode}): "
+                f"{' '.join(build)}",
+                file=sys.stderr,
+            )
+            return err.returncode if err.returncode > 0 else 1
     if integration:
         test = ["cargo", "test", "-p", "codex-core", "--test", "all", *argv]
     else:

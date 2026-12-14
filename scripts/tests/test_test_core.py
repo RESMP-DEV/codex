@@ -7,6 +7,7 @@ hard limit is impossible inside one process.
 
 from __future__ import annotations
 
+import resource
 import subprocess
 import sys
 import unittest
@@ -32,6 +33,17 @@ print("RESULT", test_core.raise_fd_limit())
 
 
 class RaiseFdLimitTest(unittest.TestCase):
+    def hard_limit_for(self, wanted: int) -> int:
+        """The hard limit to give the child, or skip when the machine's is lower.
+
+        Raising a hard limit is not permitted, so a child cannot be given a
+        hard limit above the one this process already has.
+        """
+        machine_hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        if machine_hard != resource.RLIM_INFINITY and machine_hard < wanted:
+            self.skipTest(f"hard limit {machine_hard} is below {wanted}")
+        return wanted
+
     def run_child(self, soft: int, hard: int) -> tuple[int, str]:
         proc = subprocess.run(
             [sys.executable, "-c", CHILD, str(SCRIPTS), str(soft), str(hard)],
@@ -44,7 +56,7 @@ class RaiseFdLimitTest(unittest.TestCase):
         return int(result[0].split()[1]), proc.stderr
 
     def test_hard_limit_above_the_target_stops_at_the_target(self) -> None:
-        current, stderr = self.run_child(256, 12288)
+        current, stderr = self.run_child(256, self.hard_limit_for(12288))
         self.assertEqual(current, MIN_FDS)
         self.assertNotIn("warning", stderr)
 
@@ -52,13 +64,13 @@ class RaiseFdLimitTest(unittest.TestCase):
         # `ulimit -n 4096` in a shell with an unlimited hard limit lowers the
         # hard limit too. The runner used to crash with "current limit exceeds
         # maximum limit" in that state, and a child inherits the lowered limit.
-        current, stderr = self.run_child(256, 4096)
+        current, stderr = self.run_child(256, self.hard_limit_for(4096))
         self.assertEqual(current, 4096)
         self.assertNotIn("warning", stderr)
 
     def test_hard_limit_too_low_for_the_suite_warns(self) -> None:
         # The launchd default (256) leaves the suite short; the runner says so.
-        current, stderr = self.run_child(256, 1024)
+        current, stderr = self.run_child(256, self.hard_limit_for(1024))
         self.assertEqual(current, 1024)
         self.assertIn("below", stderr)
 

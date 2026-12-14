@@ -16,7 +16,6 @@ use super::turn_context::TurnContext;
 use crate::plan_store::PlanDocument;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::plan_tool::StepStatus;
-use codex_protocol::protocol::SessionSource;
 
 /// Ceiling on reminders in one turn. The limit starts at twice the unfinished
 /// steps, so every remaining step gets a second pass, and this caps a model

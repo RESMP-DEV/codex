@@ -153,6 +153,9 @@ mod injected_agent_mail;
 #[path = "scenarios_dynamic_tools.rs"]
 mod dynamic_tools;
 
+#[path = "plan_continuation.rs"]
+mod plan_continuation;
+
 #[path = "scenarios_audio_file_tests.rs"]
 mod audio_file;
 

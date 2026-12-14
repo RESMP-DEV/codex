@@ -159,6 +159,56 @@ async fn plan_block_omits_the_reminder_when_update_plan_is_off() {
 }
 
 #[tokio::test]
+async fn removing_the_retained_blocks_clears_the_plan_and_the_open_work() {
+    // Used when the blocks do not belong in the session (feature off, or a
+    // reviewer/sub-agent session): what an earlier turn recorded must go.
+    let (session, mut turn_context) = make_session_and_context().await;
+    std::sync::Arc::make_mut(&mut turn_context.config).update_plan_enabled = true;
+    plan_store::save_plan(
+        &turn_context.config.codex_home,
+        session.thread_id,
+        &plan_args("Write the failing test"),
+    )
+    .expect("save plan");
+    record_plan_context(&session, &turn_context).await;
+    session
+        .record_open_work_items(
+            &turn_context,
+            turn_context.model_info(),
+            vec![crate::context::WorkGateItem {
+                id: "wf-own".to_string(),
+                kind: None,
+                surface: None,
+                reason: None,
+                status: Some("open".to_string()),
+                created_at: None,
+                cwd: None,
+                session: Some(session.thread_id.to_string()),
+            }],
+        )
+        .await;
+    assert_eq!(
+        plan_blocks(session.clone_history().await.annotated_items()).len(),
+        1
+    );
+
+    session.remove_retained_context_blocks().await;
+
+    assert_eq!(
+        plan_blocks(session.clone_history().await.annotated_items()),
+        Vec::<String>::new()
+    );
+    let mut state = session.state.lock().await;
+    for kind in [
+        crate::context::OperatorIntentAnchor::KIND,
+        crate::context::PlanContext::KIND,
+        crate::context::OpenWorkView::KIND,
+    ] {
+        assert_eq!(state.history.remove_content_kind(kind), 0, "{kind}");
+    }
+}
+
+#[tokio::test]
 async fn dropping_the_block_leaves_none_until_the_next_turn_records_it() {
     // The plan handler drops the stale block after a successful update; the
     // tool output carries the new plan, and the next turn records it.

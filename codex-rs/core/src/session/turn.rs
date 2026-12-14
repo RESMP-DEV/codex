@@ -554,12 +554,16 @@ pub(crate) async fn run_turn(
     // runs on a copy of another thread's history: an anchor harvested there
     // restates that thread's machine-written prompts (a guardian approval
     // request, for instance) as outstanding operator asks.
-    if super::retained_context_applies(&turn_context.session_source)
+    let retained_blocks = super::retained_context_applies(&turn_context.session_source)
         && turn_context
             .config
             .features
-            .enabled(codex_features::Feature::RetainedOperatorContext)
-    {
+            .enabled(codex_features::Feature::RetainedOperatorContext);
+    if !retained_blocks {
+        // Blocks an earlier turn recorded (the feature was on, or this history
+        // was recorded in another kind of session) must not keep being sent.
+        sess.remove_retained_context_blocks().await;
+    } else {
         sess.record_operator_intent_anchor(&turn_context, &first_step_context.settings.model_info)
             .await;
         sess.record_plan_context(&turn_context, &first_step_context.settings.model_info)

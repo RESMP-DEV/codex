@@ -760,13 +760,34 @@ async fn summarize_context_three_requests_and_instructions(
                 turn_context_count += 1;
             }
             RolloutItem::Compacted(ci) if ci.message == expected_summary_message => {
-                let summary_item = ci
+                let history = ci
                     .replacement_history
                     .as_ref()
-                    .and_then(|history| history.last())
+                    .expect("compaction should persist replacement history");
+                // The summary is not the last item: the standing-constraints
+                // block the user issued is carried after it, outside the summary.
+                let summary_item = history
+                    .iter()
+                    .map(|item| serde_json::to_value(&item.item).expect("serialize compacted item"))
+                    .find(|item| item["content"][0]["text"] == expected_summary_message)
                     .expect("compacted history should retain its summary");
-                let summary_item =
-                    serde_json::to_value(&summary_item.item).expect("serialize compacted summary");
+                let carried_constraints = history
+                    .last()
+                    .map(|item| {
+                        serde_json::to_value(&item.item).expect("serialize carried constraints")
+                    })
+                    .expect("compacted history should end with the carried constraints");
+                // Operator text stays operator text, so a later user message can lift it.
+                assert_eq!(carried_constraints["role"], "user");
+                let carried_text = carried_constraints["content"][0]["text"]
+                    .as_str()
+                    .expect("carried constraints carry text");
+                assert!(
+                    carried_text.contains(
+                        "<standing_constraints>User-issued constraints carried across compaction:\n- Do not deploy to production. Only inspect the configuration.</standing_constraints>"
+                    ),
+                    "summary compaction should restate the user's constraints: {carried_text}"
+                );
                 assert_eq!(
                     json!({
                         "role": summary_item["role"],

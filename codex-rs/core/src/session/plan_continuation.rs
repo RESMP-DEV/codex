@@ -14,10 +14,14 @@
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 use super::session::Session;
 use super::turn_context::TurnContext;
 use crate::plan_store::PlanDocument;
+use crate::responses_retry::ExhaustedResponseRetry;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::plan_tool::StepStatus;
 
 /// Ceiling on reminders in one turn. The limit starts at twice the unfinished
@@ -96,6 +100,125 @@ fn telemetry_path() -> PathBuf {
             path.push(".local/state/permctl/events.jsonl");
             path
         })
+}
+
+/// Record a retry that kept the turn open after a provider error.
+fn append_error_retry(path: &Path, wait: Duration, attempts: usize, turn_id: &str) {
+    let at = chrono::Utc::now().to_rfc3339();
+    let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+    let line = format!(
+        "{{\"at\":\"{at}\",\"guard\":\"turn-continuation\",\"outcome\":\"continue\",\"action\":\"error_retry\",\"detail\":\"wait_ms={wait_ms} attempts={attempts} turn={turn_id}\"}}\n"
+    );
+    let Ok(mut handle) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    let _ = std::fs::File::write(&mut handle, line.as_bytes());
+}
+
+/// Why a turn ended on an error, as a stable token for the sink.
+pub(super) fn end_reason(err: &CodexErr) -> &'static str {
+    match err.details() {
+        CodexErrorDetails::RetryLimit(_) => "turn_error:retry_limit",
+        CodexErrorDetails::ServerOverloaded => "turn_error:server_overloaded",
+        _ => "turn_error:other",
+    }
+}
+
+/// The retry budget for a turn's provider errors, shared with the reminder
+/// allowance: a plan with more unfinished steps earns more retries, and a
+/// finished plan earns none.
+pub(super) fn error_retry_limit(unfinished: usize) -> usize {
+    unfinished
+        .saturating_mul(2)
+        .clamp(MIN_REMINDERS, MAX_REMINDERS)
+}
+
+/// Record why a turn ended while the plan still had work, so no end is silent.
+///
+/// The continuation gate only runs on the normal completion path. Every other
+/// end names itself here, which is what makes an uncovered turn end
+/// diagnosable from the sink instead of from a guess.
+pub(super) fn record_end_reason(
+    sess: &Session,
+    turn_context: &TurnContext,
+    reason: &str,
+) {
+    let unfinished = match crate::plan_store::load_plan(
+        &turn_context.config.codex_home,
+        sess.thread_id(),
+    ) {
+        Ok(Some(plan)) => unfinished_count(&plan),
+        Ok(None) => 0,
+        Err(err) => {
+            tracing::warn!(
+                thread_id = %sess.thread_id(),
+                error = %err,
+                "failed to load the stored plan document while recording why the turn ended"
+            );
+            0
+        }
+    };
+    if unfinished == 0 {
+        return;
+    }
+    append_decline(&telemetry_path(), reason, unfinished, &turn_context.sub_id);
+}
+
+/// How long to wait before sampling again after a provider error.
+///
+/// A rate limit is not the model stopping: the plan still has work, and the
+/// provider said when to try again. The wait is the server's own deadline, and
+/// the count shares the reminder budget so a provider that never recovers
+/// cannot hold the turn open indefinitely.
+pub(super) fn error_retry(
+    sess: &Session,
+    turn_context: &TurnContext,
+    state: &mut PlanContinuation,
+    err: &CodexErr,
+) -> Option<Duration> {
+    if !matches!(
+        err.details(),
+        CodexErrorDetails::RetryLimit(_) | CodexErrorDetails::ServerOverloaded
+    ) {
+        return None;
+    }
+    let Ok(Some(plan)) = crate::plan_store::load_plan(
+        &turn_context.config.codex_home,
+        sess.thread_id(),
+    ) else {
+        return None;
+    };
+    let unfinished = unfinished_count(&plan);
+    if unfinished == 0 {
+        return None;
+    }
+    let limit = error_retry_limit(unfinished);
+    if state.error_retries >= limit {
+        return None;
+    }
+    // The advice is keyed by turn so a reused session cannot apply it twice.
+    let advice = sess
+        .services
+        .thread_extension_data
+        .get::<ExhaustedResponseRetry>()?;
+    if advice.turn_id != turn_context.sub_id {
+        return None;
+    }
+    let wait = advice
+        .retry_at?
+        .saturating_duration_since(tokio::time::Instant::now());
+    state.error_retries += 1;
+    append_error_retry(
+        &telemetry_path(),
+        wait,
+        state.error_retries,
+        &turn_context.sub_id,
+    );
+    Some(wait)
 }
 
 /// Record a continuation in the sink the guards also write to.
@@ -199,6 +322,7 @@ impl Session {
 #[derive(Debug, Default)]
 pub(super) struct PlanContinuation {
     reminders: usize,
+    error_retries: usize,
     limit: usize,
     steps_at_last_reminder: Option<String>,
     tool_calls_at_last_reminder: usize,
@@ -268,6 +392,11 @@ impl PlanContinuation {
     pub(super) fn reminders(&self) -> usize {
         self.reminders
     }
+
+/// Retries kept open after a provider error in this turn.
+pub(super) fn error_retries(&self) -> usize {
+    self.error_retries
+}
 }
 
 /// The unfinished steps with their statuses, independent of save timestamps.
@@ -584,5 +713,30 @@ mod tests {
                 .due(Some(&more), Some("Starting on second."), 4)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn an_error_end_names_its_cause() {
+        let limited = CodexErr::RetryLimit(codex_protocol::error::RetryLimitReachedError {
+            status: http::StatusCode::TOO_MANY_REQUESTS,
+            request_id: None,
+        });
+        assert_eq!(end_reason(&limited), "turn_error:retry_limit");
+        assert_eq!(
+            end_reason(&CodexErr::ServerOverloaded),
+            "turn_error:server_overloaded"
+        );
+        assert_eq!(
+            end_reason(&CodexErr::Io(std::io::Error::other("socket closed"))),
+            "turn_error:other"
+        );
+    }
+
+    #[test]
+    fn the_error_retry_budget_tracks_the_unfinished_steps() {
+        assert_eq!(error_retry_limit(0), MIN_REMINDERS);
+        assert_eq!(error_retry_limit(1), MIN_REMINDERS);
+        assert_eq!(error_retry_limit(20), MAX_REMINDERS);
+        assert_eq!(error_retry_limit(40), MAX_REMINDERS);
     }
 }

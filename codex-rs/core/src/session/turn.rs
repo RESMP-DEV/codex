@@ -774,7 +774,14 @@ pub(crate) async fn run_turn(
         }
         .await;
         match sampling_request_result {
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                super::plan_continuation::record_end_reason(
+                    &sess,
+                    &turn_context,
+                    "no_sampling_output",
+                );
+                return Ok(None);
+            }
             Ok(Some((sampling_request_output, notify_messages, next))) => {
                 guardian_budget_compacted = false;
 
@@ -930,6 +937,11 @@ pub(crate) async fn run_turn(
                                     return Err(err);
                                 }
                                 let error = err.to_codex_protocol_error();
+                                super::plan_continuation::record_end_reason(
+                                    &sess,
+                                    &turn_context,
+                                    "turn_error:compaction",
+                                );
                                 sess.emit_turn_error_lifecycle(
                                     turn_context.as_ref(),
                                     error.clone(),
@@ -1035,6 +1047,11 @@ pub(crate) async fn run_turn(
                                 return Err(err);
                             }
                             let error = err.to_codex_protocol_error();
+                            super::plan_continuation::record_end_reason(
+                                &sess,
+                                &turn_context,
+                                "turn_error:compaction",
+                            );
                             sess.emit_turn_error_lifecycle(
                                 turn_context.as_ref(),
                                 error.clone(),
@@ -1249,6 +1266,11 @@ pub(crate) async fn run_turn(
                     CodexErrorDetails::InvalidImageRequest()
                 ) =>
             {
+                super::plan_continuation::record_end_reason(
+                    &sess,
+                    &turn_context,
+                    "turn_error:invalid_image",
+                );
                 sess.track_turn_codex_error(turn_context.as_ref(), &codex_error);
                 let error = CodexErrorInfo::BadRequest;
                 sess.emit_turn_error_lifecycle(
@@ -1285,7 +1307,34 @@ pub(crate) async fn run_turn(
                 ) {
                     sess.conversation.retire_handoffs_for_misalignment().await;
                 }
+                // A provider rate limit is not the model stopping. The stored
+                // plan still has work and the server said when to try again, so
+                // keep the turn open and sample once more instead of ending it.
+                // Bounded by super::plan_continuation.
+                if let Some(wait) = super::plan_continuation::error_retry(
+                    &sess,
+                    &turn_context,
+                    &mut plan_continuation,
+                    &e,
+                ) {
+                    tracing::info!(
+                        turn_id = %turn_context.sub_id,
+                        ?wait,
+                        retries = plan_continuation.error_retries(),
+                        "continuing the turn after a provider error"
+                    );
+                    tokio::select! {
+                        _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                    continue;
+                }
                 let error = e.to_codex_protocol_error();
+                super::plan_continuation::record_end_reason(
+                    &sess,
+                    &turn_context,
+                    super::plan_continuation::end_reason(&e),
+                );
                 sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone(), e.details())
                     .await;
                 sess.track_turn_codex_error(turn_context.as_ref(), &e);

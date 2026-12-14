@@ -16,7 +16,7 @@ reasons that are not the code:
 - The code-mode host needs the V8 artifact, which the package assembler knows
   how to fetch or find in its cache.
 
-This script raises the descriptor soft limit to the hard limit, builds the
+This script raises the descriptor soft limit toward the hard limit, builds the
 three helpers with the assembler's V8 resolution, then runs the suite.
 
 Replaces: running `cargo test -p codex-core --lib` or `--test all` directly and
@@ -52,17 +52,36 @@ HELPER_BINS = (
     ("codex-cli", "codex"),
 )
 MIN_FDS = 10240
+# Below this the suite hits EMFILE, so say so instead of failing obscurely.
+# 256 is the macOS launchd default and is not enough.
+ENOUGH_FDS = 2048
 # The suite's own tests spawn deep futures; the justfile uses the same value.
 RUST_MIN_STACK = "8388608"
 
 
 def raise_fd_limit() -> int:
-    """Raise the descriptor soft limit to the hard limit (or MIN_FDS)."""
+    """Raise the descriptor soft limit to the hard limit, up to MIN_FDS.
+
+    Never target more than the hard limit: a caller that already lowered it
+    with `ulimit -n` (which lowers the hard limit too when it was unlimited)
+    would otherwise crash here with "current limit exceeds maximum limit".
+    Returns the limit in effect afterwards.
+    """
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    target = hard if hard != resource.RLIM_INFINITY and hard >= MIN_FDS else MIN_FDS
+    if hard == resource.RLIM_INFINITY:
+        target = MIN_FDS
+    else:
+        target = min(hard, MIN_FDS)
     if soft < target:
         resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
-    return resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    current = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    if current < ENOUGH_FDS:
+        print(
+            f"warning: file-descriptor limit is {current}, below {ENOUGH_FDS}; "
+            "tests may fail with TooManyOpenFiles",
+            file=sys.stderr,
+        )
+    return current
 
 
 def main(argv: list[str]) -> int:

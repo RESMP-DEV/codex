@@ -107,7 +107,9 @@ impl Session {
     }
 
     /// Records the view from one probe command. A failed probe leaves the
-    /// history untouched. Tests pass a fake command here.
+    /// history untouched. Tests pass a fake command here; production goes
+    /// through [`record_open_work_view`].
+    #[cfg(test)]
     pub(super) async fn record_open_work_view_from(
         &self,
         turn_context: &TurnContext,

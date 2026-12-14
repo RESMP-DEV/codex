@@ -293,6 +293,41 @@ pub(crate) mod multi_agents;
 mod open_work;
 mod plan_context;
 mod plan_continuation;
+
+/// Whether the retained-context blocks (the operator intent anchor, the plan
+/// block, the open-work view) belong in this session's context.
+///
+/// They are for a session an operator drives. A guardian review runs on a copy
+/// of another thread's history, and a sub-agent starts from a machine-written
+/// brief: an anchor harvested from either restates machine-written prompts as
+/// outstanding operator asks, which is how a guardian approval request once
+/// appeared inside the guardian's own request.
+fn retained_context_applies(session_source: &SessionSource) -> bool {
+    // Unknown is kept: it is what a source string this build does not
+    // recognize deserializes to, and a resumed operator thread must not lose
+    // its context for that. A new kind of session arrives as a named variant.
+    !session_source.is_non_root_agent()
+}
+
+impl Session {
+    /// Removes the retained-context blocks without recording new ones.
+    ///
+    /// Used when the blocks do not belong in this session: the feature is
+    /// off, or the session is a guardian review or a sub-agent. Blocks an
+    /// earlier turn recorded would otherwise be sent with every request for
+    /// the rest of the thread, because the only removal happens inside the
+    /// functions that record them.
+    pub(super) async fn remove_retained_context_blocks(&self) {
+        let mut state = self.state.lock().await;
+        for kind in [
+            crate::context::OperatorIntentAnchor::KIND,
+            crate::context::PlanContext::KIND,
+            crate::context::OpenWorkView::KIND,
+        ] {
+            state.history.remove_content_kind(kind);
+        }
+    }
+}
 mod plugin_selection;
 pub(crate) mod prompts;
 mod realtime_handoff;
@@ -5465,32 +5500,40 @@ impl Session {
         // The intent file and the plan are read before the session lock: a
         // slow or hung codex_home must not stall every other task that needs
         // the lock, as the per-turn path already avoids.
-        let intent_inputs = if preserves_history {
-            // A brief lock for the path only; the reads run after it is released.
-            let codex_home = self
-                .state
-                .lock()
-                .await
-                .session_configuration
-                .codex_home()
-                .clone();
-            let (stored, may_save) =
-                intent_context::stored_asks(codex_home.as_path(), self.thread_id).into_parts();
-            // Same plan the per-turn path reads, so an ask whose step
-            // completed does not come back in the block written below.
-            let stored_plan =
-                match crate::plan_store::load_plan(codex_home.as_path(), self.thread_id) {
-                    Ok(plan) => plan,
-                    Err(err) => {
-                        tracing::warn!(
-                            thread_id = %self.thread_id,
-                            error = %err,
-                            "failed to load the stored plan document at compaction"
-                        );
-                        None
-                    }
-                };
-            Some((codex_home, stored, may_save, stored_plan))
+        let intent_inputs = if preserves_history
+            && self
+                .features
+                .enabled(codex_features::Feature::RetainedOperatorContext)
+        {
+            // A brief lock for the path and the session source only; the
+            // reads run after it is released. An internal or sub-agent session
+            // gets none of these blocks, so it reads nothing.
+            let (codex_home, retained) = {
+                let state = self.state.lock().await;
+                (
+                    state.session_configuration.codex_home().clone(),
+                    retained_context_applies(&state.session_configuration.session_source),
+                )
+            };
+            retained.then(|| {
+                let (stored, may_save) =
+                    intent_context::stored_asks(codex_home.as_path(), self.thread_id).into_parts();
+                // Same plan the per-turn path reads, so an ask whose step
+                // completed does not come back in the block written below.
+                let stored_plan =
+                    match crate::plan_store::load_plan(codex_home.as_path(), self.thread_id) {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            tracing::warn!(
+                                thread_id = %self.thread_id,
+                                error = %err,
+                                "failed to load the stored plan document at compaction"
+                            );
+                            None
+                        }
+                    };
+                (codex_home, stored, may_save, stored_plan)
+            })
         } else {
             None
         };
@@ -5590,6 +5633,13 @@ impl Session {
                         .cloned(),
                 );
             }
+            // A summary compaction drops the retained-context blocks with the turn
+            // they were recorded in. They are put back for the same sessions the
+            // turn path records them for, so an internal or sub-agent session
+            // must not get an anchor harvested from the history it was handed:
+            // the anchor and the plan from the per-thread stores, the open-work
+            // view from the block its last probe recorded.
+            //
             // The intent file keeps asks a summary compaction is about to drop.
             // The asks are merged from the pre-compaction history here, under
             // the lock, and saved after it is released.
@@ -5615,6 +5665,61 @@ impl Session {
                     let mut envelope = ResponseItemEnvelope::new(
                         crate::context::ContextualUserFragment::into(anchor),
                     );
+                    envelope
+                        .metadata
+                        .get_or_insert_default()
+                        .retain_across_windows = Some(true);
+                    items.push(envelope);
+                }
+                // The plan block is not a tool exchange, so nothing else
+                // carries it across a summary. Put the stored plan back so the
+                // rest of this turn still holds it; the next turn replaces it.
+                if let Some(document) = stored_plan.as_ref()
+                    && !items.iter().any(|item| {
+                        matches!(
+                            &item.item,
+                            ResponseItem::Message {
+                                internal_chat_message_metadata_passthrough: Some(metadata),
+                                ..
+                            } if metadata.content_item_kinds.as_ref().is_some_and(|kinds| {
+                                kinds.iter().any(|kind| kind.0 == crate::context::PlanContext::KIND)
+                            })
+                        )
+                    })
+                {
+                    // No turn context here to tell whether update_plan can
+                    // be called, so the plan is restated without the
+                    // sentence that asks for the call; the next turn
+                    // adds it back.
+                    let mut envelope =
+                        ResponseItemEnvelope::new(crate::context::ContextualUserFragment::into(
+                            crate::context::PlanContext::new(
+                                self.thread_id.to_string(),
+                                document,
+                                false,
+                            ),
+                        ));
+                    envelope
+                        .metadata
+                        .get_or_insert_default()
+                        .retain_across_windows = Some(true);
+                    items.push(envelope);
+                }
+                // The open-work view comes from a probe, which must not run
+                // under the session lock. The block the last probe recorded is
+                // carried over as it was, so the rest of this turn still sees
+                // what is open; the next turn's probe replaces it.
+                if !items
+                    .iter()
+                    .any(|item| crate::context::is_open_work_item(item))
+                    && let Some(previous) = state
+                        .history
+                        .annotated_items()
+                        .iter()
+                        .rev()
+                        .find(|envelope| crate::context::is_open_work_item(envelope))
+                {
+                    let mut envelope = previous.clone();
                     envelope
                         .metadata
                         .get_or_insert_default()

@@ -1,13 +1,14 @@
 ---
 source: core/src/guardian/tests.rs
+assertion_line: 1898
 expression: "normalize_guardian_snapshot_paths(format_guardian_requests_snapshot(\"Guardian review request layout\",\n&[(\"Guardian Review Request\", &request)],))"
 ---
 Scenario: Guardian review request layout
 
 ## Window 1
 -- request 1 (request; Guardian Review Request) --
-00:additional_tools/developer (1; hash=859a10fc39054f46):
-        - namespace/functions; hash=c1bd2726c30217fa
+00:additional_tools/developer (1; hash=dac91704507c8913):
+        - namespace/functions: Tools in the functions namespace.; hash=636ba6edc68dbf93
           - custom/exec
           - function/wait
 01:message/developer:

@@ -1,17 +1,21 @@
 //! Tests for the per-turn operator intent anchor block.
 
 use super::tests::make_session_and_context;
+use super::tests::make_session_and_context_with_auth_and_config_and_rx;
 use super::turn_context::TurnContext;
 use crate::compact::CompactedHistoryMetadata;
 use crate::context::OperatorIntentAnchor;
 use crate::context::world_state::WorldStateSnapshot;
+use codex_features::Feature;
 use codex_history::ResponseItemEnvelope;
+use codex_login::CodexAuth;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::plan_tool::PlanItemArg;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
+use codex_protocol::protocol::SessionSource;
 use pretty_assertions::assert_eq;
 
 /// Returns the text of every intent anchor block in the model's history.
@@ -246,7 +250,18 @@ fn user_item(id: &str, text: &str) -> ResponseItemEnvelope {
 
 #[tokio::test]
 async fn the_turn_after_summary_compaction_keeps_the_root_ask_from_the_intent_file() {
-    let (session, turn_context) = make_session_and_context().await;
+    // The compaction carry belongs to the retained-context feature.
+    let (session, turn_context, _rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config
+                .features
+                .enable(Feature::RetainedOperatorContext)
+                .expect("enable retained operator context");
+        },
+    )
+    .await;
     record_user_message(
         &session,
         &turn_context,
@@ -348,7 +363,18 @@ async fn a_retained_anchor_is_replaced_by_one_holding_the_mid_turn_ask() {
     // The replacement items carry the block an earlier pass retained. It was
     // rendered before the ask that arrived during the compacting turn, so
     // leaving it alone would drop that ask from the block and from the file.
-    let (session, turn_context) = make_session_and_context().await;
+    // The compaction carry belongs to the retained-context feature.
+    let (session, turn_context, _rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config
+                .features
+                .enable(Feature::RetainedOperatorContext)
+                .expect("enable retained operator context");
+        },
+    )
+    .await;
     record_user_message(
         &session,
         &turn_context,
@@ -488,4 +514,33 @@ async fn a_corrupt_intent_file_is_rebuilt_from_history() {
             .expect("load intent")
             .expect("rebuilt document");
     assert_eq!(stored.asks[0].text, "Rebuild the anchor from history.");
+}
+
+#[test]
+fn retained_context_is_for_sessions_an_operator_drives() {
+    use super::retained_context_applies;
+    use codex_protocol::protocol::InternalSessionSource;
+    use codex_protocol::protocol::SubAgentSource;
+    use pretty_assertions::assert_eq;
+
+    for source in [
+        SessionSource::Cli,
+        SessionSource::VSCode,
+        SessionSource::Exec,
+        SessionSource::Mcp,
+        SessionSource::Custom("editor".to_string()),
+        SessionSource::Unknown,
+    ] {
+        assert_eq!(retained_context_applies(&source), true, "{source:?}");
+    }
+    // A guardian review and any sub-agent run on machine-written prompts: an
+    // anchor harvested there once put a guardian approval request inside the
+    // guardian's own request.
+    for source in [
+        SessionSource::Internal(InternalSessionSource::Guardian),
+        SessionSource::SubAgent(SubAgentSource::Other("guardian-reviewer".to_string())),
+        SessionSource::SubAgent(SubAgentSource::Review),
+    ] {
+        assert_eq!(retained_context_applies(&source), false, "{source:?}");
+    }
 }

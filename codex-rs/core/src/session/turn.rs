@@ -549,12 +549,28 @@ pub(crate) async fn run_turn(
     // Restate the stored plan after the turn's own input so the newest message
     // cannot displace the objective. The earlier block is replaced, not repeated.
     // The operator intent anchor is recorded first, so the plan block follows it.
-    sess.record_operator_intent_anchor(&turn_context, &first_step_context.settings.model_info)
-        .await;
-    sess.record_plan_context(&turn_context, &first_step_context.settings.model_info)
-        .await;
-    sess.record_open_work_view(&turn_context, &first_step_context.settings.model_info)
-        .await;
+    //
+    // Only for a session an operator drives. A guardian review or a sub-agent
+    // runs on a copy of another thread's history: an anchor harvested there
+    // restates that thread's machine-written prompts (a guardian approval
+    // request, for instance) as outstanding operator asks.
+    let retained_blocks = super::retained_context_applies(&turn_context.session_source)
+        && turn_context
+            .config
+            .features
+            .enabled(codex_features::Feature::RetainedOperatorContext);
+    if !retained_blocks {
+        // Blocks an earlier turn recorded (the feature was on, or this history
+        // was recorded in another kind of session) must not keep being sent.
+        sess.remove_retained_context_blocks().await;
+    } else {
+        sess.record_operator_intent_anchor(&turn_context, &first_step_context.settings.model_info)
+            .await;
+        sess.record_plan_context(&turn_context, &first_step_context.settings.model_info)
+            .await;
+        sess.record_open_work_view(&turn_context, &first_step_context.settings.model_info)
+            .await;
+    }
 
     if super::async_compaction::enabled(&sess, &turn_context) {
         let token_status = super::context_window::context_window_token_status(

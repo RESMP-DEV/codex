@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios_audio_file_tests.rs
+assertion_line: 158
 expression: snapshot
 ---
 Scenario: A host-provided file-audio transcript reaches the first Guardian review and is omitted after the audio expires.
@@ -23,8 +24,8 @@ Scenario: A host-provided file-audio transcript reaches the first Guardian revie
 
 ## Window 2 (after request 1: input diverged at item 00, settings changed (model, parallel_tool_calls, prompt_cache_key, reasoning, text, tools))
 -- request 2 (turn) --
-00:additional_tools/developer (1; hash=859a10fc39054f46):
-        - namespace/functions; hash=c1bd2726c30217fa
+00:additional_tools/developer (1; hash=dac91704507c8913):
+        - namespace/functions: Tools in the functions namespace.; hash=636ba6edc68dbf93
           - custom/exec
           - function/wait
 01:message/developer:
@@ -138,8 +139,8 @@ Scenario: A host-provided file-audio transcript reaches the first Guardian revie
 
 ## Window 5 (after request 5: input diverged at item 00, settings changed (model, parallel_tool_calls, prompt_cache_key, reasoning, text, tools))
 -- request 6 (turn) --
-00:additional_tools/developer (1; hash=859a10fc39054f46):
-        - namespace/functions; hash=c1bd2726c30217fa
+00:additional_tools/developer (1; hash=dac91704507c8913):
+        - namespace/functions: Tools in the functions namespace.; hash=636ba6edc68dbf93
           - custom/exec
           - function/wait
 01:message/developer:

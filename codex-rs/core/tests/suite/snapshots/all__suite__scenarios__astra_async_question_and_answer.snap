@@ -1,13 +1,14 @@
 ---
 source: core/tests/suite/scenarios.rs
+assertion_line: 1533
 expression: "context_snapshot::format_context_snapshot(\"Astra uses the catalog question schema to ask who a launch update is for, keeps working, and receives the user's answer in the active turn.\",\n&entries, &ContextSnapshotOptions::default().rewrite_known_segments(),)"
 ---
 Scenario: Astra uses the catalog question schema to ask who a launch update is for, keeps working, and receives the user's answer in the active turn.
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (4; hash=050816e3fb73b1a7):
-        - namespace/functions; hash=fabea3a73fba1913
+00:additional_tools/developer (4; hash=d61bf3acfb9a495e):
+        - namespace/functions: Tools in the functions namespace.; hash=552a5a9cad609540
           - custom/exec
           - function/wait
           - function/list_agent_models

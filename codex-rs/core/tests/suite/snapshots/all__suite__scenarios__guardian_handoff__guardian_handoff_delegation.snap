@@ -1,14 +1,14 @@
 ---
 source: core/tests/suite/scenarios_guardian_handoff.rs
-assertion_line: 40
+assertion_line: 49
 expression: snapshot
 ---
 Scenario: Complete Guardian request history: root delegates through alpha to leaf and separately to beta. Root handoffs to alpha update leaf immediately. Every branch keeps genuine root user messages, including cancellation followed by unrelated status questions. Handoff windows and the latest three root messages select assistant context. If compaction removes the handoff calls, the existing root context is used instead. The assessment is mocked.
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (1; hash=859a10fc39054f46):
-        - namespace/functions; hash=c1bd2726c30217fa
+00:additional_tools/developer (1; hash=dac91704507c8913):
+        - namespace/functions: Tools in the functions namespace.; hash=636ba6edc68dbf93
           - custom/exec
           - function/wait
 01:message/developer:

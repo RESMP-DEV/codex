@@ -1,13 +1,14 @@
 ---
 source: core/tests/suite/scenarios_partial_answers.rs
+assertion_line: 333
 expression: "context_snapshot::format_request_history_snapshot(\"A worker inherits the parent prefix, then receives its own window hint and instructions. Requests are grouped by parent, then child.\",\n&requests, &ContextSnapshotOptions::default().rewrite_known_segments())"
 ---
 Scenario: A worker inherits the parent prefix, then receives its own window hint and instructions. Requests are grouped by parent, then child.
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=647bb4b5dc9fbba7):
-        - namespace/functions; hash=ee3a32feb4f04b44
+00:additional_tools/developer (2; hash=851347e22392fd02):
+        - namespace/functions: Tools in the functions namespace.; hash=0204ee77be1d56d7
           - custom/exec
           - function/wait
           - function/new_context
@@ -64,8 +65,8 @@ Scenario: A worker inherits the parent prefix, then receives its own window hint
 
 ## Window 2 (after request 3: input diverged at item 13)
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=647bb4b5dc9fbba7):
-        - namespace/functions; hash=ee3a32feb4f04b44
+00:additional_tools/developer (2; hash=851347e22392fd02):
+        - namespace/functions: Tools in the functions namespace.; hash=0204ee77be1d56d7
           - custom/exec
           - function/wait
           - function/new_context

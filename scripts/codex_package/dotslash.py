@@ -7,7 +7,6 @@ import re
 import shutil
 import stat
 import tarfile
-import tempfile
 import time
 import zipfile
 from dataclasses import dataclass
@@ -15,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-from .targets import TargetSpec
+from .targets import TargetSpec, default_package_cache_root
 
 
 DOWNLOAD_TIMEOUT_SECS = 60
@@ -115,7 +114,8 @@ def load_manifest(manifest_path: Path) -> dict:
 
 
 def default_cache_root() -> Path:
-    return Path(tempfile.gettempdir()) / "codex-package"
+    """Where fetched DotSlash archives are cached: the package cache root."""
+    return default_package_cache_root()
 
 
 def archive_filename(url: str) -> str:

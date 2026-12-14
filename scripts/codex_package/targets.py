@@ -3,6 +3,7 @@
 import os
 import platform
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -168,3 +169,33 @@ def normalize_machine(machine: str) -> str:
     if machine in ("aarch64", "arm64"):
         return "aarch64"
     return machine
+
+
+def default_package_cache_root() -> Path:
+    """Where fetched package artifacts are cached.
+
+    An explicit `CODEX_PACKAGE_CACHE_ROOT` wins. Otherwise a machine cache
+    root (`ALPHAHENG_CACHE_ROOT`) is used when it is set, so a build started
+    by launchd (which has no session environment pointing elsewhere) finds the
+    same cache a shell build filled; a job once began a 24 MB download at
+    17 KB/s beside a verified copy. The system temp directory is the last
+    resort: it is per-user, not per-session, but nothing evicts from it
+    deliberately and a different TMPDIR misses it.
+
+    A variable that is set but empty or blank does not win: launchd exports
+    empty strings, and an empty path resolves to the working directory.
+
+    `CODEX_PACKAGE_CACHE_ROOT` names the package cache itself and is used as it
+    is. `ALPHAHENG_CACHE_ROOT` is one machine cache shared by several caches,
+    so the package cache lives in its `codex-package` subdirectory. Both are
+    build configuration set by the operator or by the launcher, like
+    `CARGO_TARGET_DIR`: the paths are used as given and are not checked
+    against a list of allowed directories.
+    """
+    explicit = os.environ.get("CODEX_PACKAGE_CACHE_ROOT", "")
+    if explicit.strip():
+        return Path(explicit)
+    machine = os.environ.get("ALPHAHENG_CACHE_ROOT", "")
+    if machine.strip():
+        return Path(machine) / "codex-package"
+    return Path(tempfile.gettempdir()) / "codex-package"

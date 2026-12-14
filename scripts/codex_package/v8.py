@@ -5,14 +5,13 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
-import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.request import urlopen
 
-from .targets import REPO_ROOT, TargetSpec
+from .targets import REPO_ROOT, TargetSpec, default_package_cache_root
 
 DOWNLOAD_TIMEOUT_SECS = 120
 V8_ARTIFACT_PROFILE = "ptrcomp_sandbox_release"
@@ -120,7 +119,8 @@ def resolved_v8_crate_version() -> str:
 
 
 def default_cache_root() -> Path:
-    return Path(tempfile.gettempdir()) / "codex-package"
+    """Where fetched V8 artifacts are cached: the package cache root."""
+    return default_package_cache_root()
 
 
 def verify_release_checksum_manifest(

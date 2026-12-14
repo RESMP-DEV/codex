@@ -566,17 +566,6 @@ async fn direct_call_metadata_during_compaction_respects_provider_support(
                 ev_assistant_message("seed", "done"),
                 ev_completed("seed-response"),
             ]),
-            // The plan still has an unfinished step, so core continues the
-            // turn instead of ending it here; the model now finishes the step.
-            sse(vec![
-                ev_function_call("finish-read", "update_plan", &arguments.to_string()),
-                ev_completed("finish-response"),
-            ]),
-            // A tool call is followed by one more sample for the closing message.
-            sse(vec![
-                ev_assistant_message("first-turn-done", "Finished the step."),
-                ev_completed("first-turn-done-response"),
-            ]),
             sse(vec![compact_output, ev_completed("compact-response")]),
             sse(vec![
                 ev_function_call("shared", "update_plan", &arguments.to_string()),
@@ -650,8 +639,8 @@ async fn direct_call_metadata_during_compaction_respects_provider_support(
     test.submit_turn("Update the plan").await?;
 
     let requests = mock.requests();
-    assert_eq!(requests.len(), 7);
-    let compact_request = &requests[4];
+    assert_eq!(requests.len(), 5);
+    let compact_request = &requests[2];
     assert_eq!(
         compact_request.inputs_of_type("compaction_trigger").len(),
         usize::from(remote_compaction == RemoteCompactionSupport::V2),
@@ -680,12 +669,12 @@ async fn direct_call_metadata_during_compaction_respects_provider_support(
         }
     }
     assert!(
-        requests[5]
+        requests[3]
             .input()
             .iter()
             .all(|item| item["call_id"] != "shared")
     );
-    let output = requests[6].function_call_output("shared");
+    let output = requests[4].function_call_output("shared");
     assert_eq!(output["output"], "Plan updated");
     let captured = test.codex.conversation_history_snapshot().await;
     let captured = serde_json::to_value(captured.items().collect::<Vec<_>>())?;

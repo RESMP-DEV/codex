@@ -310,3 +310,62 @@ class FetchCodexV8ArtifactsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DefaultCacheRootTest(unittest.TestCase):
+    def test_explicit_root_wins(self) -> None:
+        with patch.dict(
+            "os.environ",
+            {"CODEX_PACKAGE_CACHE_ROOT": "/explicit", "ALPHAHENG_CACHE_ROOT": "/machine"},
+            clear=True,
+        ):
+            self.assertEqual(v8.default_cache_root(), Path("/explicit"))
+
+    def test_machine_cache_root_is_used_when_set(self) -> None:
+        # A launchd job has no session environment; with the machine root set
+        # it finds the same cache a shell build filled.
+        with patch.dict(
+            "os.environ", {"ALPHAHENG_CACHE_ROOT": "/machine"}, clear=True
+        ):
+            self.assertEqual(
+                v8.default_cache_root(), Path("/machine") / "codex-package"
+            )
+
+    def test_temp_directory_is_the_last_resort(self) -> None:
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(
+                v8.default_cache_root(), Path(tempfile.gettempdir()) / "codex-package"
+            )
+
+    def test_empty_values_fall_through_to_the_next_priority(self) -> None:
+        # A variable that is set but empty must not win: an empty path
+        # resolves to the working directory.
+        with patch.dict(
+            "os.environ",
+            {"CODEX_PACKAGE_CACHE_ROOT": "   ", "ALPHAHENG_CACHE_ROOT": "/machine"},
+            clear=True,
+        ):
+            self.assertEqual(
+                v8.default_cache_root(), Path("/machine") / "codex-package"
+            )
+
+    def test_empty_string_falls_through(self) -> None:
+        # Set to the empty string, as launchd exports it: the next priority wins.
+        with patch.dict(
+            "os.environ",
+            {"CODEX_PACKAGE_CACHE_ROOT": "", "ALPHAHENG_CACHE_ROOT": "/machine"},
+            clear=True,
+        ):
+            self.assertEqual(
+                v8.default_cache_root(), Path("/machine") / "codex-package"
+            )
+
+    def test_dotslash_uses_the_same_root(self) -> None:
+        # Both caches must resolve under one root, or one of them re-downloads
+        # an artifact the other already verified.
+        from codex_package import dotslash
+
+        with patch.dict(
+            "os.environ", {"ALPHAHENG_CACHE_ROOT": "/machine"}, clear=True
+        ):
+            self.assertEqual(dotslash.default_cache_root(), v8.default_cache_root())

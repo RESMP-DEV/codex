@@ -1136,6 +1136,7 @@ fn is_world_state_developer_kind(kind: &ContentItemKind) -> bool {
             | "permissions.approved_command_prefix_saved"
             | "skills.catalog"
             | "memories.instructions"
+            | "plan.context"
     ) || kind.0.ends_with(".instructions")
 }
 
@@ -2450,5 +2451,90 @@ spool_outputs = false
             permissions_kind_count <= 1,
             "expected at most 1 permissions.instructions part, got {permissions_kind_count}"
         );
+    }
+
+    #[test]
+    fn plan_update_survives_local_compaction() {
+        let big_output = "x".repeat(5_000);
+        let plan_document = crate::plan_store::PlanDocument {
+            explanation: None,
+            updated_at: "2026-12-14T00:00:00Z".to_string(),
+            steps: vec![],
+        };
+        // The plan block as history holds it: a developer message that
+        // carries the plan context kind, which is how world state is found.
+        let plan_block = ResponseItem::Message {
+            id: None,
+            role: "developer".to_string(),
+            content: vec![crate::context::ContextualUserFragment::render(
+                &crate::context::PlanContext::new("thread", &plan_document, true),
+            )],
+            encrypted_content: None,
+            status: None,
+            phase: None,
+            internal_chat_message_metadata_passthrough: Some(
+                codex_protocol::models::InternalChatMessageMetadataPassthrough {
+                    content_item_kinds: Some(vec![codex_protocol::models::ContentItemKind(
+                        crate::context::PlanContext::KIND.to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            ),
+        };
+        let mut items = vec![
+            user_msg("start"),
+            ResponseItemEnvelope::new(plan_block),
+            fn_call("call_plan", "update_plan", "{}"),
+            fn_output("call_plan", Some("update_plan"), "Plan updated"),
+        ];
+        for i in 0..10 {
+            let call_id = format!("call_shell_{i}");
+            items.push(fn_call(&call_id, "shell", r#"{"command":"cargo test"}"#));
+            items.push(fn_output(&call_id, None, &big_output));
+        }
+        let cfg = LocalEpochCompactionConfig {
+            keep_recent_steps: 2,
+            min_output_bytes: 1_024,
+            ..LocalEpochCompactionConfig::default()
+        };
+        let result = compact_history_locally(&items, &cfg, None);
+        assert!(result.evicted_outputs > 0);
+        assert!(result.compacted_items.iter().any(|env| matches!(
+            &env.item,
+            ResponseItem::FunctionCall { call_id, .. } if call_id == "call_plan"
+        )));
+        assert!(result.compacted_items.iter().any(|env| matches!(
+            &env.item,
+            ResponseItem::FunctionCallOutput { call_id: Some(cid), .. } if cid == "call_plan"
+        )));
+        // The block is still there after the compaction. That alone does not
+        // pin why: a mutation that removes the kind from the world-state list
+        // leaves this passing, so the rule itself is asserted directly below.
+        assert!(
+            result.compacted_items.iter().any(|env| {
+                matches!(
+                    &env.item,
+                    ResponseItem::Message {
+                        internal_chat_message_metadata_passthrough: Some(metadata),
+                        ..
+                    } if metadata.content_item_kinds.as_ref().is_some_and(|kinds| {
+                        kinds.iter().any(|kind| kind.0 == crate::context::PlanContext::KIND)
+                    })
+                )
+            }),
+            "the plan context block should survive local compaction"
+        );
+    }
+
+    #[test]
+    fn the_plan_context_block_is_classified_as_world_state() {
+        // The rule that keeps the plan block across a window: it is world
+        // state, by kind. Removing "plan.context" from the list fails this.
+        assert!(is_world_state_developer_kind(
+            &codex_protocol::models::ContentItemKind(crate::context::PlanContext::KIND.to_string(),)
+        ));
+        assert!(!is_world_state_developer_kind(
+            &codex_protocol::models::ContentItemKind("custom.ordinary".to_string(),)
+        ));
     }
 }

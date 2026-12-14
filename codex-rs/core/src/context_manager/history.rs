@@ -1117,6 +1117,60 @@ impl ContextManager {
         }
     }
 
+    /// Removes model-visible items classified with the given content kind.
+    ///
+    /// Context that must stay singular uses this so a newer copy replaces the
+    /// earlier one instead of leaving two blocks in the model's context.
+    pub(crate) fn remove_content_kind(&mut self, kind: &str) -> usize {
+        let items = Arc::make_mut(&mut self.items);
+        let before = items.len();
+        // The server's usage report covers a prefix of the history. Removing
+        // an item inside that prefix moves everything after it up by one, so
+        // the boundary moves with it. Recomputing it from the last
+        // model-generated item instead would count an unreported tail as
+        // reported whenever no model item remains.
+        let reported = self.last_server_reported_usage_item_count;
+        let model_output = self.last_model_output_item_count;
+        let mut removed_inside_reported = 0_usize;
+        let mut removed_before_model_output = 0_usize;
+        let mut index = 0_usize;
+        items.retain(|envelope| {
+            let keep = !item_has_content_kind(&envelope.item, kind);
+            if !keep {
+                if index < reported {
+                    removed_inside_reported += 1;
+                }
+                if model_output.is_some_and(|count| index < count) {
+                    removed_before_model_output += 1;
+                }
+            }
+            index += 1;
+            keep
+        });
+        self.last_server_reported_usage_item_count =
+            reported.saturating_sub(removed_inside_reported);
+        // The model-output boundary moves for the same reason. Left as it was,
+        // the next usage report would cover more items than the history holds
+        // (`update_token_info` takes the larger of the two counts), which would
+        // hide everything appended after the removal.
+        self.last_model_output_item_count =
+            model_output.map(|count| count.saturating_sub(removed_before_model_output));
+        let removed = before - items.len();
+        if removed > 0 {
+            // Same bookkeeping as every other removal path for the rest: a
+            // diff against a baseline that still holds the removed content
+            // would be wrong, and the review projection recorded items that
+            // are gone.
+            self.world_state_baseline = None;
+            if let Some(review_history) = &mut self.review_history {
+                review_history.invalidate_projection();
+            }
+            self.history_version = self.history_version.saturating_add(1);
+            self.guardian_evidence_changes.notify();
+        }
+        removed
+    }
+
     #[cfg(test)]
     pub(crate) fn replace(&mut self, items: Vec<ResponseItem>) {
         self.replace_annotated(items.into_iter().map(ResponseItemEnvelope::new).collect());
@@ -1530,6 +1584,21 @@ fn is_api_message(message: &ResponseItem, metadata: Option<&CodexHarnessMetadata
         ResponseItem::CompactionTrigger { .. } => false,
         ResponseItem::Other => false,
     }
+}
+
+/// Whether the item carries a content part classified with the given kind.
+fn item_has_content_kind(item: &ResponseItem, kind: &str) -> bool {
+    let ResponseItem::Message {
+        internal_chat_message_metadata_passthrough: Some(metadata),
+        ..
+    } = item
+    else {
+        return false;
+    };
+    metadata
+        .content_item_kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.iter().any(|item_kind| item_kind.0 == kind))
 }
 
 fn estimate_reasoning_length(encoded_len: usize) -> usize {

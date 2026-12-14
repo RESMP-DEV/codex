@@ -4358,3 +4358,93 @@ fn text_only_items_count_decoded_content() {
 
     assert_eq!(estimated, "Hello, \"world\"!\nこんにちは".len() as i64);
 }
+
+#[test]
+fn removing_an_item_realigns_the_usage_boundary() {
+    // A plan block inside the server-reported prefix is replaced every turn.
+    // After the removal the boundary must be recomputed for the shorter
+    // history, or the first item after the removed one is never estimated.
+    let plan: ResponseItem =
+        crate::context::ContextualUserFragment::into(crate::context::PlanContext::new(
+            "thread",
+            &crate::plan_store::PlanDocument {
+                explanation: None,
+                updated_at: "2026-12-14T00:00:00Z".to_string(),
+                steps: Vec::new(),
+            },
+            true,
+        ));
+    let mut history = create_history_with_items(vec![plan, user_msg("a"), user_msg("b")]);
+    history.set_token_info_with_boundary(None, 3);
+
+    assert_eq!(
+        history.remove_content_kind(crate::context::PlanContext::KIND),
+        1
+    );
+    assert_eq!(history.raw_items().len(), 2);
+    // Both user messages were inside the reported prefix and still are.
+    assert_eq!(history.last_server_reported_usage_item_count, 2);
+    assert!(history.world_state_baseline().is_none());
+}
+
+#[test]
+fn removing_an_item_keeps_a_later_unreported_item_unreported() {
+    // [plan block, covered user message, new user message]: the report
+    // covered the first two. Removing the plan moves the covered message to
+    // index 0 and the new one to index 1. The boundary must follow the
+    // covered message (to 1), so the new one is still estimated; a boundary
+    // recomputed from "no model item remains" would call it reported.
+    let plan: ResponseItem =
+        crate::context::ContextualUserFragment::into(crate::context::PlanContext::new(
+            "thread",
+            &crate::plan_store::PlanDocument {
+                explanation: None,
+                updated_at: "2026-12-14T00:00:00Z".to_string(),
+                steps: Vec::new(),
+            },
+            true,
+        ));
+    let mut history = create_history_with_items(vec![plan, user_msg("covered"), user_msg("new")]);
+    history.set_token_info_with_boundary(None, 2);
+
+    assert_eq!(
+        history.remove_content_kind(crate::context::PlanContext::KIND),
+        1
+    );
+    assert_eq!(history.raw_items().len(), 2);
+    assert_eq!(history.last_server_reported_usage_item_count, 1);
+}
+
+#[test]
+fn removing_an_item_before_the_model_output_boundary_moves_that_boundary_too() {
+    // [user message, plan block, model message]. The usage handler sets the
+    // covered count to the larger of the reported boundary and the model-output
+    // boundary, so a model-output boundary left pointing past the shortened
+    // history would re-widen the corrected usage boundary.
+    let plan: ResponseItem =
+        crate::context::ContextualUserFragment::into(crate::context::PlanContext::new(
+            "thread",
+            &crate::plan_store::PlanDocument {
+                explanation: None,
+                updated_at: "2026-12-14T00:00:00Z".to_string(),
+                steps: Vec::new(),
+            },
+            true,
+        ));
+    let mut history =
+        create_history_with_items(vec![user_msg("question"), plan, assistant_msg("answer")]);
+    history.set_token_info_with_boundary(None, 2);
+    history.last_model_output_item_count = Some(3);
+
+    assert_eq!(
+        history.remove_content_kind(crate::context::PlanContext::KIND),
+        1
+    );
+    assert_eq!(history.raw_items().len(), 2);
+    assert_eq!(history.last_server_reported_usage_item_count, 1);
+    assert_eq!(
+        history.last_model_output_item_count,
+        Some(2),
+        "the model-output boundary must not point past the history"
+    );
+}

@@ -239,6 +239,35 @@ pub(crate) async fn run_turn(
     prewarmed_client_session: Option<ModelClientSession>,
     cancellation_token: CancellationToken,
 ) -> CodexResult<Option<String>> {
+    if sess.is_resumed {
+        match crate::plan_store::load_plan(&turn_context.config.codex_home, sess.thread_id) {
+            // Turns are serialized per session, so the flag only has to record
+            // that the event was sent. It is set after the send: claiming it
+            // first would lose the resumed plan for good if the turn were
+            // dropped while the send was pending.
+            Ok(Some(doc))
+                if !sess
+                    .plan_update_emitted
+                    .load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                sess.send_event(
+                    &turn_context,
+                    EventMsg::PlanUpdate(doc.into_update_plan_args()),
+                )
+                .await;
+                sess.plan_update_emitted
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    thread_id = %sess.thread_id,
+                    error = %err,
+                    "failed to load persisted plan document on resume"
+                );
+            }
+        }
+    }
     let model_info = turn_context.capture_current_model_info();
     if !model_info.input_modalities.contains(&InputModality::Audio)
         && input.iter().any(turn_input_has_uploaded_audio_file)
@@ -516,6 +545,11 @@ pub(crate) async fn run_turn(
         )
         .await;
     }
+
+    // Restate the stored plan after the turn's own input so the newest message
+    // cannot displace the objective. The earlier block is replaced, not repeated.
+    sess.record_plan_context(&turn_context, &first_step_context.settings.model_info)
+        .await;
 
     if super::async_compaction::enabled(&sess, &turn_context) {
         let token_status = super::context_window::context_window_token_status(

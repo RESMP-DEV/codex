@@ -79,6 +79,7 @@ pub(crate) struct AgentOutcomeReporting {
 pub(crate) struct Session {
     pub(crate) thread_id: ThreadId,
     pub(crate) is_resumed: bool,
+    pub(crate) plan_update_emitted: std::sync::atomic::AtomicBool,
     pub(crate) context_ids: ThreadContextIds,
     pub(crate) agent_runtime: AgentRuntimeServices,
     pub(crate) outcome_reporting: Option<AgentOutcomeReporting>,
@@ -2215,6 +2216,7 @@ impl Session {
             let sess = Arc::new(Session {
                 thread_id,
                 is_resumed: matches!(initial_history, InitialHistory::Resumed(_)),
+                plan_update_emitted: std::sync::atomic::AtomicBool::new(false),
                 context_ids,
                 agent_runtime,
                 outcome_reporting,

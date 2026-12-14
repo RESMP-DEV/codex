@@ -303,6 +303,9 @@ mod plan_continuation;
 /// outstanding operator asks, which is how a guardian approval request once
 /// appeared inside the guardian's own request.
 fn retained_context_applies(session_source: &SessionSource) -> bool {
+    // Unknown is kept: it is what a source string this build does not
+    // recognize deserializes to, and a resumed operator thread must not lose
+    // its context for that. A new kind of session arrives as a named variant.
     !session_source.is_non_root_agent()
 }
 
@@ -5689,10 +5692,14 @@ impl Session {
                     // adds it back.
                     let mut envelope =
                         ResponseItemEnvelope::new(crate::context::ContextualUserFragment::into(
+                            // No turn context here to tell whether update_plan can
+                            // be called, so the plan is restated without the
+                            // sentence that asks for the call; the next turn
+                            // adds it back.
                             crate::context::PlanContext::new(
                                 self.thread_id.to_string(),
                                 document,
-                                true,
+                                false,
                             ),
                         ));
                     envelope

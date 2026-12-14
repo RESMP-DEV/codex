@@ -158,6 +158,33 @@ async fn plan_block_omits_the_reminder_when_update_plan_is_off() {
     assert!(!blocks[0].contains("call update_plan"), "{}", blocks[0]);
 }
 
+#[tokio::test]
+async fn dropping_the_block_leaves_none_until_the_next_turn_records_it() {
+    // The plan handler drops the stale block after a successful update; the
+    // tool output carries the new plan, and the next turn records it.
+    let (session, mut turn_context) = make_session_and_context().await;
+    std::sync::Arc::make_mut(&mut turn_context.config).update_plan_enabled = true;
+    plan_store::save_plan(
+        &turn_context.config.codex_home,
+        session.thread_id,
+        &plan_args("Write the failing test"),
+    )
+    .expect("save plan");
+    record_plan_context(&session, &turn_context).await;
+    assert_eq!(
+        plan_blocks(session.clone_history().await.annotated_items()).len(),
+        1
+    );
+
+    session.drop_plan_context().await;
+
+    assert_eq!(
+        plan_blocks(session.clone_history().await.annotated_items()),
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
 async fn plan_context_is_present_with_a_stored_plan() {
     let (session, mut turn_context) = make_session_and_context().await;
     // The reminder names update_plan, so it is only emitted when the tool is on.

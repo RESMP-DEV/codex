@@ -54,4 +54,15 @@ impl Session {
         self.record_conversation_items(turn_context, model_info, std::slice::from_ref(&item))
             .await;
     }
+
+    /// Removes the plan block without recording a new one.
+    ///
+    /// The plan handler calls this after a successful update: the block in
+    /// context still shows the previous plan, and recording the new one there
+    /// would place a message between the tool call and its output. The tool
+    /// output carries the new plan; the next turn records the stored one.
+    pub(crate) async fn drop_plan_context(&self) {
+        let mut state = self.state.lock().await;
+        state.history.remove_content_kind(PlanContext::KIND);
+    }
 }

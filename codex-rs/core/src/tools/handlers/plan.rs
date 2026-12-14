@@ -107,6 +107,9 @@ impl PlanHandler {
                 "the plan was not saved ({err}); the stored plan is unchanged"
             )));
         }
+        // The block in context still shows the previous plan; drop it rather
+        // than contradict the plan this call just returned to the model.
+        session.drop_plan_context().await;
         session
             .plan_update_emitted
             .store(true, std::sync::atomic::Ordering::Release);

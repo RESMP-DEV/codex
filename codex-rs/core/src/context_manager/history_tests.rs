@@ -4360,10 +4360,10 @@ fn text_only_items_count_decoded_content() {
 }
 
 #[test]
-fn removing_an_item_inside_the_reported_prefix_moves_the_boundary() {
-    // The server's usage report covers a prefix of the history. When an item
-    // inside that prefix is removed (the plan block is replaced every turn),
-    // every later item moves up, so the boundary must move with it.
+fn removing_an_item_realigns_the_usage_boundary() {
+    // A plan block inside the server-reported prefix is replaced every turn.
+    // After the removal the boundary must be recomputed for the shorter
+    // history, or the first item after the removed one is never estimated.
     let plan: ResponseItem =
         crate::context::ContextualUserFragment::into(crate::context::PlanContext::new(
             "thread",
@@ -4382,5 +4382,8 @@ fn removing_an_item_inside_the_reported_prefix_moves_the_boundary() {
         1
     );
     assert_eq!(history.raw_items().len(), 2);
+    // No model-generated item remains, so the reported prefix is the whole
+    // history: both user messages are inside it, none is skipped.
     assert_eq!(history.last_server_reported_usage_item_count, 2);
+    assert!(history.world_state_baseline().is_none());
 }

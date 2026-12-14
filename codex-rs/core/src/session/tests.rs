@@ -6083,6 +6083,62 @@ async fn settings_checkpoint_waits_for_accepted_settings_persistence() {
     );
 }
 
+#[tokio::test]
+async fn replace_compacted_history_pins_extracted_standing_constraints() {
+    let (session, turn_context) = make_session_and_context().await;
+    session
+        .replace_history(
+            vec![user_message("Never delete user data.")],
+            /*reference_context_item*/ None,
+        )
+        .await;
+
+    let (window_number, window_ids) = session.advance_auto_compact_window().await;
+    session
+        .replace_compacted_history(
+            vec![ResponseItemEnvelope::new(user_message("compacted summary"))],
+            turn_context.to_turn_context_item(),
+            WorldStateSnapshot::default(),
+            /*rejected_audio_file_ids*/ Default::default(),
+            CompactedHistoryMetadata {
+                input_goal_ids: Default::default(),
+                message: "summary".to_string(),
+                window_number,
+                window_ids,
+                compaction_response_id: None,
+                compaction_model_hash: None,
+                reviewer_compaction_hash: None,
+            },
+        )
+        .await;
+
+    let history = session.clone_history().await.annotated_items().to_vec();
+    let pinned = history
+        .iter()
+        .find(|envelope| {
+            matches!(
+                &envelope.item,
+                ResponseItem::Message { content, .. }
+                    if content.iter().any(|part| {
+                        matches!(
+                            part,
+                            codex_protocol::models::ContentItem::InputText { text }
+                                if text.contains("<standing_constraints>")
+                                    && text.contains("Never delete user data.")
+                        )
+                    })
+            )
+        })
+        .expect("pinned standing constraints");
+    assert_eq!(
+        pinned
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.retain_across_windows),
+        Some(true)
+    );
+}
+
 #[test_case(None; "idle")]
 #[test_case(Some(ActiveTurn::default()); "reserved turn")]
 #[test_case(Some(ActiveTurn {
@@ -11040,6 +11096,72 @@ async fn record_context_updates_includes_turn_context_fragments_on_steady_state_
             .any(|text| *text == "turn context extension enabled"),
         "expected steady-state turn context extension developer text, got {developer_messages:?}"
     );
+}
+
+#[tokio::test]
+async fn build_initial_context_includes_standing_constraints_as_developer_section() {
+    let (session, mut turn_context) = make_session_and_context().await;
+    {
+        let config = Arc::make_mut(&mut turn_context.config);
+        config.standing_constraints = Some("Never delete user data.".to_string());
+    }
+    let turn_context = Arc::new(turn_context);
+
+    let initial_context = build_initial_context(&session, &turn_context).await;
+    let developer_messages = developer_message_texts(&initial_context);
+
+    assert!(
+        developer_messages.iter().any(|message| {
+            message.iter().any(|text| {
+                *text == "<standing_constraints>Never delete user data.</standing_constraints>"
+            })
+        }),
+        "expected standing constraints developer section, got {developer_messages:?}"
+    );
+}
+
+#[tokio::test]
+async fn build_initial_context_omits_empty_standing_constraints() {
+    let (session, mut turn_context) = make_session_and_context().await;
+    {
+        let config = Arc::make_mut(&mut turn_context.config);
+        config.standing_constraints = Some("   ".to_string());
+    }
+    let turn_context = Arc::new(turn_context);
+
+    let initial_context = build_initial_context(&session, &turn_context).await;
+    let developer_messages = developer_message_texts(&initial_context);
+
+    assert!(
+        developer_messages
+            .iter()
+            .flatten()
+            .all(|text| !text.contains("<standing_constraints>")),
+        "did not expect empty standing constraints, got {developer_messages:?}"
+    );
+}
+
+#[tokio::test]
+async fn config_trims_and_drops_whitespace_only_standing_constraints() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let codex_home = temp.path().join("home");
+    std::fs::create_dir_all(&codex_home)?;
+    std::fs::write(
+        codex_home.join(CONFIG_TOML_FILE),
+        "standing_constraints = \"  Keep the branch green  \"\n",
+    )?;
+
+    let config = ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(codex_home)
+        .build()
+        .await?;
+
+    assert_eq!(
+        config.standing_constraints.as_deref(),
+        Some("Keep the branch green"),
+    );
+
+    Ok(())
 }
 
 #[tokio::test]

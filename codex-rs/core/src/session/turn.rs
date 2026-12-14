@@ -1040,7 +1040,12 @@ pub(crate) async fn run_turn(
                     // Core-level continuation, no hook: a turn that would end while the
                     // stored plan has unfinished steps gets one more instruction and
                     // samples again. Bounded by super::plan_continuation.
+                    //
+                    // A worker that asked to stop is not continued, for the same
+                    // reason the resume-prompt path above is skipped: its stop is
+                    // an explicit instruction, and needs_follow_up is false for it.
                     if !cancellation_token.is_cancelled()
+                        && !worker_self_stop
                         && let Some(reminder) = super::plan_continuation::continuation_item(
                             &sess,
                             &turn_context,

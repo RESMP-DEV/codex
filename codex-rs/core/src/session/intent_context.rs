@@ -13,7 +13,9 @@ use super::turn_context::TurnContext;
 use crate::context::ContextualUserFragment;
 use crate::context::OperatorIntentAnchor;
 use crate::context::extract_operator_asks;
+use crate::context::is_operator_message;
 use crate::intent_store::IntentAsk;
+use codex_history::ResponseItemEnvelope;
 use codex_protocol::ThreadId;
 use codex_protocol::openai_models::ModelInfo;
 
@@ -57,17 +59,22 @@ impl Session {
                 None
             }
         };
-        let asks = {
+        // Only the removal and the copy of operator messages happen under the
+        // session lock; extraction runs on the copy after it is released.
+        let operator_messages: Vec<ResponseItemEnvelope> = {
             let mut state = self.state.lock().await;
             state
                 .history
                 .remove_content_kind(OperatorIntentAnchor::KIND);
-            extract_operator_asks(
-                state.history.annotated_items(),
-                stored_plan.as_ref(),
-                &stored,
-            )
+            state
+                .history
+                .annotated_items()
+                .iter()
+                .filter(|envelope| is_operator_message(&envelope.item))
+                .cloned()
+                .collect()
         };
+        let asks = extract_operator_asks(&operator_messages, stored_plan.as_ref(), &stored);
 
         if asks != stored
             && let Err(err) = crate::intent_store::save_intent(codex_home, self.thread_id, &asks)

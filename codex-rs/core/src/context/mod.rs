@@ -102,6 +102,7 @@ pub(crate) use image_resize_notice::ResizedImage;
 pub(crate) use intent_context::OperatorIntentAnchor;
 pub(crate) use intent_context::contains_intent_anchor;
 pub(crate) use intent_context::extract_operator_asks;
+pub(crate) use intent_context::is_operator_message;
 pub(crate) use inter_agent_completion_message::InterAgentCompletionMessage;
 pub(crate) use inter_agent_message::InterAgentMessage;
 pub(crate) use inter_agent_message::InterAgentMessageType;

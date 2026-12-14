@@ -5557,13 +5557,25 @@ impl Session {
             // The intent file keeps asks a summary compaction is about to drop. A
             // pass that already retained the anchor block leaves it alone.
             if preserves_history && !crate::context::contains_intent_anchor(&items) {
-                let stored = intent_context::stored_asks(
-                    state.session_configuration.codex_home().as_path(),
-                    self.thread_id,
-                );
+                let codex_home = state.session_configuration.codex_home();
+                let stored = intent_context::stored_asks(codex_home.as_path(), self.thread_id);
+                // Same plan the per-turn path reads, so an ask whose step
+                // completed does not come back in the block written here.
+                let stored_plan =
+                    match crate::plan_store::load_plan(codex_home.as_path(), self.thread_id) {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            tracing::warn!(
+                                thread_id = %self.thread_id,
+                                error = %err,
+                                "failed to load the stored plan document at compaction"
+                            );
+                            None
+                        }
+                    };
                 let asks = crate::context::extract_operator_asks(
                     state.history.annotated_items(),
-                    None,
+                    stored_plan.as_ref(),
                     &stored,
                 );
                 let anchor =

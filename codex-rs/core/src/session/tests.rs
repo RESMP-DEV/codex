@@ -11152,7 +11152,7 @@ async fn config_trims_and_drops_whitespace_only_standing_constraints() -> std::i
     )?;
 
     let config = ConfigBuilder::without_managed_config_for_tests()
-        .codex_home(codex_home)
+        .codex_home(codex_home.clone())
         .build()
         .await?;
 
@@ -11161,7 +11161,180 @@ async fn config_trims_and_drops_whitespace_only_standing_constraints() -> std::i
         Some("Keep the branch green"),
     );
 
+    // A whitespace-only value is dropped at load, not left for the render path.
+    std::fs::write(
+        codex_home.join(CONFIG_TOML_FILE),
+        "standing_constraints = \"   \"\n",
+    )?;
+    let config = ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(codex_home.clone())
+        .build()
+        .await?;
+    assert_eq!(config.standing_constraints, None);
+
+    // A value past the block's bound is truncated on a character boundary.
+    let long = format!("Never {}{}", "é".repeat(3_000), "z".repeat(3_000));
+    std::fs::write(
+        codex_home.join(CONFIG_TOML_FILE),
+        format!("standing_constraints = {}\n", serde_json::to_string(&long)?),
+    )?;
+    let config = ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(codex_home)
+        .build()
+        .await?;
+    let kept = config.standing_constraints.expect("truncated value");
+    assert!(kept.len() <= crate::context::MAX_CONSTRAINT_BYTES);
+    assert!(
+        long.starts_with(&kept),
+        "the value is a prefix of the original"
+    );
+    assert!(kept.ends_with('é') || kept.ends_with('z') || kept.ends_with(' '));
+
     Ok(())
+}
+
+#[tokio::test]
+async fn a_second_compaction_keeps_one_carried_block_with_its_constraints() {
+    // The first compaction drops the message that held the constraint and
+    // pins a carried block. The second must read that block back, keep exactly
+    // one, and not take constraints from the summary it is given.
+    fn summary_item(text: &str) -> ResponseItemEnvelope {
+        ResponseItemEnvelope::new(ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![codex_protocol::models::input_text(text)],
+            encrypted_content: None,
+            status: None,
+            phase: None,
+            internal_chat_message_metadata_passthrough: Some(
+                codex_protocol::models::InternalChatMessageMetadataPassthrough {
+                    content_item_kinds: Some(vec![codex_protocol::models::ContentItemKind(
+                        "compaction.summary".to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            ),
+        })
+    }
+    fn carried_text(envelope: &ResponseItemEnvelope) -> Option<String> {
+        let ResponseItem::Message { role, content, .. } = &envelope.item else {
+            return None;
+        };
+        let text = content
+            .iter()
+            .filter_map(|part| match part {
+                codex_protocol::models::ContentItem::InputText { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        (role == "user" && text.contains("<standing_constraints>")).then_some(text)
+    }
+
+    let (session, turn_context) = make_session_and_context().await;
+    session
+        .replace_history(
+            vec![user_message("Never delete user data.")],
+            /*reference_context_item*/ None,
+        )
+        .await;
+
+    for text in [
+        "The work is half done; tests must pass before the end.",
+        "Later summary. Always keep the receipts.",
+    ] {
+        let (window_number, window_ids) = session.advance_auto_compact_window().await;
+        session
+            .replace_compacted_history(
+                vec![summary_item(text)],
+                turn_context.to_turn_context_item(),
+                WorldStateSnapshot::default(),
+                Default::default(),
+                CompactedHistoryMetadata {
+                    input_goal_ids: Default::default(),
+                    message: "summary".to_string(),
+                    window_number,
+                    window_ids,
+                    compaction_response_id: None,
+                    compaction_model_hash: None,
+                    reviewer_compaction_hash: None,
+                },
+            )
+            .await;
+        let history = session.clone_history().await.annotated_items().to_vec();
+        let blocks: Vec<String> = history.iter().filter_map(carried_text).collect();
+        assert_eq!(blocks.len(), 1, "exactly one carried block: {blocks:?}");
+        let block = &blocks[0];
+        assert!(block.contains("- Never delete user data."), "{block}");
+        assert!(
+            !block.contains("tests must pass") && !block.contains("Always keep the receipts"),
+            "summary lines are not operator constraints: {block}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_configured_block_in_the_replacement_items_does_not_suppress_the_carried_block() {
+    // The new-context-window path passes the initial context, which holds the
+    // configured standing constraints, as the replacement items. Those items
+    // carry the same markers as a carried block, so only a block this module
+    // wrote may count as "already carried"; otherwise the operator's own
+    // constraints are dropped at that boundary.
+    let (session, turn_context) = make_session_and_context().await;
+    session
+        .replace_history(
+            vec![user_message("Never delete user data.")],
+            /*reference_context_item*/ None,
+        )
+        .await;
+
+    let configured = ResponseItemEnvelope::new(ContextualUserFragment::into(
+        crate::context::StandingConstraints::new("- Never delete configured data."),
+    ));
+    let (window_number, window_ids) = session.advance_auto_compact_window().await;
+    session
+        .replace_compacted_history(
+            vec![configured],
+            turn_context.to_turn_context_item(),
+            WorldStateSnapshot::default(),
+            Default::default(),
+            CompactedHistoryMetadata {
+                input_goal_ids: Default::default(),
+                message: "summary".to_string(),
+                window_number,
+                window_ids,
+                compaction_response_id: None,
+                compaction_model_hash: None,
+                reviewer_compaction_hash: None,
+            },
+        )
+        .await;
+
+    let history = session.clone_history().await.annotated_items().to_vec();
+    let carried: Vec<String> = history
+        .iter()
+        .filter_map(|envelope| {
+            let ResponseItem::Message { role, content, .. } = &envelope.item else {
+                return None;
+            };
+            let text = content
+                .iter()
+                .filter_map(|part| match part {
+                    codex_protocol::models::ContentItem::InputText { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            (role == "user" && text.contains("<standing_constraints>")).then(|| text.to_string())
+        })
+        .collect();
+    assert_eq!(carried.len(), 1, "exactly one carried block: {carried:?}");
+    assert!(
+        carried[0].contains("- Never delete user data."),
+        "{carried:?}"
+    );
+    assert!(
+        !carried[0].contains("configured"),
+        "the configured value is not carried as operator text: {carried:?}"
+    );
 }
 
 #[tokio::test]

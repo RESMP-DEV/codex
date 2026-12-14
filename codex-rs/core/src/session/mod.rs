@@ -5731,7 +5731,18 @@ impl Session {
             }
             // A summary compaction keeps only a subset of user messages; the
             // constraints the user issued are re-stated outside the summary.
-            if preserves_history {
+            // For operator sessions only, and not beside a block that is
+            // already carried forward (it is pinned across windows, so it is
+            // still in `items`): a second one would duplicate its lines. Only a
+            // block this module carried counts: the configured value is in
+            // `items` on the new-context-window path, and it must not suppress
+            // carrying the operator's own constraints.
+            if preserves_history
+                && retained_context_applies(&state.session_configuration.session_source)
+                && !items
+                    .iter()
+                    .any(|item| crate::context::is_carried_standing_constraints_block(item))
+            {
                 let extracted_constraints = extract_from_history(state.history.annotated_items());
                 if !extracted_constraints.is_empty() {
                     let bullets = extracted_constraints
@@ -5740,7 +5751,7 @@ impl Session {
                         .collect::<Vec<_>>()
                         .join("\n");
                     let mut envelope = ResponseItemEnvelope::new(ContextualUserFragment::into(
-                        StandingConstraints::new(format!(
+                        StandingConstraints::extracted(format!(
                             "User-issued constraints carried across compaction:\n{bullets}"
                         )),
                     ));

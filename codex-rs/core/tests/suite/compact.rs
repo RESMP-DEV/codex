@@ -777,7 +777,8 @@ async fn summarize_context_three_requests_and_instructions(
                         serde_json::to_value(&item.item).expect("serialize carried constraints")
                     })
                     .expect("compacted history should end with the carried constraints");
-                assert_eq!(carried_constraints["role"], "developer");
+                // Operator text stays operator text, so a later user message can lift it.
+                assert_eq!(carried_constraints["role"], "user");
                 let carried_text = carried_constraints["content"][0]["text"]
                     .as_str()
                     .expect("carried constraints carry text");

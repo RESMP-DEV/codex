@@ -1417,6 +1417,9 @@
             "retain_client_tool_outputs": {
               "type": "boolean"
             },
+            "retained_operator_context": {
+              "type": "boolean"
+            },
             "reuse_executor_config_for_mcp": {
               "type": "boolean"
             },
@@ -9156,6 +9159,9 @@
         "retain_client_tool_outputs": {
           "type": "boolean"
         },
+        "retained_operator_context": {
+          "type": "boolean"
+        },
         "reuse_executor_config_for_mcp": {
           "type": "boolean"
         },
@@ -9818,6 +9824,11 @@
         }
       ],
       "description": "Directory where Codex stores the SQLite state DB. Defaults to `$CODEX_SQLITE_HOME` when set. Otherwise uses `$CODEX_HOME`."
+    },
+    "standing_constraints": {
+      "default": null,
+      "description": "Standing constraints injected as a `developer` role message outside compaction.",
+      "type": "string"
     },
     "suppress_unstable_features_warning": {
       "description": "Suppress warnings about unstable (under development) features.",

@@ -19,18 +19,48 @@ use codex_history::ResponseItemEnvelope;
 use codex_protocol::ThreadId;
 use codex_protocol::openai_models::ModelInfo;
 
-/// The asks already persisted for the thread. A missing file is empty; an
-/// unreadable one is logged and treated as empty, and the next save replaces it.
-pub(super) fn stored_asks(codex_home: &Path, thread_id: ThreadId) -> Vec<IntentAsk> {
+/// The asks already persisted for the thread, and whether the file may be
+/// rewritten afterwards.
+#[derive(Debug)]
+pub(super) enum StoredAsks {
+    /// Read, or absent. A corrupt file is rebuilt from history.
+    Loaded(Vec<IntentAsk>),
+    /// Could not be read for a reason other than corruption. The anchor is
+    /// built from history alone and the file is left alone: saving over it
+    /// would turn a transient read failure into the loss of the stored root
+    /// ask, which is the one thing this file exists to keep.
+    Unreadable,
+}
+
+impl StoredAsks {
+    pub(super) fn into_parts(self) -> (Vec<IntentAsk>, bool) {
+        match self {
+            Self::Loaded(asks) => (asks, true),
+            Self::Unreadable => (Vec::new(), false),
+        }
+    }
+}
+
+pub(super) fn stored_asks(codex_home: &Path, thread_id: ThreadId) -> StoredAsks {
     match crate::intent_store::load_intent(codex_home, thread_id) {
-        Ok(document) => document.map(|document| document.asks).unwrap_or_default(),
+        Ok(document) => {
+            StoredAsks::Loaded(document.map(|document| document.asks).unwrap_or_default())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            tracing::warn!(
+                thread_id = %thread_id,
+                error = %err,
+                "the intent document is corrupt; rebuilding it from history"
+            );
+            StoredAsks::Loaded(Vec::new())
+        }
         Err(err) => {
             tracing::warn!(
                 thread_id = %thread_id,
                 error = %err,
-                "failed to read the intent document; rebuilding it from history"
+                "failed to read the intent document; leaving the file untouched this turn"
             );
-            Vec::new()
+            StoredAsks::Unreadable
         }
     }
 }
@@ -47,7 +77,7 @@ impl Session {
         model_info: &ModelInfo,
     ) {
         let codex_home = &turn_context.config.codex_home;
-        let stored = stored_asks(codex_home, self.thread_id);
+        let (stored, may_save) = stored_asks(codex_home, self.thread_id).into_parts();
         let stored_plan = match crate::plan_store::load_plan(codex_home, self.thread_id) {
             Ok(plan) => plan,
             Err(err) => {
@@ -76,7 +106,8 @@ impl Session {
         };
         let asks = extract_operator_asks(&operator_messages, stored_plan.as_ref(), &stored);
 
-        if asks != stored
+        if may_save
+            && asks != stored
             && let Err(err) = crate::intent_store::save_intent(codex_home, self.thread_id, &asks)
         {
             tracing::warn!(

@@ -5558,7 +5558,8 @@ impl Session {
             // pass that already retained the anchor block leaves it alone.
             if preserves_history && !crate::context::contains_intent_anchor(&items) {
                 let codex_home = state.session_configuration.codex_home();
-                let stored = intent_context::stored_asks(codex_home.as_path(), self.thread_id);
+                let (stored, may_save) =
+                    intent_context::stored_asks(codex_home.as_path(), self.thread_id).into_parts();
                 // Same plan the per-turn path reads, so an ask whose step
                 // completed does not come back in the block written here.
                 let stored_plan =
@@ -5578,6 +5579,24 @@ impl Session {
                     stored_plan.as_ref(),
                     &stored,
                 );
+                // Persist what this pass merged, like the per-turn path. An
+                // ask recorded during the compacting turn is in this block but
+                // not in the file; the compaction then drops the message that
+                // held it, so nothing could recover it afterwards.
+                if may_save
+                    && asks != stored
+                    && let Err(err) = crate::intent_store::save_intent(
+                        codex_home.as_path(),
+                        self.thread_id,
+                        &asks,
+                    )
+                {
+                    tracing::warn!(
+                        thread_id = %self.thread_id,
+                        error = %err,
+                        "failed to save the intent document at compaction"
+                    );
+                }
                 let anchor =
                     crate::context::OperatorIntentAnchor::new(self.thread_id.to_string(), asks);
                 if anchor.has_open_asks() {

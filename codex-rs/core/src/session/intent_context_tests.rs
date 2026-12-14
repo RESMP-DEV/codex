@@ -262,9 +262,18 @@ async fn the_turn_after_summary_compaction_keeps_the_root_ask_from_the_intent_fi
     )
     .await;
     record_operator_intent_anchor(&session, &turn_context).await;
+    // An ask that arrives after that save, during the turn that compacts: it
+    // is in the history and not in the intent file.
+    record_user_message(
+        &session,
+        &turn_context,
+        "u-mid",
+        "Keep the mid-turn operator ask.",
+    )
+    .await;
 
     let (window_number, window_ids) = session.advance_auto_compact_window().await;
-    // A summary compaction keeps neither message that held an ask.
+    // A summary compaction keeps none of the messages that held an ask.
     session
         .replace_compacted_history(
             vec![user_item(
@@ -289,6 +298,17 @@ async fn the_turn_after_summary_compaction_keeps_the_root_ask_from_the_intent_fi
     // The compaction pass re-injects exactly one anchor, read from the intent file.
     let blocks = intent_blocks(session.clone_history().await.annotated_items());
     assert_eq!(blocks.len(), 1, "{blocks:?}");
+    // It also persists what it merged from the pre-compaction history: the
+    // mid-turn ask was never saved, and from here on only the file holds it.
+    let stored =
+        crate::intent_store::load_intent(&turn_context.config.codex_home, session.thread_id)
+            .expect("load intent")
+            .expect("intent document");
+    let stored_texts: Vec<&str> = stored.asks.iter().map(|ask| ask.text.as_str()).collect();
+    assert!(
+        stored_texts.contains(&"Keep the mid-turn operator ask."),
+        "{stored_texts:?}"
+    );
     assert!(
         blocks[0].contains("Ensure compaction keeps asks."),
         "{blocks:?}"
@@ -321,4 +341,82 @@ async fn the_turn_after_summary_compaction_keeps_the_root_ask_from_the_intent_fi
         intent_block_kinds(history.annotated_items()),
         vec![ContentItemKind(OperatorIntentAnchor::KIND.to_string())]
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_intent_file_is_left_along_and_the_anchor_is_built_from_history() {
+    // A read failure that is not corruption must not end in a save: the save
+    // would replace the stored root ask with whatever history still holds.
+    use std::os::unix::fs::PermissionsExt;
+    let (session, turn_context) = make_session_and_context().await;
+    record_user_message(
+        &session,
+        &turn_context,
+        "u-1",
+        "Keep the stored root ask alive.",
+    )
+    .await;
+    record_operator_intent_anchor(&session, &turn_context).await;
+    let path =
+        crate::intent_store::intent_file_path(&turn_context.config.codex_home, session.thread_id);
+    let before = std::fs::read(&path).expect("read intent");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+        .expect("make the intent file unreadable");
+    let unreadable = std::fs::read(&path).is_err();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .expect("restore the intent file");
+    if !unreadable {
+        // A privileged process can read it anyway; the fixture cannot apply.
+        return;
+    }
+    // The same unreadable state for the recording, restored afterwards.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+        .expect("make the intent file unreadable");
+    record_user_message(
+        &session,
+        &turn_context,
+        "u-2",
+        "Keep the second operator ask.",
+    )
+    .await;
+    record_operator_intent_anchor(&session, &turn_context).await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .expect("restore the intent file");
+    let after = std::fs::read(&path).expect("read intent after restoring");
+
+    assert_eq!(
+        before, after,
+        "an unreadable intent file must not be rewritten"
+    );
+    let blocks = intent_blocks(session.clone_history().await.annotated_items());
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert!(
+        blocks[0].contains("Keep the second operator ask."),
+        "{blocks:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_corrupt_intent_file_is_rebuilt_from_history() {
+    let (session, turn_context) = make_session_and_context().await;
+    record_user_message(
+        &session,
+        &turn_context,
+        "u-1",
+        "Rebuild the anchor from history.",
+    )
+    .await;
+    record_operator_intent_anchor(&session, &turn_context).await;
+    let path =
+        crate::intent_store::intent_file_path(&turn_context.config.codex_home, session.thread_id);
+    std::fs::write(&path, "not an intent document").expect("corrupt the intent file");
+
+    record_operator_intent_anchor(&session, &turn_context).await;
+
+    let stored =
+        crate::intent_store::load_intent(&turn_context.config.codex_home, session.thread_id)
+            .expect("load intent")
+            .expect("rebuilt document");
+    assert_eq!(stored.asks[0].text, "Rebuild the anchor from history.");
 }

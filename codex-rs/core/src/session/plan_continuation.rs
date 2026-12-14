@@ -11,15 +11,16 @@
 //! progress since the previous one, and a turn gets at most a fixed number of
 //! reminders.
 
-use std::io::Write;
-use std::path::Path;
-use std::path::PathBuf;
 use super::session::Session;
 use super::turn_context::TurnContext;
 use crate::plan_store::PlanDocument;
+use codex_protocol::config_types::ModeKind;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::protocol::SessionSource;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
 
 /// Ceiling on reminders in one turn. The limit starts at twice the unfinished
 /// steps, so every remaining step gets a second pass, and this caps a model
@@ -32,11 +33,6 @@ const MIN_REMINDERS: usize = 4;
 /// Source label of the hidden context block; also the audit key in the rollout.
 pub(super) const SOURCE: &str = "plan_continuation";
 
-/// Decides once, for a turn that is about to end, whether core continues it.
-///
-/// Returns the hidden user-context item to record, or `None` when the turn
-/// should end. Internal sessions (memory consolidation and the like) have no
-/// operator waiting on a plan and are left alone.
 /// How many steps of a plan are not completed, for the telemetry line.
 fn unfinished_count(plan: &PlanDocument) -> usize {
     plan.steps
@@ -47,21 +43,34 @@ fn unfinished_count(plan: &PlanDocument) -> usize {
 
 /// Append one continuation decision to the broker's telemetry sink.
 ///
-/// Best effort by design: telemetry must never break a turn, so every failure
-/// is ignored. The path is a parameter so a test can point it at a temp file.
+/// Best effort by design: telemetry must never break a turn, so a failure is
+/// logged and otherwise ignored. The record is built with `serde_json`, so a
+/// quote or newline in the turn id cannot break the line or forge another.
+/// The path is a parameter so a test can point it at a temp file.
 fn append_telemetry(path: &Path, reminders: usize, unfinished: usize, turn_id: &str) {
-    let at = chrono::Utc::now().to_rfc3339();
-    let line = format!(
-        "{{\"at\":\"{at}\",\"guard\":\"turn-continuation\",\"outcome\":\"continue\",\"action\":\"turn\",\"detail\":\"reminders={reminders} unfinished={unfinished} turn={turn_id}\"}}\n"
-    );
+    // `create(true)` makes the file, not its directory; on a machine where
+    // nothing else has written to the sink yet, every record would be lost.
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let line = serde_json::json!({
+        "at": chrono::Utc::now().to_rfc3339(),
+        "guard": "turn-continuation",
+        "outcome": "continue",
+        "action": "turn",
+        "detail": format!("reminders={reminders} unfinished={unfinished} turn={turn_id}"),
+    });
     let Ok(mut handle) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
     else {
+        tracing::debug!(path = %path.display(), "continuation telemetry was not written");
         return;
     };
-    let _ = std::fs::File::write(&mut handle, line.as_bytes());
+    if let Err(err) = handle.write_all(format!("{line}\n").as_bytes()) {
+        tracing::debug!(path = %path.display(), error = %err, "continuation telemetry was not written");
+    }
 }
 
 /// Record a continuation in the sink the guards also write to.
@@ -79,6 +88,13 @@ fn record_continuation(reminders: usize, unfinished: usize, turn_id: &str) {
     append_telemetry(&path, reminders, unfinished, turn_id);
 }
 
+/// Decides once, for a turn that is about to end, whether core continues it.
+///
+/// Returns the hidden user-context item to record, or `None` when the turn
+/// should end. Internal sessions (memory consolidation and the like) have no
+/// operator waiting on a plan and are left alone. So is a Plan-mode turn: its
+/// purpose is to end with a proposal for approval, and `update_plan` is
+/// rejected there anyway.
 pub(super) async fn continuation_item(
     sess: &Session,
     turn_context: &TurnContext,
@@ -86,6 +102,7 @@ pub(super) async fn continuation_item(
     last_message: Option<&str>,
 ) -> Option<ResponseItem> {
     if !turn_context.config.update_plan_enabled
+        || turn_context.mode() == ModeKind::Plan
         || matches!(turn_context.session_source, SessionSource::Internal(_))
         || sess.work_budget().is_exhausted()
     {
@@ -95,12 +112,14 @@ pub(super) async fn continuation_item(
     {
         Ok(plan) => plan,
         Err(err) => {
+            // Not the same as "no plan": the allowance issued so far in this
+            // turn stands, so a transient read error cannot reset it.
             tracing::warn!(
                 thread_id = %sess.thread_id(),
                 error = %err,
                 "failed to load the stored plan document before ending the turn"
             );
-            None
+            return None;
         }
     };
     if plan.is_none() {
@@ -110,7 +129,11 @@ pub(super) async fn continuation_item(
     }
     let tool_calls = sess.external_tool_call_count().await;
     let body = state.due(plan.as_ref(), last_message, tool_calls)?;
-    record_continuation(state.reminders(), plan.as_ref().map_or(0, unfinished_count), &turn_context.sub_id);
+    record_continuation(
+        state.reminders(),
+        plan.as_ref().map_or(0, unfinished_count),
+        &turn_context.sub_id,
+    );
     let fragment = crate::context::InternalModelContextFragment::new(
         crate::context::InternalContextSource::from_static(SOURCE),
         body,
@@ -194,7 +217,10 @@ impl PlanContinuation {
             self.limit = (unfinished.len().saturating_mul(2)).clamp(MIN_REMINDERS, MAX_REMINDERS);
         } else {
             let plan_advanced = self.steps_at_last_reminder.as_deref() != Some(steps.as_str());
-            let tools_ran = self.tool_calls_at_last_reminder != tool_calls;
+            // Only an increase is progress. The count is over the whole
+            // history, which a compaction replaces, so a drop means nothing
+            // ran.
+            let tools_ran = tool_calls > self.tool_calls_at_last_reminder;
             let said_the_same_thing = last_message.is_some_and(|message| {
                 Some(squeeze(message).as_str()) == self.last_message_reminded.as_deref()
             });
@@ -218,8 +244,7 @@ impl PlanContinuation {
         Some(render(&unfinished))
     }
 
-    
-/// Reminders issued so far in this turn.
+    /// Reminders issued so far in this turn.
     pub(super) fn reminders(&self) -> usize {
         self.reminders
     }
@@ -274,6 +299,7 @@ mod tests {
     use super::*;
     use codex_protocol::plan_tool::PlanItemArg;
     use pretty_assertions::assert_eq;
+    use std::sync::Arc;
 
     fn document(steps: &[(&str, StepStatus)]) -> PlanDocument {
         PlanDocument {
@@ -413,6 +439,81 @@ mod tests {
             );
         }
         assert_eq!(many.due(Some(&plan), None, MAX_REMINDERS), None);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_plan_ends_the_check_without_resetting_the_allowance() {
+        let (session, mut turn_context) = super::super::tests::make_session_and_context().await;
+        Arc::make_mut(&mut turn_context.config).update_plan_enabled = true;
+        let mut state = PlanContinuation::new();
+        let stored = document(&[("First", StepStatus::Pending)]);
+        assert!(
+            state
+                .due(Some(&stored), Some("Working on the first step."), 1)
+                .is_some()
+        );
+        assert_eq!(state.reminders(), 1);
+
+        // A directory where the plan file should be: the read fails, which is
+        // not the same as "no plan file".
+        std::fs::create_dir_all(crate::plan_store::plan_file_path(
+            &turn_context.config.codex_home,
+            session.thread_id(),
+        ))
+        .expect("make the plan path unreadable");
+
+        assert!(
+            continuation_item(&session, &turn_context, &mut state, Some("Still working."))
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            state.reminders(),
+            1,
+            "a read error must not reset the reminders issued so far"
+        );
+    }
+
+    #[test]
+    fn telemetry_creates_its_directory_and_survives_an_odd_turn_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Nothing has created the sink's directory yet.
+        let path = dir.path().join("state/permctl/events.jsonl");
+        append_telemetry(&path, 1, 2, "turn-\"1\n{\"forged\":true}");
+        append_telemetry(&path, 2, 2, "turn-2");
+        let text = std::fs::read_to_string(&path).expect("the directory and file were created");
+        let records: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("each line is one JSON record"))
+            .collect();
+        assert_eq!(records.len(), 2, "{text}");
+        assert_eq!(records[0]["guard"], "turn-continuation");
+        assert!(
+            records[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("turn-\"1\n{\"forged\":true}")
+        );
+    }
+
+    #[test]
+    fn a_lower_tool_call_count_is_not_progress() {
+        // A compaction replaces the history, so the count can drop with no
+        // tool call since the reminder. That must not buy another reminder.
+        let plan = document(&[
+            ("First", StepStatus::Completed),
+            ("Second", StepStatus::Pending),
+        ]);
+        let mut continuation = PlanContinuation::new();
+        assert!(
+            continuation
+                .due(Some(&plan), Some("Working on step two."), 40)
+                .is_some()
+        );
+        assert_eq!(
+            continuation.due(Some(&plan), Some("Still on step two."), 3),
+            None
+        );
     }
 
     #[test]

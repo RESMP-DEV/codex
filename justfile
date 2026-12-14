@@ -93,6 +93,11 @@ test *args:
 test-core *args:
     {{ python }} {{ justfile_directory() }}/scripts/test_core.py "$@"
 
+# The whole `all` integration suite, with the helper binaries it spawns built
+# first and the file-descriptor soft limit raised.
+test-core-integration *args:
+    {{ python }} {{ justfile_directory() }}/scripts/test_core.py --integration "$@"
+
 [windows]
 test *args:
     $env:RUST_MIN_STACK = "{{ rust_min_stack }}"; $env:NEXTEST_PROFILE = "local"; cargo nextest run --no-fail-fast @($args | Select-Object -Skip 1)

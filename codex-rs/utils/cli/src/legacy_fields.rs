@@ -1,6 +1,8 @@
 //! Frozen field names from the config schema, including serde aliases, flattened maps,
 //! and accepted fields omitted from the schema. Do not regenerate with new config fields.
 //! The last addition preserves per-launch revocation of MCP helper environment grants.
+//! Fork-local: `standing_constraints` and `features.retained_operator_context` so a session
+//! can be launched with the retained-context lanes on or off without editing config.toml.
 //! `*` matches one map key. `**` denotes an opaque user payload.
 
 pub(super) fn fields(path: &str) -> &'static str {
@@ -28,7 +30,7 @@ pub(super) fn fields(path: &str) -> &'static str {
             project_doc_fallback_filenames project_doc_max_bytes project_root_markers projects realtime
             responses responses_api_metadata review_model rollout_trace sandbox_mode sandbox_workspace_write
             service_tier shell_environment_policy show_raw_agent_reasoning skills sqlite_home
-            suppress_unstable_features_warning thread_unload_delay_secs tool_output_token_limit tool_suggest
+            standing_constraints suppress_unstable_features_warning thread_unload_delay_secs tool_output_token_limit tool_suggest
             tools tui web_search windows",
         ),
         "agents" => "* default_subagent_model default_subagent_reasoning_effort enabled interrupt_message
@@ -135,7 +137,7 @@ pub(super) fn fields(path: &str) -> &'static str {
             plugin_discovery_prefetch plugin_hooks plugin_sharing plugins powershell_shell_version
             prediction_preserve_parent_tools prefer_mxc prevent_idle_sleep psp realtime_conversation
             realtime_frames_local reasoning_effort_override recommended_plugins remote_compaction_v2
-            remote_control remote_models remote_plugin request_permissions request_permissions_tool request_rule
+            remote_control remote_models remote_plugin request_permissions retained_operator_context request_permissions_tool request_rule
             resize_all_images respect_system_proxy responses_websockets responses_websockets_v2
             restored_history_prewarm retain_client_developer_messages retain_client_tool_outputs rollout_budget
             runtime_agent_instances runtime_metrics safe_image_decoder search_tool secret_auth_storage

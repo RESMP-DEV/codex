@@ -347,6 +347,23 @@ mod tests {
     }
 
     #[test]
+    fn accepts_the_forks_retained_context_keys_per_launch() {
+        let overrides = CliConfigOverrides {
+            raw_overrides: vec![
+                "features.retained_operator_context=true".to_string(),
+                "standing_constraints=\"Never delete data.\"".to_string(),
+            ],
+        };
+        let keys = overrides.legacy_keys().expect("fork keys are known");
+        assert!(keys.contains("features.retained_operator_context"));
+        assert!(keys.contains("standing_constraints"));
+        let parsed = overrides.parse_overrides().expect("parse_overrides");
+        assert_eq!(parsed[0].0, "features.retained_operator_context");
+        assert_eq!(parsed[0].1.as_bool(), Some(true));
+        assert_eq!(parsed[1].0, "standing_constraints");
+    }
+
+    #[test]
     fn canonicalizes_use_legacy_landlock_alias() {
         let overrides = CliConfigOverrides {
             raw_overrides: vec!["use_legacy_landlock=true".to_string()],

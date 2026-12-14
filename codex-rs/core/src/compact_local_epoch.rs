@@ -2461,16 +2461,25 @@ spool_outputs = false
             updated_at: "2026-12-14T00:00:00Z".to_string(),
             steps: vec![],
         };
+        // The plan block as history holds it: a developer message that
+        // carries the plan context kind, which is how world state is found.
         let plan_block = ResponseItem::Message {
             id: None,
             role: "developer".to_string(),
-            content: vec![
-                crate::context::PlanContext::new("thread", &plan_document, true).render(),
-            ],
+            content: vec![crate::context::ContextualUserFragment::render(
+                &crate::context::PlanContext::new("thread", &plan_document, true),
+            )],
             encrypted_content: None,
             status: None,
             phase: None,
-            internal_chat_message_metadata_passthrough: None,
+            internal_chat_message_metadata_passthrough: Some(
+                codex_protocol::models::InternalChatMessageMetadataPassthrough {
+                    content_item_kinds: Some(vec![codex_protocol::models::ContentItemKind(
+                        crate::context::PlanContext::KIND.to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            ),
         };
         let mut items = vec![
             user_msg("start"),
@@ -2498,20 +2507,34 @@ spool_outputs = false
             &env.item,
             ResponseItem::FunctionCallOutput { call_id: Some(cid), .. } if cid == "call_plan"
         )));
-        // The plan block itself is world state, not a tool exchange: it is
-        // kept, so the model still holds the plan after the compaction.
+        // The block is still there after the compaction. That alone does not
+        // pin why: a mutation that removes the kind from the world-state list
+        // leaves this passing, so the rule itself is asserted directly below.
         assert!(
-            result.compacted_items.iter().any(|env| matches!(
-                &env.item,
-                ResponseItem::Message { role, content, .. }
-                    if role == "developer"
-                        && content.iter().any(|part| matches!(
-                            part,
-                            codex_protocol::models::ContentItem::InputText { text }
-                                if text.contains("<codex_plan_context>")
-                        ))
-            )),
+            result.compacted_items.iter().any(|env| {
+                matches!(
+                    &env.item,
+                    ResponseItem::Message {
+                        internal_chat_message_metadata_passthrough: Some(metadata),
+                        ..
+                    } if metadata.content_item_kinds.as_ref().is_some_and(|kinds| {
+                        kinds.iter().any(|kind| kind.0 == crate::context::PlanContext::KIND)
+                    })
+                )
+            }),
             "the plan context block should survive local compaction"
         );
+    }
+
+    #[test]
+    fn the_plan_context_block_is_classified_as_world_state() {
+        // The rule that keeps the plan block across a window: it is world
+        // state, by kind. Removing "plan.context" from the list fails this.
+        assert!(is_world_state_developer_kind(
+            &codex_protocol::models::ContentItemKind(crate::context::PlanContext::KIND.to_string(),)
+        ));
+        assert!(!is_world_state_developer_kind(
+            &codex_protocol::models::ContentItemKind("custom.ordinary".to_string(),)
+        ));
     }
 }

@@ -241,24 +241,22 @@ pub(crate) async fn run_turn(
 ) -> CodexResult<Option<String>> {
     if sess.is_resumed {
         match crate::plan_store::load_plan(&turn_context.config.codex_home, sess.thread_id) {
-            // compare_exchange makes the check and the claim one step, so two
-            // turns cannot both decide to emit the resumed plan.
+            // Turns are serialized per session, so the flag only has to record
+            // that the event was sent. It is set after the send: claiming it
+            // first would lose the resumed plan for good if the turn were
+            // dropped while the send was pending.
             Ok(Some(doc))
-                if sess
+                if !sess
                     .plan_update_emitted
-                    .compare_exchange(
-                        false,
-                        true,
-                        std::sync::atomic::Ordering::AcqRel,
-                        std::sync::atomic::Ordering::Acquire,
-                    )
-                    .is_ok() =>
+                    .load(std::sync::atomic::Ordering::Acquire) =>
             {
                 sess.send_event(
                     &turn_context,
                     EventMsg::PlanUpdate(doc.into_update_plan_args()),
                 )
                 .await;
+                sess.plan_update_emitted
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
             Ok(_) => {}
             Err(err) => {

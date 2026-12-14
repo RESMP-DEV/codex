@@ -4382,8 +4382,35 @@ fn removing_an_item_realigns_the_usage_boundary() {
         1
     );
     assert_eq!(history.raw_items().len(), 2);
-    // No model-generated item remains, so the reported prefix is the whole
-    // history: both user messages are inside it, none is skipped.
+    // Both user messages were inside the reported prefix and still are.
     assert_eq!(history.last_server_reported_usage_item_count, 2);
     assert!(history.world_state_baseline().is_none());
+}
+
+#[test]
+fn removing_an_item_keeps_a_later_unreported_item_unreported() {
+    // [plan block, covered user message, new user message]: the report
+    // covered the first two. Removing the plan moves the covered message to
+    // index 0 and the new one to index 1. The boundary must follow the
+    // covered message (to 1), so the new one is still estimated; a boundary
+    // recomputed from "no model item remains" would call it reported.
+    let plan: ResponseItem =
+        crate::context::ContextualUserFragment::into(crate::context::PlanContext::new(
+            "thread",
+            &crate::plan_store::PlanDocument {
+                explanation: None,
+                updated_at: "2026-12-14T00:00:00Z".to_string(),
+                steps: Vec::new(),
+            },
+            true,
+        ));
+    let mut history = create_history_with_items(vec![plan, user_msg("covered"), user_msg("new")]);
+    history.set_token_info_with_boundary(None, 2);
+
+    assert_eq!(
+        history.remove_content_kind(crate::context::PlanContext::KIND),
+        1
+    );
+    assert_eq!(history.raw_items().len(), 2);
+    assert_eq!(history.last_server_reported_usage_item_count, 1);
 }

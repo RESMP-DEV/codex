@@ -1124,14 +1124,30 @@ impl ContextManager {
     pub(crate) fn remove_content_kind(&mut self, kind: &str) -> usize {
         let items = Arc::make_mut(&mut self.items);
         let before = items.len();
-        items.retain(|envelope| !item_has_content_kind(&envelope.item, kind));
+        // The server's usage report covers a prefix of the history. Removing
+        // an item inside that prefix moves everything after it up by one, so
+        // the boundary moves with it. Recomputing it from the last
+        // model-generated item instead would count an unreported tail as
+        // reported whenever no model item remains.
+        let reported = self.last_server_reported_usage_item_count;
+        let mut removed_inside_reported = 0_usize;
+        let mut index = 0_usize;
+        items.retain(|envelope| {
+            let keep = !item_has_content_kind(&envelope.item, kind);
+            if !keep && index < reported {
+                removed_inside_reported += 1;
+            }
+            index += 1;
+            keep
+        });
+        self.last_server_reported_usage_item_count =
+            reported.saturating_sub(removed_inside_reported);
         let removed = before - items.len();
         if removed > 0 {
-            // Same bookkeeping as every other removal path: the usage boundary
-            // no longer points at the item it was computed for, and a diff
-            // against a baseline that still holds the removed content would be
-            // wrong.
-            self.reset_last_usage_boundary();
+            // Same bookkeeping as every other removal path for the rest: a
+            // diff against a baseline that still holds the removed content
+            // would be wrong, and the review projection recorded items that
+            // are gone.
             self.world_state_baseline = None;
             if let Some(review_history) = &mut self.review_history {
                 review_history.invalidate_projection();

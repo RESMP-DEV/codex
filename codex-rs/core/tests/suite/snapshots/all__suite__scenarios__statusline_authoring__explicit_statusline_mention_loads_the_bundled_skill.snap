@@ -1,13 +1,14 @@
 ---
 source: core/tests/suite/scenarios_statusline_authoring_tests.rs
+assertion_line: 44
 expression: "context_snapshot::format_request_history_snapshot(\"A user requests the bundled statusline skill by name.\",\n&mock.requests(),\n&ContextSnapshotOptions::default().rewrite_known_segments(),)"
 ---
 Scenario: A user requests the bundled statusline skill by name.
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=201f29b5f1f92e3f):
-        - namespace/functions; hash=7611e06869d676cc
+00:additional_tools/developer (3; hash=f9f7c03d6de9b1ee):
+        - namespace/functions: Tools in the functions namespace.; hash=10cf06620a5add53
           - custom/exec
           - function/wait
           - function/request_user_input_async

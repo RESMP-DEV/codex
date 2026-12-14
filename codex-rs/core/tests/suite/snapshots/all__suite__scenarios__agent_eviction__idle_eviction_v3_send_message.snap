@@ -1,13 +1,14 @@
 ---
 source: core/tests/suite/scenarios_agent_eviction_tests.rs
+assertion_line: 394
 expression: "format!(\"{history}\\n\\nResumed worker mailbox:\\n{mailbox}\")"
 ---
 Scenario: A V3 worker finishes without sending an automatic result. After eviction an encrypted message wakes the same worker, which reports to the idle parent and stops.
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=97a542c8ed905b8d):
-        - namespace/functions; hash=9b075e9ca3d3fdbc
+00:additional_tools/developer (2; hash=eeabcda7fdb3746e):
+        - namespace/functions: Tools in the functions namespace.; hash=d8f8c137f06d48c1
           - custom/exec
           - function/wait
           - function/list_agent_models
@@ -51,8 +52,8 @@ Scenario: A V3 worker finishes without sending an automatic result. After evicti
 
 ## Window 2 (after request 6: input diverged at item 03)
 -- request 7 (turn) --
-00:additional_tools/developer (2; hash=97a542c8ed905b8d):
-        - namespace/functions; hash=9b075e9ca3d3fdbc
+00:additional_tools/developer (2; hash=eeabcda7fdb3746e):
+        - namespace/functions: Tools in the functions namespace.; hash=d8f8c137f06d48c1
           - custom/exec
           - function/wait
           - function/list_agent_models

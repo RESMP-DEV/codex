@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios.rs
+assertion_line: 1946
 expression: "context_snapshot::format_request_history_snapshot(\"Astra sees the permitted calendar plugin and standalone skills, but not the unlisted notes plugin.\",\n&requests, &ContextSnapshotOptions::default().include_request_settings(),)"
 ---
 Scenario: Astra sees the permitted calendar plugin and standalone skills, but not the unlisted notes plugin.
@@ -16,8 +17,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=94643eb2ba075195):
-        - namespace/functions; hash=52ba9f3761f9b686
+00:additional_tools/developer (3; hash=120eb191f816a850):
+        - namespace/functions: Tools in the functions namespace.; hash=64895474e66fa445
           - custom/exec
           - function/wait
           - function/request_user_input_async

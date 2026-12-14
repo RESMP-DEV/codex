@@ -1,13 +1,14 @@
 ---
 source: core/tests/suite/scenarios.rs
+assertion_line: 1727
 expression: snapshot
 ---
 Scenario: Astra sees two environments with different permissions. One workspace changes for a step. Reordering the restored selection keeps its context and tool definitions.
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=a01eeae050da634f):
-        - namespace/functions; hash=63c5d48fac420328
+00:additional_tools/developer (3; hash=3412e9ebe891f2c2):
+        - namespace/functions: Tools in the functions namespace.; hash=734559a6dfeeb113
           - custom/exec
           - function/wait
           - function/request_user_input_async

@@ -188,7 +188,7 @@ text(JSON.stringify(results));"#;
     // The starting exec schema varies across Cargo and Bazel builds. The assertions above
     // still compare every real prefix byte; the formatter has already grouped the windows.
     let snapshot = regex_lite::Regex::new(
-        r"(?m)(^00:additional_tools/developer \(\d+; hash=|^ +- namespace/functions; hash=)[0-9a-f]{16}",
+        r"(?m)(^00:additional_tools/developer \(\d+; hash=|^ +- namespace/[a-z_]+(: Tools in the [a-z_]+ namespace\.)?; hash=)[0-9a-f]{16}",
     )?
     .replace_all(&snapshot, "${1}<INITIAL_BUILD_HASH>");
     insta::assert_snapshot!("strict_3p_mcp_catalog_cache", snapshot);

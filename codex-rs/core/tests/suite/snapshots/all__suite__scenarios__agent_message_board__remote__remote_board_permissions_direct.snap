@@ -1,13 +1,14 @@
 ---
 source: core/tests/suite/scenarios_agent_message_board_remote.rs
+assertion_line: 376
 expression: "context_snapshot::format_context_snapshot(\"Permission discovery preserves legacy output, exposes reply-only access, and returns a denied post before an allowed reply.\",\n&bodies.iter().map(SnapshotEntry::body).collect::<Vec<_>>(),\n&ContextSnapshotOptions::default().rewrite_known_segments(),)"
 ---
 Scenario: Permission discovery preserves legacy output, exposes reply-only access, and returns a denied post before an allowed reply.
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (4; hash=22a83464959b9eb6):
-        - namespace/functions; hash=0fd0b8b78d51899b
+00:additional_tools/developer (4; hash=19eba2896cee96a9):
+        - namespace/functions: Tools in the functions namespace.; hash=d4b83f4dc2b99d4e
           - function/exec_command
           - function/write_stdin
           - function/request_user_input_async

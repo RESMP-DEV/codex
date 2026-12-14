@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios_incremental_tools_resume.rs
+assertion_line: 141
 expression: "context_snapshot::format_request_history_snapshot(\"A resumed legacy window retains its generated prefix; rebuilding the next window emits no incremental notice. A later update appends one developer notice, changed definitions, then the removal notice. Unchanged turns and another restart preserve that pair without duplication.\",\n&requests,\n&ContextSnapshotOptions::default().rewrite_known_segments().include_request_settings(),)"
 ---
 Scenario: A resumed legacy window retains its generated prefix; rebuilding the next window emits no incremental notice. A later update appends one developer notice, changed definitions, then the removal notice. Unchanged turns and another restart preserve that pair without duplication.
@@ -16,8 +17,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=9b1a3912c63cd19a):
-        - namespace/functions; hash=d0cfae77778556e8
+00:additional_tools/developer (2; hash=f286ce8a9307a0fd):
+        - namespace/functions: Tools in the functions namespace.; hash=2ae5261a7d3ff2f3
           - custom/exec
           - function/wait
           - function/exec_command
@@ -50,8 +51,8 @@ Settings:
 ## Window 2 (after request 3: input diverged at item 02)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=9b1a3912c63cd19a):
-        - namespace/functions; hash=d0cfae77778556e8
+00:additional_tools/developer (2; hash=f286ce8a9307a0fd):
+        - namespace/functions: Tools in the functions namespace.; hash=2ae5261a7d3ff2f3
           - custom/exec
           - function/wait
           - function/exec_command
@@ -86,8 +87,8 @@ Settings: same as window 1
 -- request 6 (turn) --
 10:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-11:additional_tools/developer (1; hash=845cf7662dc8512b):
-        - namespace/functions; hash=0c787fbffa4d7ddf
+11:additional_tools/developer (1; hash=171b7c9d64c73174):
+        - namespace/functions: Tools in the functions namespace.; hash=697315bb42503ae0
           - function/update_plan
 12:message/developer:
     The following tools are no longer available. Do not call them:

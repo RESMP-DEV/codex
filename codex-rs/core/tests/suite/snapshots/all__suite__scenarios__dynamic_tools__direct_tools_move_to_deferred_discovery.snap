@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios_dynamic_tools.rs
+assertion_line: 441
 expression: "context_snapshot::format_request_history_snapshot(\"Four tools become deferred and tickets.close disappears. Removing builds.cancel one turn later leaves builds.status deferred. Restoring direct exposure redeclares the four tools.\",\n&requests,\n&ContextSnapshotOptions::default().rewrite_known_segments().include_request_settings(),)"
 ---
 Scenario: Four tools become deferred and tickets.close disappears. Removing builds.cancel one turn later leaves builds.status deferred. Restoring direct exposure redeclares the four tools.
@@ -52,8 +53,8 @@ Settings:
 -- request 2 (turn) --
 05:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-06:additional_tools/developer (2; hash=bc883cbf7286cee2):
-        - namespace/functions; hash=2fcf8452da655456
+06:additional_tools/developer (2; hash=91bcfa78707bce97):
+        - namespace/functions: Tools in the functions namespace.; hash=2c36a4e2e2bd55ab
           - function/exec_command
           - function/write_stdin
           - function/list_mcp_resources

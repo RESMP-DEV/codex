@@ -1130,18 +1130,31 @@ impl ContextManager {
         // model-generated item instead would count an unreported tail as
         // reported whenever no model item remains.
         let reported = self.last_server_reported_usage_item_count;
+        let model_output = self.last_model_output_item_count;
         let mut removed_inside_reported = 0_usize;
+        let mut removed_before_model_output = 0_usize;
         let mut index = 0_usize;
         items.retain(|envelope| {
             let keep = !item_has_content_kind(&envelope.item, kind);
-            if !keep && index < reported {
-                removed_inside_reported += 1;
+            if !keep {
+                if index < reported {
+                    removed_inside_reported += 1;
+                }
+                if model_output.is_some_and(|count| index < count) {
+                    removed_before_model_output += 1;
+                }
             }
             index += 1;
             keep
         });
         self.last_server_reported_usage_item_count =
             reported.saturating_sub(removed_inside_reported);
+        // The model-output boundary moves for the same reason. Left as it was,
+        // the next usage report would cover more items than the history holds
+        // (`update_token_info` takes the larger of the two counts), which would
+        // hide everything appended after the removal.
+        self.last_model_output_item_count =
+            model_output.map(|count| count.saturating_sub(removed_before_model_output));
         let removed = before - items.len();
         if removed > 0 {
             // Same bookkeeping as every other removal path for the rest: a

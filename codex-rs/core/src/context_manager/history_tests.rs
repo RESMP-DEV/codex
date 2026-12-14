@@ -4414,3 +4414,37 @@ fn removing_an_item_keeps_a_later_unreported_item_unreported() {
     assert_eq!(history.raw_items().len(), 2);
     assert_eq!(history.last_server_reported_usage_item_count, 1);
 }
+
+#[test]
+fn removing_an_item_before_the_model_output_boundary_moves_that_boundary_too() {
+    // [user message, plan block, model message]. The usage handler sets the
+    // covered count to the larger of the reported boundary and the model-output
+    // boundary, so a model-output boundary left pointing past the shortened
+    // history would re-widen the corrected usage boundary.
+    let plan: ResponseItem =
+        crate::context::ContextualUserFragment::into(crate::context::PlanContext::new(
+            "thread",
+            &crate::plan_store::PlanDocument {
+                explanation: None,
+                updated_at: "2026-12-14T00:00:00Z".to_string(),
+                steps: Vec::new(),
+            },
+            true,
+        ));
+    let mut history =
+        create_history_with_items(vec![user_msg("question"), plan, assistant_msg("answer")]);
+    history.set_token_info_with_boundary(None, 2);
+    history.last_model_output_item_count = Some(3);
+
+    assert_eq!(
+        history.remove_content_kind(crate::context::PlanContext::KIND),
+        1
+    );
+    assert_eq!(history.raw_items().len(), 2);
+    assert_eq!(history.last_server_reported_usage_item_count, 1);
+    assert_eq!(
+        history.last_model_output_item_count,
+        Some(2),
+        "the model-output boundary must not point past the history"
+    );
+}

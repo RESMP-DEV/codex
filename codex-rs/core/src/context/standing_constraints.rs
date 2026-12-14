@@ -156,6 +156,11 @@ pub(crate) fn extract_from_history(items: &[ResponseItemEnvelope]) -> Vec<String
     }
 
     for envelope in items.iter().rev() {
+        if total_bytes >= MAX_CONSTRAINT_BYTES {
+            // The budget is spent: no line can fit, so the rest of a long
+            // history is not scanned.
+            break;
+        }
         if is_carried_standing_constraints_block(envelope) {
             let ResponseItem::Message { content, .. } = &envelope.item else {
                 continue;

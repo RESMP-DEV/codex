@@ -87,6 +87,12 @@ install:
 test *args:
     RUST_MIN_STACK={{ rust_min_stack }} NEXTEST_PROFILE=local cargo nextest run --no-fail-fast "$@"
 
+# Core unit tests with the binary they drive. `cargo test -p codex-core` alone
+# never builds codex-code-mode-host (codex-core does not depend on it), so its
+# six host tests fail on a missing binary rather than on the code.
+test-core *args:
+    {{ python }} {{ justfile_directory() }}/scripts/test_core.py "$@"
+
 [windows]
 test *args:
     $env:RUST_MIN_STACK = "{{ rust_min_stack }}"; $env:NEXTEST_PROFILE = "local"; cargo nextest run --no-fail-fast @($args | Select-Object -Skip 1)

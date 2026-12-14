@@ -14,9 +14,9 @@ pub(crate) const MAX_CONSTRAINT_BYTES: usize = 4_096;
 /// Longest one constraint line that is carried.
 const MAX_CONSTRAINT_LINE_BYTES: usize = 240;
 
-/// Constraint markers a line must *start* with. A line that merely contains one
-/// of these words is prose: "Whenever you're ready" contains "never", and "the
-/// token must not be empty" is a pasted sentence, not an instruction.
+/// Constraint markers a clause must *start* with, as a whole word. A line that
+/// merely contains one of these words is prose: "Whenever you're ready"
+/// contains "never", and "I must say the UI looks good" says it mid-clause.
 const CONSTRAINT_MARKERS: [&str; 8] = [
     "never",
     "do not",
@@ -28,13 +28,25 @@ const CONSTRAINT_MARKERS: [&str; 8] = [
     "always",
 ];
 
-/// Whether a line opens with a constraint marker, as a whole word.
+/// Punctuation that ends a clause. A constraint the operator states after a
+/// sentence of their own is still a constraint: "Yes. Staging only; never
+/// production." answers a question and forbids production in the same line.
+const CLAUSE_ENDINGS: [char; 7] = ['.', '!', '?', ';', ':', '—', '–'];
+
+/// Whether a clause of the line opens with a constraint marker, as a whole
+/// word.
 fn starts_with_constraint_marker(line: &str) -> bool {
     let lowercase = line.to_ascii_lowercase();
-    CONSTRAINT_MARKERS.iter().any(|marker| {
-        lowercase.starts_with(marker)
-            && !lowercase[marker.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '\'')
-    })
+    lowercase
+        .split(CLAUSE_ENDINGS)
+        .map(|clause| clause.strip_prefix(' ').unwrap_or(clause))
+        .any(|clause| {
+            CONSTRAINT_MARKERS.iter().any(|marker| {
+                clause.starts_with(marker)
+                    && !clause[marker.len()..]
+                        .starts_with(|c: char| c.is_alphanumeric() || c == '\'')
+            })
+        })
 }
 
 /// A line with this block's own markers removed in any case, so carried text
@@ -115,11 +127,11 @@ fn is_compaction_summary(envelope: &ResponseItemEnvelope) -> bool {
 /// Sources, newest first so the byte budget keeps the latest constraints: an
 /// earlier carried block (read back, so the constraints survive a second
 /// compaction after the messages that held them are gone), then user lines
-/// that start with a constraint marker. The compaction summary, harness
-/// fragments and non-user text are skipped per content item, so a message that
-/// mixes a harness fragment with real text keeps its real text. The configured
-/// value is skipped: it is re-injected on every turn and stays a developer
-/// instruction.
+/// with a clause that starts with a constraint marker. The compaction summary,
+/// harness fragments and non-user text are skipped per content item, so a
+/// message that mixes a harness fragment with real text keeps its real text.
+/// The configured value is skipped: it is re-injected on every turn and stays
+/// a developer instruction.
 pub(crate) fn extract_from_history(items: &[ResponseItemEnvelope]) -> Vec<String> {
     let mut constraints: Vec<(String, String)> = Vec::new();
     let mut total_bytes = 0_usize;
@@ -196,7 +208,13 @@ pub(crate) fn extract_from_history(items: &[ResponseItemEnvelope]) -> Vec<String
 }
 
 fn normalize_constraint(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // A list bullet is list punctuation, not part of the constraint.
+    ["- ", "* ", "+ ", "• "]
+        .iter()
+        .find_map(|bullet| normalized.strip_prefix(bullet))
+        .unwrap_or(&normalized)
+        .to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,12 +348,15 @@ mod tests {
     }
 
     #[test]
-    fn extracts_only_lines_that_start_with_a_constraint_marker() {
+    fn extracts_lines_with_a_clause_that_starts_with_a_constraint_marker() {
         let items = vec![
             message("user", "Never delete user data."),
+            message("user", "Yes. Staging only; never production."),
+            message("user", "- Never force-push the main branch."),
             message("user", "Whenever you're ready, run the tests."),
             message("user", "I must say the UI looks good."),
             message("user", "Should this always retry?"),
+            message("user", "The token must not be empty in the pasted schema."),
             message("user", "Make sure the branch stays green."),
             message("assistant", "Never delete user data."),
         ];
@@ -344,6 +365,8 @@ mod tests {
             extract_from_history(&items),
             vec![
                 "Never delete user data.".to_string(),
+                "Yes. Staging only; never production.".to_string(),
+                "Never force-push the main branch.".to_string(),
                 "Make sure the branch stays green.".to_string(),
             ]
         );

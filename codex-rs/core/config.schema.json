@@ -8498,6 +8498,14 @@
     "computer_use": {
       "$ref": "#/definitions/ComputerUseConfigToml"
     },
+    "continuation_events_path": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/AbsolutePathBuf"
+        }
+      ],
+      "description": "File that core appends one JSON line to whenever it continues a turn on an unfinished plan (`guard: \"turn-continuation\"`). Unset, nothing is written: core does not create a telemetry file on behalf of a tool that may not be installed. The path is whatever audit tooling on the machine reads."
+    },
     "daybreak": {
       "description": "Default Daybreak preference for new threads and non-interactive turns.",
       "type": "boolean"

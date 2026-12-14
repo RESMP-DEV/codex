@@ -945,16 +945,17 @@ pub(crate) async fn run_turn(
                         && needs_follow_up
                         && (token_status.token_limit_reached
                             || (!local_epoch_compacted && candidate.is_some())));
-                if !local_epoch_compacted && !should_roll_over {
+                // Mid-turn only here. The post-turn candidate is launched after
+                // the continuation decision below: a reminder records an item,
+                // which changes the history version the candidate was built
+                // against, so a post-turn launch before that decision could
+                // only ever be discarded.
+                if !local_epoch_compacted && !should_roll_over && needs_follow_up {
                     super::async_compaction::maybe_start(
                         &sess,
                         &step_context,
                         &world_state,
-                        if needs_follow_up {
-                            CompactionPhase::MidTurn
-                        } else {
-                            CompactionPhase::PostTurn
-                        },
+                        CompactionPhase::MidTurn,
                         &cancellation_token,
                         &token_status,
                         client_session.turn_state_with_auth_owner(),
@@ -1037,6 +1038,29 @@ pub(crate) async fn run_turn(
                 }
 
                 if !needs_follow_up {
+                    // The post-turn compaction candidate, launched once no core
+                    // continuation is pending (see the mid-turn launch above).
+                    if !local_epoch_compacted && !should_roll_over {
+                        super::async_compaction::maybe_start(
+                            &sess,
+                            &step_context,
+                            &world_state,
+                            CompactionPhase::PostTurn,
+                            &cancellation_token,
+                            &token_status,
+                            client_session.turn_state_with_auth_owner(),
+                        )
+                        .await;
+                    }
+                    last_agent_message.clone_from(&completion_hooks.last_assistant_message);
+                    // The Stop hook runs at every would-be end of the turn,
+                    // including one a plan continuation would resume from, and
+                    // its decision comes first: a turn it blocks or stops is not
+                    // continued on the plan.
+                    let stop_outcome = completion_hooks
+                        .run_stop(&sess, &step_context, stop_hook_active)
+                        .await;
+                    let after_stop = work.after_stop_hook()?;
                     // Core-level continuation, no hook: a turn that would end while the
                     // stored plan has unfinished steps gets one more instruction and
                     // samples again. Bounded by super::plan_continuation.
@@ -1044,7 +1068,10 @@ pub(crate) async fn run_turn(
                     // A worker that asked to stop is not continued, for the same
                     // reason the resume-prompt path above is skipped: its stop is
                     // an explicit instruction, and needs_follow_up is false for it.
-                    if !cancellation_token.is_cancelled()
+                    if !stop_outcome.should_block
+                        && !stop_outcome.should_stop
+                        && !after_stop.is_finished()
+                        && !cancellation_token.is_cancelled()
                         && !worker_self_stop
                         && let Some(reminder) = super::plan_continuation::continuation_item(
                             &sess,
@@ -1073,11 +1100,6 @@ pub(crate) async fn run_turn(
                             .await;
                         continue;
                     }
-                    last_agent_message.clone_from(&completion_hooks.last_assistant_message);
-                    let stop_outcome = completion_hooks
-                        .run_stop(&sess, &step_context, stop_hook_active)
-                        .await;
-                    let after_stop = work.after_stop_hook()?;
                     if after_stop.is_finished() {
                         return completion_hooks
                             .finish(&sess, &step_context, stop_hook_active, work.take_answer())

@@ -9,12 +9,14 @@
 //! The decision is bounded three ways so it cannot become a loop: the plan
 //! must hold an unfinished step, each reminder after the first requires
 //! progress since the previous one, and a turn gets at most a fixed number of
-//! reminders.
+//! reminders. An operator who says stop ends the turn: nothing here
+//! overrides that.
 
 use super::session::Session;
 use super::turn_context::TurnContext;
 use crate::plan_store::PlanDocument;
 use codex_protocol::config_types::ModeKind;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::protocol::SessionSource;
@@ -73,19 +75,24 @@ fn append_telemetry(path: &Path, reminders: usize, unfinished: usize, turn_id: &
     }
 }
 
-/// Record a continuation in the sink the guards also write to.
-fn record_continuation(reminders: usize, unfinished: usize, turn_id: &str) {
-    let path = std::env::var_os("PERMIT_EVENTS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let mut path = match std::env::var_os("HOME") {
-                Some(home) => PathBuf::from(home),
-                None => PathBuf::from("/"),
-            };
-            path.push(".local/state/permctl/events.jsonl");
-            path
-        });
-    append_telemetry(&path, reminders, unfinished, turn_id);
+/// Record a continuation in the configured sink, when one is configured.
+///
+/// The append is a blocking file write, so it runs off the thread the turn is
+/// sampled on. `path` is the `continuation_events_path` config value.
+async fn record_continuation(
+    path: Option<PathBuf>,
+    reminders: usize,
+    unfinished: usize,
+    turn_id: &str,
+) {
+    let Some(path) = path else {
+        return;
+    };
+    let turn_id = turn_id.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        append_telemetry(&path, reminders, unfinished, &turn_id)
+    })
+    .await;
 }
 
 /// Decides once, for a turn that is about to end, whether core continues it.
@@ -108,16 +115,43 @@ pub(super) async fn continuation_item(
     {
         return None;
     }
-    let plan = match crate::plan_store::load_plan(&turn_context.config.codex_home, sess.thread_id())
+    // An operator who says stop means it. The newest user message is read
+    // before the plan file: nothing below may override it.
+    if sess
+        .newest_user_message()
+        .await
+        .is_some_and(|text| is_explicit_stop(&text))
     {
-        Ok(plan) => plan,
-        Err(err) => {
+        tracing::info!(
+            turn_id = %turn_context.sub_id,
+            "the operator stopped the turn; not continuing it on the plan"
+        );
+        return None;
+    }
+    // The plan file is read off the thread the turn is sampled on.
+    let codex_home = turn_context.config.codex_home.clone();
+    let thread_id = sess.thread_id();
+    let plan = match tokio::task::spawn_blocking(move || {
+        crate::plan_store::load_plan(&codex_home, thread_id)
+    })
+    .await
+    {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(err)) => {
             // Not the same as "no plan": the allowance issued so far in this
             // turn stands, so a transient read error cannot reset it.
             tracing::warn!(
                 thread_id = %sess.thread_id(),
                 error = %err,
                 "failed to load the stored plan document before ending the turn"
+            );
+            return None;
+        }
+        Err(err) => {
+            tracing::warn!(
+                thread_id = %sess.thread_id(),
+                error = %err,
+                "failed to run the stored plan read before ending the turn"
             );
             return None;
         }
@@ -130,10 +164,12 @@ pub(super) async fn continuation_item(
     let tool_calls = sess.external_tool_call_count().await;
     let body = state.due(plan.as_ref(), last_message, tool_calls)?;
     record_continuation(
+        turn_context.config.continuation_events_path.clone(),
         state.reminders(),
         plan.as_ref().map_or(0, unfinished_count),
         &turn_context.sub_id,
-    );
+    )
+    .await;
     let fragment = crate::context::InternalModelContextFragment::new(
         crate::context::InternalContextSource::from_static(SOURCE),
         body,
@@ -172,6 +208,78 @@ impl Session {
             .filter(|item| is_progress_call(item))
             .count()
     }
+
+    /// The newest user message that is the operator's own words, or the
+    /// marker of an interrupted turn when that came last. Injected blocks,
+    /// including this module's own reminders, are not operator words.
+    pub(super) async fn newest_user_message(&self) -> Option<String> {
+        self.state
+            .lock()
+            .await
+            .history
+            .raw_items()
+            .rev()
+            .find_map(|item| {
+                let ResponseItem::Message { role, content, .. } = item else {
+                    return None;
+                };
+                if role != "user" {
+                    return None;
+                }
+                let text: String = content
+                    .iter()
+                    .filter_map(|part| match part {
+                        ContentItem::InputText { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                (text.starts_with("<turn_aborted>") || crate::context::is_operator_message(item))
+                    .then_some(text)
+            })
+    }
+}
+
+/// Whether the operator's newest message ends the work. The continuation
+/// exists because a model stops early; an operator who says stop means it.
+/// Only a message that opens with the word counts, after any "please" or
+/// "ok". "Stop the service and restart it" is work as well; read as a stop it
+/// costs one turn without a reminder, which is the cheaper mistake.
+fn is_explicit_stop(text: &str) -> bool {
+    if text.trim_start().starts_with("<turn_aborted>") {
+        return true;
+    }
+    let lowered = text.trim().to_ascii_lowercase();
+    let mut rest = lowered.as_str();
+    for _ in 0..2 {
+        let stripped = ["please", "okay", "ok"].iter().find_map(|filler| {
+            let after = rest.strip_prefix(filler)?;
+            let trimmed = after.trim_start_matches(|c: char| !c.is_alphanumeric());
+            (trimmed.len() != after.len()).then_some(trimmed)
+        });
+        match stripped {
+            Some(trimmed) => rest = trimmed,
+            None => break,
+        }
+    }
+    let first_word: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '\'')
+        .collect();
+    if matches!(
+        first_word.as_str(),
+        "stop" | "pause" | "halt" | "cancel" | "cancelled" | "canceled"
+    ) {
+        return true;
+    }
+    [
+        "do not continue",
+        "don't continue",
+        "do not go on",
+        "leave it",
+        "leave the plan",
+    ]
+    .iter()
+    .any(|phrase| rest.starts_with(phrase))
 }
 
 #[derive(Debug, Default)]
@@ -213,13 +321,22 @@ impl PlanContinuation {
         }
 
         let steps = signature(&unfinished);
+        // Twice the unfinished steps, so every remaining step gets a second
+        // pass. A plan that grows after the first reminder gets the larger
+        // allowance.
+        let wanted = (unfinished.len().saturating_mul(2)).clamp(MIN_REMINDERS, MAX_REMINDERS);
         if self.reminders == 0 {
-            self.limit = (unfinished.len().saturating_mul(2)).clamp(MIN_REMINDERS, MAX_REMINDERS);
+            self.limit = wanted;
         } else {
+            self.limit = self.limit.max(wanted);
             let plan_advanced = self.steps_at_last_reminder.as_deref() != Some(steps.as_str());
             // Only an increase is progress. The count is over the whole
-            // history, which a compaction replaces, so a drop means nothing
-            // ran.
+            // history, which a compaction replaces: a drop means the history
+            // was rewritten, not that nothing ran, so the baseline moves with
+            // it and calls made after the compaction are still measurable.
+            if tool_calls < self.tool_calls_at_last_reminder {
+                self.tool_calls_at_last_reminder = tool_calls;
+            }
             let tools_ran = tool_calls > self.tool_calls_at_last_reminder;
             let said_the_same_thing = last_message.is_some_and(|message| {
                 Some(squeeze(message).as_str()) == self.last_message_reminded.as_deref()
@@ -325,6 +442,83 @@ mod tests {
             phase: None,
             internal_chat_message_metadata_passthrough: None,
         }
+    }
+
+    #[test]
+    fn a_plan_that_grows_gets_the_larger_allowance() {
+        let mut state = PlanContinuation::new();
+        let one = document(&[("Only step", StepStatus::Pending)]);
+        assert!(state.due(Some(&one), None, 0).is_some());
+        assert_eq!(state.limit, MIN_REMINDERS);
+        let grown = document(&[
+            ("Step 1", StepStatus::Pending),
+            ("Step 2", StepStatus::Pending),
+            ("Step 3", StepStatus::Pending),
+            ("Step 4", StepStatus::Pending),
+            ("Step 5", StepStatus::Pending),
+            ("Step 6", StepStatus::Pending),
+            ("Step 7", StepStatus::Pending),
+            ("Step 8", StepStatus::Pending),
+            ("Step 9", StepStatus::Pending),
+            ("Step 10", StepStatus::Pending),
+        ]);
+        // A tool ran since the last reminder, so a further one is due.
+        assert!(state.due(Some(&grown), Some("still working"), 1).is_some());
+        assert_eq!(state.limit, 20);
+    }
+
+    #[test]
+    fn a_drop_in_the_history_count_moves_the_progress_baseline() {
+        let mut state = PlanContinuation::new();
+        let plan = document(&[("Step", StepStatus::Pending)]);
+        assert!(state.due(Some(&plan), Some("working"), 40).is_some());
+        // A compaction replaced the history: fewer calls are recorded, and
+        // none since.
+        assert!(state.due(Some(&plan), Some("working"), 12).is_none());
+        // A call made after the compaction is still measurable as progress.
+        // (A different closing message: the same one with an unchanged plan is
+        // restating, which never earns a reminder.)
+        assert!(
+            state
+                .due(Some(&plan), Some("working on the next step"), 13)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_explicit_stop_is_recognized_and_work_is_not() {
+        for text in [
+            "Stop.",
+            "stop, don't do that - just answer the question",
+            "Please pause the plan",
+            "Pause the plan until I say so",
+            "<turn_aborted>The user interrupted the turn.</turn_aborted>",
+            "cancel the remaining steps",
+        ] {
+            assert!(is_explicit_stop(text), "{text}");
+        }
+        for text in [
+            "continue",
+            "Continue with the first pending step now",
+            "Stopped services should be restarted",
+            "Can you stop by with the logs?",
+            "PLAN WATCHDOG: this session ended its turn with unfinished plan steps.",
+        ] {
+            assert!(!is_explicit_stop(text), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_record_is_appended_to_the_configured_sink_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nested").join("events.jsonl");
+        // Nothing is written, and no file made, without a configured sink.
+        record_continuation(None, 1, 2, "turn-1").await;
+        assert!(!path.exists());
+        record_continuation(Some(path.clone()), 1, 2, "turn-1").await;
+        let text = std::fs::read_to_string(&path).expect("written");
+        assert!(text.contains("\"guard\":\"turn-continuation\""), "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
     }
 
     #[test]

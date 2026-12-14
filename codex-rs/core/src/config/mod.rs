@@ -1076,6 +1076,10 @@ pub struct Config {
     /// and no managed `sqlite_home` requirement applies.
     pub log_dir: PathBuf,
 
+    /// File that core appends a JSON line to when it continues a turn on an
+    /// unfinished plan; unset, nothing is written.
+    pub continuation_events_path: Option<PathBuf>,
+
     /// Settings that govern if and what will be written to `~/.codex/history.jsonl`.
     pub history: History,
 
@@ -4665,6 +4669,10 @@ impl Config {
             .as_ref()
             .map(AbsolutePathBuf::to_path_buf)
             .unwrap_or_else(|| codex_home.join("log").to_path_buf());
+        let continuation_events_path = cfg
+            .continuation_events_path
+            .as_ref()
+            .map(AbsolutePathBuf::to_path_buf);
         let sqlite_home_env = resolve_sqlite_home_env(&resolved_cwd);
         requirements::push_sqlite_home_env_override_warning(
             configured_sqlite_home.as_ref(),
@@ -5011,6 +5019,7 @@ impl Config {
             codex_home,
             sqlite,
             log_dir,
+            continuation_events_path,
             config_layer_stack,
             application_network_policy: Default::default(),
             application_auth_route_config: None,

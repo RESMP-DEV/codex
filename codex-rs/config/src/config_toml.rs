@@ -400,6 +400,13 @@ pub struct ConfigToml {
     /// A managed `sqlite_home` requirement keeps SQLite logs in that required directory.
     pub log_dir: Option<AbsolutePathBuf>,
 
+    /// File that core appends one JSON line to whenever it continues a turn
+    /// on an unfinished plan (`guard: "turn-continuation"`). Unset, nothing is
+    /// written: core does not create a telemetry file on behalf of a tool that
+    /// may not be installed. The path is whatever audit tooling on the machine
+    /// reads.
+    pub continuation_events_path: Option<AbsolutePathBuf>,
+
     /// Optional URI-based file opener. If set, citations to files in the model
     /// output will be hyperlinked using the specified URI scheme.
     pub file_opener: Option<UriBasedFileOpener>,

@@ -1137,6 +1137,7 @@ fn is_world_state_developer_kind(kind: &ContentItemKind) -> bool {
             | "skills.catalog"
             | "memories.instructions"
             | "plan.context"
+            | "intent.operator_anchor"
     ) || kind.0.ends_with(".instructions")
 }
 

@@ -282,6 +282,7 @@ use submission::SubmissionOp;
 mod cloud_plugins;
 mod input_origin;
 mod input_queue;
+mod intent_context;
 mod mcp;
 mod mcp_prewarm;
 mod mcp_refresh;
@@ -5455,6 +5456,44 @@ impl Session {
             Some(history) => history.lock().await.observation_clock.floor_ms(),
             None => None,
         };
+        let preserves_history = !matches!(
+            &installation,
+            CompactedHistoryInstallation::AudioBudget { .. }
+        );
+        // The intent file and the plan are read before the session lock: a
+        // slow or hung codex_home must not stall every other task that needs
+        // the lock, as the per-turn path already avoids.
+        let intent_inputs = if preserves_history {
+            // A brief lock for the path only; the reads run after it is released.
+            let codex_home = self
+                .state
+                .lock()
+                .await
+                .session_configuration
+                .codex_home()
+                .clone();
+            let (stored, may_save) =
+                intent_context::stored_asks(codex_home.as_path(), self.thread_id).into_parts();
+            // Same plan the per-turn path reads, so an ask whose step
+            // completed does not come back in the block written below.
+            let stored_plan =
+                match crate::plan_store::load_plan(codex_home.as_path(), self.thread_id) {
+                    Ok(plan) => plan,
+                    Err(err) => {
+                        tracing::warn!(
+                            thread_id = %self.thread_id,
+                            error = %err,
+                            "failed to load the stored plan document at compaction"
+                        );
+                        None
+                    }
+                };
+            Some((codex_home, stored, may_save, stored_plan))
+        } else {
+            None
+        };
+        // The merged asks, saved once the state lock is released.
+        let mut intent_to_save: Option<Vec<crate::intent_store::IntentAsk>> = None;
         let (compacted_item, world_state_baseline, started_item) = {
             let mut state = self.state.lock().await;
             let complete_replacement =
@@ -5549,6 +5588,38 @@ impl Session {
                         .cloned(),
                 );
             }
+            // The intent file keeps asks a summary compaction is about to drop.
+            // The asks are merged from the pre-compaction history here, under
+            // the lock, and saved after it is released.
+            if let Some((_, stored, may_save, stored_plan)) = &intent_inputs {
+                let asks = crate::context::extract_operator_asks(
+                    state.history.annotated_items(),
+                    stored_plan.as_ref(),
+                    stored,
+                );
+                // A block an earlier pass retained was rendered before the
+                // asks recorded during this turn: the refreshed anchor takes
+                // its place, so the context holds exactly one.
+                items.retain(|envelope| !crate::context::is_intent_anchor_item(envelope));
+                // An ask recorded during the compacting turn is in this merge
+                // and not in the file; the compaction is about to drop the
+                // message that held it, so nothing else could recover it.
+                if *may_save && asks != *stored {
+                    intent_to_save = Some(asks.clone());
+                }
+                let anchor =
+                    crate::context::OperatorIntentAnchor::new(self.thread_id.to_string(), asks);
+                if anchor.has_open_asks() {
+                    let mut envelope = ResponseItemEnvelope::new(
+                        crate::context::ContextualUserFragment::into(anchor),
+                    );
+                    envelope
+                        .metadata
+                        .get_or_insert_default()
+                        .retain_across_windows = Some(true);
+                    items.push(envelope);
+                }
+            }
             state.history.checkpoint_sampling(&mut items);
             let replacement_history = items.clone();
             state
@@ -5585,6 +5656,20 @@ impl Session {
             };
             (compacted_item, world_state_baseline, started_item)
         };
+
+        // Before the compaction is persisted: once it is, the message that held
+        // a mid-turn ask is gone from every durable record but this file.
+        if let Some((codex_home, _, _, _)) = &intent_inputs
+            && let Some(asks) = &intent_to_save
+            && let Err(err) =
+                crate::intent_store::save_intent(codex_home.as_path(), self.thread_id, asks)
+        {
+            tracing::warn!(
+                thread_id = %self.thread_id,
+                error = %err,
+                "failed to save the intent document at compaction"
+            );
+        }
 
         // Use the replacement captured under the state lock, including goal edits retained
         // by the installer. A later edit or token recomputation cannot change this checkpoint.
@@ -6978,6 +7063,10 @@ mod elicitation_holders_tests;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "intent_context_tests.rs"]
+mod intent_context_tests;
 
 #[cfg(test)]
 #[path = "plan_context_tests.rs"]

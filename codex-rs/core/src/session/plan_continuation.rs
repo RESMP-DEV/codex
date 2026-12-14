@@ -63,9 +63,30 @@ fn append_telemetry(path: &Path, reminders: usize, unfinished: usize, turn_id: &
     let _ = std::fs::File::write(&mut handle, line.as_bytes());
 }
 
-/// Record a continuation in the sink the guards also write to.
-fn record_continuation(reminders: usize, unfinished: usize, turn_id: &str) {
-    let path = std::env::var_os("PERMIT_EVENTS")
+/// Append one decline decision, so the data says why a turn was left alone.
+///
+/// Recorded only when the thread actually had unfinished steps: a turn with a
+/// finished plan or no plan at all is not a decline worth a line.
+fn append_decline(path: &Path, reason: &str, unfinished: usize, turn_id: &str) {
+    if unfinished == 0 {
+        return;
+    }
+    let at = chrono::Utc::now().to_rfc3339();
+    let line = format!(
+        "{{\"at\":\"{at}\",\"guard\":\"turn-continuation\",\"outcome\":\"decline\",\"action\":\"{reason}\",\"detail\":\"unfinished={unfinished} turn={turn_id}\"}}\n"
+    );
+    let Ok(mut handle) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    let _ = std::fs::File::write(&mut handle, line.as_bytes());
+}
+
+fn telemetry_path() -> PathBuf {
+    std::env::var_os("PERMIT_EVENTS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             let mut path = match std::env::var_os("HOME") {
@@ -74,8 +95,12 @@ fn record_continuation(reminders: usize, unfinished: usize, turn_id: &str) {
             };
             path.push(".local/state/permctl/events.jsonl");
             path
-        });
-    append_telemetry(&path, reminders, unfinished, turn_id);
+        })
+}
+
+/// Record a continuation in the sink the guards also write to.
+fn record_continuation(reminders: usize, unfinished: usize, turn_id: &str) {
+    append_telemetry(&telemetry_path(), reminders, unfinished, turn_id);
 }
 
 pub(super) async fn continuation_item(
@@ -84,16 +109,6 @@ pub(super) async fn continuation_item(
     state: &mut PlanContinuation,
     last_message: Option<&str>,
 ) -> Option<ResponseItem> {
-    if !turn_context.config.update_plan_enabled
-        || !turn_context
-            .config
-            .features
-            .enabled(codex_features::Feature::RetainedOperatorContext)
-        || !super::retained_context_applies(&turn_context.session_source)
-        || sess.work_budget().is_exhausted()
-    {
-        return None;
-    }
     let plan = match crate::plan_store::load_plan(&turn_context.config.codex_home, sess.thread_id())
     {
         Ok(plan) => plan,
@@ -111,9 +126,36 @@ pub(super) async fn continuation_item(
         state.due(None, last_message, 0);
         return None;
     }
+    let unfinished = plan.as_ref().map_or(0, unfinished_count);
+    let sink = telemetry_path();
+    // The plan is loaded first so a decline is recorded only when the thread
+    // really had unfinished steps: that is the case the data must explain.
+    if !turn_context.config.update_plan_enabled {
+        append_decline(&sink, "update_plan_disabled", unfinished, &turn_context.sub_id);
+        return None;
+    }
+    if !turn_context
+        .config
+        .features
+        .enabled(codex_features::Feature::RetainedOperatorContext)
+    {
+        append_decline(&sink, "retained_context_disabled", unfinished, &turn_context.sub_id);
+        return None;
+    }
+    if !super::retained_context_applies(&turn_context.session_source) {
+        append_decline(&sink, "session_source_excluded", unfinished, &turn_context.sub_id);
+        return None;
+    }
+    if sess.work_budget().is_exhausted() {
+        append_decline(&sink, "work_budget_exhausted", unfinished, &turn_context.sub_id);
+        return None;
+    }
     let tool_calls = sess.external_tool_call_count().await;
-    let body = state.due(plan.as_ref(), last_message, tool_calls)?;
-    record_continuation(state.reminders(), plan.as_ref().map_or(0, unfinished_count), &turn_context.sub_id);
+    let Some(body) = state.due(plan.as_ref(), last_message, tool_calls) else {
+        append_decline(&sink, "not_due", unfinished, &turn_context.sub_id);
+        return None;
+    };
+    record_continuation(state.reminders(), unfinished, &turn_context.sub_id);
     let fragment = crate::context::InternalModelContextFragment::new(
         crate::context::InternalContextSource::from_static(SOURCE),
         body,
@@ -350,6 +392,19 @@ mod tests {
         assert!(lines[0].contains("\"guard\":\"turn-continuation\""));
         assert!(lines[0].contains("reminders=1 unfinished=2 turn=turn-1"));
         assert!(lines[1].contains("reminders=2"));
+    }
+
+    #[test]
+    fn a_decline_is_recorded_only_when_steps_were_unfinished() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        append_decline(&path, "update_plan_disabled", 3, "turn-1");
+        append_decline(&path, "not_due", 0, "turn-1");
+        let text = std::fs::read_to_string(&path).expect("read events");
+        assert_eq!(text.lines().count(), 1, "a finished plan writes no decline");
+        assert!(text.contains("\"outcome\":\"decline\""));
+        assert!(text.contains("update_plan_disabled"));
+        assert!(text.contains("unfinished=3"));
     }
 
     #[test]

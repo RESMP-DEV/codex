@@ -8,10 +8,18 @@ use serde::Deserialize;
 use serde::Serialize;
 
 /// Maximum total byte size of ask text in one thread's intent document.
-pub const MAX_INTENT_ANCHOR_BYTES: usize = 2_048;
+///
+/// Basis: the anchor restates the operator's own messages, and a summary
+/// compaction already guarantees those messages
+/// [`crate::compact::COMPACT_USER_MESSAGE_MAX_TOKENS`] tokens. The anchor gets
+/// the same budget, at four bytes per token. The earlier 2,048-byte cap had no
+/// recorded basis and evicted the ask that defined the work: in thread
+/// 01a274ce the whole operator text of 30 messages was about 18.7 KB, while the
+/// anchor kept the root plus the newest three, 240 bytes each.
+pub const MAX_INTENT_ANCHOR_BYTES: usize = crate::compact::COMPACT_USER_MESSAGE_MAX_TOKENS * 4;
 
 /// One operator ask, normalized and bounded to the anchor's byte cap. The
-/// block renders a head and tail window of a long one.
+/// block renders it verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntentAsk {
     pub text: String,

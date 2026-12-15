@@ -4384,7 +4384,75 @@ fn removing_an_item_realigns_the_usage_boundary() {
     assert_eq!(history.raw_items().len(), 2);
     // Both user messages were inside the reported prefix and still are.
     assert_eq!(history.last_server_reported_usage_item_count, 2);
-    assert!(history.world_state_baseline().is_none());
+}
+
+#[test]
+fn removing_retained_context_blocks_preserves_world_state_baseline() {
+    use codex_extension_api::PreviousWorldStateSection;
+    use codex_extension_api::RenderedWorldStateFragment;
+    use codex_extension_api::WorldStateSectionContribution;
+
+    let make_world_state = |value: &'static str| {
+        let mut state = WorldState::default();
+        state.add_extension_section(WorldStateSectionContribution::new("test", move |previous| {
+            let snapshot = serde_json::json!(value);
+            if matches!(previous, PreviousWorldStateSection::Known(previous) if previous == &snapshot) {
+                return (None, None);
+            }
+            (Some(snapshot), Some(RenderedWorldStateFragment::new(
+                "developer", ("<test>", "</test>"), input_text(value.to_string()),
+            )))
+        }));
+        state
+    };
+
+    let plan: ResponseItem =
+        crate::context::ContextualUserFragment::into(crate::context::PlanContext::new(
+            "thread",
+            &crate::plan_store::PlanDocument {
+                explanation: None,
+                updated_at: "2026-12-14T00:00:00Z".to_string(),
+                steps: Vec::new(),
+            },
+            true,
+        ));
+    let anchor: ResponseItem =
+        crate::context::ContextualUserFragment::into(crate::context::OperatorIntentAnchor::new(
+            "thread",
+            vec![crate::intent_store::IntentAsk {
+                text: "Keep the baseline intact.".to_string(),
+            }],
+        ));
+    let mut history = create_history_with_items(vec![plan, anchor, user_msg("a")]);
+    let state = make_world_state("stable");
+    let (_, first) = history.update_world_state(&state);
+    assert!(first.expect("initial snapshot").full);
+    assert!(history.world_state_baseline().is_some());
+
+    assert_eq!(
+        history.remove_content_kind(crate::context::PlanContext::KIND),
+        1
+    );
+    assert_eq!(
+        history.remove_content_kind(crate::context::OperatorIntentAnchor::KIND),
+        1
+    );
+    assert!(
+        history.world_state_baseline().is_some(),
+        "removing non-world-state retained blocks must not clear world_state_baseline"
+    );
+    // Re-rendering the unchanged world state produces no fragments and no full
+    // snapshot re-emission.
+    let (_snapshot, fragments, rollout_item) = history.render_step_world_state(&state);
+    assert!(
+        fragments.is_empty(),
+        "unexpected fragments: {}",
+        fragments.len()
+    );
+    assert!(
+        rollout_item.is_none(),
+        "unexpected rollout item: {rollout_item:?}"
+    );
 }
 
 #[test]

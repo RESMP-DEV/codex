@@ -1157,11 +1157,24 @@ impl ContextManager {
             model_output.map(|count| count.saturating_sub(removed_before_model_output));
         let removed = before - items.len();
         if removed > 0 {
-            // Same bookkeeping as every other removal path for the rest: a
-            // diff against a baseline that still holds the removed content
-            // would be wrong, and the review projection recorded items that
-            // are gone.
-            self.world_state_baseline = None;
+            // Singular retained-context blocks (`plan.context`,
+            // `intent.operator_anchor`, `work.open_view`) are replaced every
+            // turn and are not tracked in `WorldStateSnapshot`. Clearing
+            // `world_state_baseline` when removing them forced the next step's
+            // `render_step_world_state` to treat every section (including the
+            // ~67 KB `AGENTS.md` block) as `Unknown` and re-emit a full
+            // `WorldStateItem::full` plus a duplicate `AGENTS.md` user message
+            // on every turn and every `update_plan` call (observed 18 times in
+            // session 01a274ce).
+            let affects_world_state = !matches!(
+                kind,
+                crate::context::PlanContext::KIND
+                    | crate::context::OperatorIntentAnchor::KIND
+                    | crate::context::OpenWorkView::KIND
+            );
+            if affects_world_state {
+                self.world_state_baseline = None;
+            }
             if let Some(review_history) = &mut self.review_history {
                 review_history.invalidate_projection();
             }

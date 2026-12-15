@@ -1357,7 +1357,12 @@ pub(crate) async fn run_turn(
                 // plan still has work and the server said when to try again, so
                 // keep the turn open and sample once more instead of ending it.
                 // Bounded by super::plan_continuation.
-                if let Some(wait) = super::plan_continuation::error_retry(
+                // A provider rate limit is not the model stopping. The stored
+                // plan still has work and the server said when to try again, so
+                // keep the turn open and sample once more instead of ending it.
+                // Bounded by super::plan_continuation, which returns the reason
+                // when it declines, so this arm records the end exactly once.
+                match super::plan_continuation::error_retry(
                     &sess,
                     &turn_context,
                     &mut plan_continuation,
@@ -1365,28 +1370,46 @@ pub(crate) async fn run_turn(
                 )
                 .await
                 {
-                    tracing::info!(
-                        turn_id = %turn_context.sub_id,
-                        ?wait,
-                        retries = plan_continuation.error_retries(),
-                        "continuing the turn after a provider error"
-                    );
-                    // The wait is visible to the operator, not only to the log.
-                    sess.send_event(
-                        &turn_context,
-                        EventMsg::Warning(WarningEvent {
-                            message: format!(
-                                "The provider rate-limited this turn; waiting {}s before continuing the unfinished plan.",
-                                wait.as_secs()
-                            ),
-                        }),
-                    )
-                    .await;
-                    tokio::select! {
-                        _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
-                        _ = tokio::time::sleep(wait) => {}
+                    super::plan_continuation::ErrorRetryOutcome::Wait(wait) => {
+                        tracing::info!(
+                            turn_id = %turn_context.sub_id,
+                            ?wait,
+                            retries = plan_continuation.error_retries(),
+                            "continuing the turn after a provider error"
+                        );
+                        // The wait is visible to the operator, not only to the log.
+                        let state = match e.details() {
+                            CodexErrorDetails::ServerOverloaded => "is overloaded",
+                            _ => "rate-limited",
+                        };
+                        sess.send_event(
+                            &turn_context,
+                            EventMsg::Warning(WarningEvent {
+                                message: format!(
+                                    "The provider {state} this turn; waiting {wait:?} before continuing the unfinished plan."
+                                ),
+                            }),
+                        )
+                        .await;
+                        tokio::select! {
+                            _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                        // A steer queued during the wait belongs to the retried request.
+                        can_drain_pending_input = true;
+                        continue;
                     }
-                    continue;
+                    super::plan_continuation::ErrorRetryOutcome::Declined(reason) => {
+                        super::plan_continuation::record_end(&sess, &turn_context, reason).await;
+                    }
+                    super::plan_continuation::ErrorRetryOutcome::NotApplicable => {
+                        super::plan_continuation::record_end(
+                            &sess,
+                            &turn_context,
+                            super::plan_continuation::end_reason(&e),
+                        )
+                        .await;
+                    }
                 }
                 let error = e.to_codex_protocol_error();
                 super::plan_continuation::record_end(

@@ -133,21 +133,6 @@ async fn record_decision(
             .await;
 }
 
-/// How many steps of the thread's stored plan are not completed.
-///
-/// Zero when there is no plan or it cannot be read: a decline is only worth a
-/// record when the plan really has unfinished steps.
-async fn unfinished_steps(sess: &Session, turn_context: &TurnContext) -> usize {
-    let codex_home = turn_context.config.codex_home.clone();
-    let thread_id = sess.thread_id();
-    match tokio::task::spawn_blocking(move || crate::plan_store::load_plan(&codex_home, thread_id))
-        .await
-    {
-        Ok(Ok(Some(plan))) => unfinished_count(&plan),
-        _ => 0,
-    }
-}
-
 /// Why the continuation gate does not apply to this turn at all, when it does
 /// not. Shared by the gate and the provider-error retry, so the two can never
 /// disagree about which turns are left alone.
@@ -165,14 +150,53 @@ pub(super) fn precondition(turn_context: &TurnContext, sess: &Session) -> Option
     } else if !super::retained_context_applies(&turn_context.session_source) {
         Some("session_source")
     } else if sess.work_budget().is_exhausted() {
-        Some("budget")
+        Some("work_budget")
     } else {
         None
     }
 }
 
+/// How many steps of the thread's stored plan are not completed.
+///
+/// `None` when the plan cannot be read: that is not a finished plan, and no
+/// caller may treat it as one. A plan that does not exist is `Some(0)`.
+async fn unfinished_steps(sess: &Session, turn_context: &TurnContext) -> Option<usize> {
+    let codex_home = turn_context.config.codex_home.clone();
+    let thread_id = sess.thread_id();
+    match tokio::task::spawn_blocking(move || crate::plan_store::load_plan(&codex_home, thread_id))
+        .await
+    {
+        Ok(Ok(plan)) => Some(plan.as_ref().map_or(0, unfinished_count)),
+        Ok(Err(err)) => {
+            tracing::warn!(
+                thread_id = %turn_context.sub_id,
+                error = %err,
+                "failed to load the stored plan document while recording why the turn ended"
+            );
+            None
+        }
+        Err(err) => {
+            tracing::warn!(
+                thread_id = %turn_context.sub_id,
+                error = %err,
+                "failed to run the stored plan read while recording why the turn ended"
+            );
+            None
+        }
+    }
+}
+
+/// Whether the operator's newest words end the work. Read by the gate and by
+/// the provider-error retry, so the two agree by construction.
+async fn operator_stopped(sess: &Session) -> bool {
+    sess.newest_user_message()
+        .await
+        .is_some_and(|text| is_explicit_stop(&text))
+}
+
 /// Record why a turn was left to end while its plan had unfinished steps.
-/// Nothing is read or written when no sink is configured.
+/// Nothing is read or written when no sink is configured, and nothing is
+/// written when the plan could not be read.
 async fn record_decline(sess: &Session, turn_context: &TurnContext, reason: &'static str) {
     if turn_context.config.continuation_events_path.is_none() {
         return;
@@ -186,7 +210,14 @@ pub(super) async fn record_end(sess: &Session, turn_context: &TurnContext, reaso
     record_decline(sess, turn_context, reason).await;
 }
 
-async fn record_decline_with(turn_context: &TurnContext, reason: &'static str, unfinished: usize) {
+async fn record_decline_with(
+    turn_context: &TurnContext,
+    reason: &'static str,
+    unfinished: Option<usize>,
+) {
+    let Some(unfinished) = unfinished else {
+        return;
+    };
     if unfinished == 0 || turn_context.config.continuation_events_path.is_none() {
         return;
     }
@@ -237,22 +268,30 @@ pub(super) enum RetryDecision {
 
 /// The retry decision as a function of its inputs, so it is testable without a
 /// session.
+///
+/// An unreadable plan is declined, not treated as finished. A missing or
+/// already-expired server hint is declined rather than sampled again at once:
+/// the stream retry loop has already waited out that deadline, and a zero wait
+/// would hit a throttling provider back to back.
 pub(super) fn decide_error_retry(
     precondition: Option<&'static str>,
-    unfinished: usize,
+    unfinished: Option<usize>,
     retries: usize,
     server_wait: Option<Duration>,
 ) -> RetryDecision {
     if let Some(reason) = precondition {
         return RetryDecision::Decline(reason);
     }
+    let Some(unfinished) = unfinished else {
+        return RetryDecision::Decline("plan_unreadable");
+    };
     if unfinished == 0 {
         return RetryDecision::Decline("plan_finished");
     }
     if retries >= error_retry_limit(unfinished) {
         return RetryDecision::Decline("error_budget");
     }
-    let Some(wait) = server_wait else {
+    let Some(wait) = server_wait.filter(|wait| !wait.is_zero()) else {
         return RetryDecision::Decline("no_retry_hint");
     };
     if wait > max_error_wait() {
@@ -261,35 +300,43 @@ pub(super) fn decide_error_retry(
     RetryDecision::Wait(wait)
 }
 
-/// How long to wait before sampling again after a provider error, or `None`
-/// when the turn should end.
+/// What the retry decided for a turn that hit a provider error.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ErrorRetryOutcome {
+    /// The error is not one the turn waits out; the caller records its own end.
+    NotApplicable,
+    /// Sample again after this wait. The decision is already recorded.
+    Wait(Duration),
+    /// End the turn; the caller records this reason exactly once.
+    Declined(&'static str),
+}
+
+/// How long to wait before sampling again after a provider error.
 ///
 /// A rate limit is not the model stopping: the plan still has work and the
 /// error carries the server's own deadline. The wait is that deadline, read
 /// from the error itself so no earlier advice can be reused, capped by
 /// [`max_error_wait`], and the count is bounded by [`error_retry_limit`]. The
 /// gate's preconditions and an operator's stop apply here exactly as they do
-/// to a normal end.
+/// to a normal end. A decline is returned, not recorded, so the caller writes
+/// one line for the end.
 pub(super) async fn error_retry(
     sess: &Session,
     turn_context: &TurnContext,
     state: &mut PlanContinuation,
     err: &CodexErr,
-) -> Option<Duration> {
+) -> ErrorRetryOutcome {
     if !matches!(
         err.details(),
         CodexErrorDetails::RetryLimit(_) | CodexErrorDetails::ServerOverloaded
     ) {
-        return None;
+        return ErrorRetryOutcome::NotApplicable;
     }
     let blocked_by = precondition(turn_context, sess);
     let unfinished = unfinished_steps(sess, turn_context).await;
-    let decision = if blocked_by.is_none()
-        && sess
-            .newest_user_message()
-            .await
-            .is_some_and(|text| is_explicit_stop(&text))
-    {
+    let stopped =
+        blocked_by.is_none() && unfinished.unwrap_or(0) > 0 && operator_stopped(sess).await;
+    let decision = if stopped {
         RetryDecision::Decline("operator_stop")
     } else {
         decide_error_retry(
@@ -310,17 +357,15 @@ pub(super) async fn error_retry(
                     "wait_ms={} attempts={} unfinished={unfinished} turn={}",
                     u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
                     state.error_retries,
-                    turn_context.sub_id
+                    turn_context.sub_id,
+                    unfinished = unfinished.unwrap_or(0),
                 ),
                 turn_context.cwd.display().to_string(),
             )
             .await;
-            Some(wait)
+            ErrorRetryOutcome::Wait(wait)
         }
-        RetryDecision::Decline(reason) => {
-            record_decline_with(turn_context, reason, unfinished).await;
-            None
-        }
+        RetryDecision::Decline(reason) => ErrorRetryOutcome::Declined(reason),
     }
 }
 
@@ -346,11 +391,7 @@ pub(super) async fn continuation_item(
     }
     // An operator who says stop means it. The newest user message is read
     // before the plan file: nothing below may override it.
-    if sess
-        .newest_user_message()
-        .await
-        .is_some_and(|text| is_explicit_stop(&text))
-    {
+    if operator_stopped(sess).await {
         tracing::info!(
             turn_id = %turn_context.sub_id,
             "the operator stopped the turn; not continuing it on the plan"
@@ -392,7 +433,7 @@ pub(super) async fn continuation_item(
         return None;
     }
     let tool_calls = sess.external_tool_call_count().await;
-    let unfinished = plan.as_ref().map_or(0, unfinished_count);
+    let unfinished = Some(plan.as_ref().map_or(0, unfinished_count));
     let body = match state.due(plan.as_ref(), last_message, tool_calls) {
         Some(body) => body,
         None => {
@@ -407,7 +448,7 @@ pub(super) async fn continuation_item(
     record_continuation(
         turn_context.config.continuation_events_path.clone(),
         state.reminders(),
-        unfinished,
+        unfinished.unwrap_or(0),
         &turn_context.sub_id,
         turn_context.cwd.display().to_string(),
     )
@@ -598,7 +639,7 @@ impl PlanContinuation {
             }
         }
         if self.reminders >= self.limit {
-            self.last_decline = Some("budget");
+            self.last_decline = Some("reminder_budget");
             return None;
         }
 
@@ -1114,7 +1155,7 @@ mod tests {
             continuation.due(Some(&pending), Some("Working on 9."), 9),
             None
         );
-        assert_eq!(continuation.last_decline(), Some("budget"));
+        assert_eq!(continuation.last_decline(), Some("reminder_budget"));
     }
 
     #[test]
@@ -1177,15 +1218,10 @@ mod tests {
 
     #[test]
     fn a_provider_error_is_waited_out_only_when_nothing_declines_it() {
-        let wait = Duration::from_secs(30);
+        let wait = Duration::from_millis(1500);
         assert_eq!(
-            decide_error_retry(None, 3, 0, Some(wait)),
+            decide_error_retry(None, Some(3), 0, Some(wait)),
             RetryDecision::Wait(wait)
-        );
-        // An expired hint is a zero wait, which is still the server's answer.
-        assert_eq!(
-            decide_error_retry(None, 3, 0, Some(Duration::ZERO)),
-            RetryDecision::Wait(Duration::ZERO)
         );
     }
 
@@ -1193,23 +1229,32 @@ mod tests {
     fn a_provider_error_names_why_it_was_not_waited_out() {
         let wait = Duration::from_secs(30);
         assert_eq!(
-            decide_error_retry(Some("plan_mode"), 3, 0, Some(wait)),
+            decide_error_retry(Some("plan_mode"), Some(3), 0, Some(wait)),
             RetryDecision::Decline("plan_mode")
         );
         assert_eq!(
-            decide_error_retry(Some("session_source"), 3, 0, Some(wait)),
-            RetryDecision::Decline("session_source")
+            decide_error_retry(Some("work_budget"), Some(3), 0, Some(wait)),
+            RetryDecision::Decline("work_budget")
         );
         assert_eq!(
-            decide_error_retry(None, 0, 0, Some(wait)),
+            decide_error_retry(None, None, 0, Some(wait)),
+            RetryDecision::Decline("plan_unreadable")
+        );
+        assert_eq!(
+            decide_error_retry(None, Some(0), 0, Some(wait)),
             RetryDecision::Decline("plan_finished")
         );
         assert_eq!(
-            decide_error_retry(None, 1, error_retry_limit(1), Some(wait)),
+            decide_error_retry(None, Some(1), error_retry_limit(1), Some(wait)),
             RetryDecision::Decline("error_budget")
         );
         assert_eq!(
-            decide_error_retry(None, 3, 0, None),
+            decide_error_retry(None, Some(3), 0, None),
+            RetryDecision::Decline("no_retry_hint")
+        );
+        // An expired hint would mean an immediate re-sample of a throttling provider.
+        assert_eq!(
+            decide_error_retry(None, Some(3), 0, Some(Duration::ZERO)),
             RetryDecision::Decline("no_retry_hint")
         );
     }
@@ -1217,11 +1262,16 @@ mod tests {
     #[test]
     fn a_server_deadline_past_the_harness_maximum_ends_the_turn() {
         assert_eq!(
-            decide_error_retry(None, 3, 0, Some(max_error_wait())),
+            decide_error_retry(None, Some(3), 0, Some(max_error_wait())),
             RetryDecision::Wait(max_error_wait())
         );
         assert_eq!(
-            decide_error_retry(None, 3, 0, Some(max_error_wait() + Duration::from_secs(1))),
+            decide_error_retry(
+                None,
+                Some(3),
+                0,
+                Some(max_error_wait() + Duration::from_secs(1))
+            ),
             RetryDecision::Decline("retry_too_far")
         );
         // So the longest a turn can ever be held is the count bound times the wait bound.

@@ -24,6 +24,7 @@ use codex_protocol::plan_tool::StepStatus;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 /// Ceiling on reminders in one turn. The limit starts at twice the unfinished
@@ -821,9 +822,13 @@ fn is_operator_question(text: &str) -> bool {
 /// decision, input, or approval. "Fix blocked requests" names ordinary
 /// engineering work and does not match: the wording must pair a blocker
 /// phrase with the operator side of the decision, and the operator side must
-/// sit inside the clause the blocker phrase governs. "Blocked on upstream
-/// fix, assign to me" is a blocker clause without an operator decision in
-/// it, so it does not match.
+/// sit inside the clause the blocker phrase governs as an explicit decision
+/// wording: an operator, human, or user (or "you"/"your") paired with a
+/// decision noun, or named as the source of the block ("from operator",
+/// "by the user"). "Blocked on upstream fix, assign to me" is a blocker
+/// clause without an operator decision in it, so it does not match, and
+/// neither does "Blocked on the human verification bug": there the human is
+/// the name of the work, not the side making a decision.
 fn declares_operator_blocker(text: &str) -> bool {
     let lowered = squeeze(text).to_ascii_lowercase();
     let mut rest = lowered.as_str();
@@ -859,30 +864,64 @@ fn declares_operator_blocker(text: &str) -> bool {
         .split(|c: char| matches!(c, ',' | ';' | '.' | ':'))
         .next()
         .unwrap_or("");
-    [
-        "operator",
-        "human",
-        "approval",
-        "clarification",
-        "confirmation",
-        "user decision",
-        "user input",
-        "user approval",
-        "user confirmation",
-        "user clarification",
-        "user response",
-        "user choice",
-        "your decision",
-        "your input",
-        "your approval",
-        "your confirmation",
-        "your clarification",
-        "your response",
-        "your choice",
-        "you to",
-    ]
-    .iter()
-    .any(|phrase| clause.contains(phrase))
+    OPERATOR_DECISION_PHRASES
+        .iter()
+        .any(|phrase| contains_bounded(clause, phrase))
+}
+
+/// The sides that make a decision on the operator's behalf.
+const DECISION_ACTORS: [&str; 3] = ["operator", "human", "user"];
+
+/// What those sides are asked to give.
+const DECISION_NOUNS: [&str; 7] = [
+    "decision",
+    "input",
+    "approval",
+    "clarification",
+    "confirmation",
+    "response",
+    "choice",
+];
+
+/// Every explicit wording that names an operator decision, each matched as
+/// a whole phrase: an actor paired with a decision noun ("operator
+/// approval"), the same nouns addressed to the reader ("your input"), the
+/// actor named as the source of the block ("from the user", "by operator"),
+/// and "you to" ("blocked until you to choose").
+static OPERATOR_DECISION_PHRASES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let mut phrases = Vec::new();
+    for actor in DECISION_ACTORS {
+        for noun in DECISION_NOUNS {
+            phrases.push(format!("{actor} {noun}"));
+        }
+        for preposition in ["from", "by"] {
+            phrases.push(format!("{preposition} {actor}"));
+            phrases.push(format!("{preposition} the {actor}"));
+        }
+    }
+    for noun in DECISION_NOUNS {
+        phrases.push(format!("your {noun}"));
+    }
+    phrases.push("you to".to_string());
+    phrases
+});
+
+/// Whether `text` contains `phrase` with both ends bounded by the start or
+/// end of the text or a non-ASCII-alphanumeric character (the same boundary
+/// rule the question openings use), so a phrase never matches inside a
+/// longer word.
+fn contains_bounded(text: &str, phrase: &str) -> bool {
+    text.match_indices(phrase).any(|(index, _)| {
+        let before_bounded = text[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_bounded = text[index + phrase.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        before_bounded && after_bounded
+    })
 }
 
 #[derive(Debug, Default)]
@@ -1073,8 +1112,12 @@ fn plan_advanced(previous: &[(StepStatus, String)], plan: &PlanDocument) -> bool
         let now_completed =
             status_count(&now, text, |status| matches!(status, StepStatus::Completed));
         // A step that was unfinished and now carries the same text as
-        // completed is done.
-        if now_completed > prev_completed && (prev_pending + prev_in_progress) > 0 {
+        // completed is done. The unfinished count for the text must also
+        // drop: adding a Completed copy while the unfinished copy stays as
+        // it was leaves the work where it was.
+        if now_completed > prev_completed
+            && (now_pending + now_in_progress) < (prev_pending + prev_in_progress)
+        {
             return true;
         }
         // A step that was pending and now carries the same text as in
@@ -1987,6 +2030,83 @@ mod tests {
             None
         );
         assert_eq!(fresh.last_decline(), Some("blocked_on_operator"));
+    }
+
+    #[test]
+    fn engineering_blockers_naming_a_person_or_approval_are_not_operator_blockers() {
+        // The work is named by the noun; nobody is asked to decide anything.
+        for text in [
+            "Blocked on the human verification bug",
+            "Blocked on an operator precedence fix",
+            "Waiting on the approval-service outage",
+            "Awaiting clarification of the spec from the design doc",
+            "Blocked on confirmation email delivery",
+        ] {
+            assert!(
+                !declares_operator_blocker(text),
+                "{text} is engineering work, not an operator decision"
+            );
+        }
+        // Explicit decision wordings still count.
+        for text in [
+            "Blocked on operator approval",
+            "Waiting for human confirmation",
+            "Waiting for your input",
+            "Blocked on user decision",
+            "Awaiting your choice",
+            "[blocked] waiting for user approval",
+            "Blocked on an operator decision: which database to use",
+            "Awaiting sign-off by the human",
+            "Waiting on a response from the user",
+            "Blocked on you to choose a database",
+        ] {
+            assert!(
+                declares_operator_blocker(text),
+                "{text} names an operator decision"
+            );
+        }
+    }
+
+    #[test]
+    fn a_duplicate_completed_step_is_not_progress() {
+        let pending = [(StepStatus::Pending, "Run the checks".to_string())];
+        let in_progress = [(StepStatus::InProgress, "Run the checks".to_string())];
+        // A second, Completed copy is added while the unfinished copy stays.
+        let duplicated_pending = document(&[
+            ("Run the checks", StepStatus::Pending),
+            ("Run the checks", StepStatus::Completed),
+        ]);
+        let duplicated_in_progress = document(&[
+            ("Run the checks", StepStatus::InProgress),
+            ("Run the checks", StepStatus::Completed),
+        ]);
+        assert!(!plan_advanced(&pending, &duplicated_pending));
+        assert!(!plan_advanced(&in_progress, &duplicated_in_progress));
+        // A Completed copy added beside two still-unfinished copies: the
+        // unfinished count did not drop and nothing started.
+        let tripled = document(&[
+            ("Run the checks", StepStatus::Pending),
+            ("Run the checks", StepStatus::InProgress),
+            ("Run the checks", StepStatus::Completed),
+        ]);
+        assert!(!plan_advanced(&pending, &tripled));
+
+        // The unfinished copy actually finishing still counts.
+        let done = document(&[("Run the checks", StepStatus::Completed)]);
+        assert!(plan_advanced(&pending, &done));
+        assert!(plan_advanced(&in_progress, &done));
+        // Two unfinished copies, one of which finishes: the count drops.
+        let twice = document(&[
+            ("Run the checks", StepStatus::Completed),
+            ("Run the checks", StepStatus::Completed),
+        ]);
+        assert!(plan_advanced(
+            &[
+                (StepStatus::Pending, "Run the checks".to_string()),
+                (StepStatus::InProgress, "Run the checks".to_string()),
+            ],
+            &twice
+        ));
     }
 
     #[test]

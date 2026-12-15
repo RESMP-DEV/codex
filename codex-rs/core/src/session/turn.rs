@@ -385,13 +385,10 @@ pub(crate) async fn run_turn(
                     PersistContext::Standard,
                 )
                 .await;
-                let err: CodexErr = err.into();
-                // An interrupt is an abort, not an early stop; it is not recorded.
-                if !crate::tasks::ends_turn_as_interrupted(&err) {
-                    super::plan_continuation::record_end(&sess, &turn_context, "turn_error:setup")
-                        .await;
-                }
-                return Err(err);
+                // This arm fails only by cancellation, which is an abort: an
+                // abort is not an early stop and is not recorded. The genuine
+                // setup-error record is on the step-context arm below.
+                return Err(err.into());
             }
         };
 

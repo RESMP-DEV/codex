@@ -4423,7 +4423,10 @@ fn removing_retained_context_blocks_preserves_world_state_baseline() {
                 text: "Keep the baseline intact.".to_string(),
             }],
         ));
-    let mut history = create_history_with_items(vec![plan, anchor, user_msg("a")]);
+    let open_work: ResponseItem = crate::context::ContextualUserFragment::into(
+        crate::context::OpenWorkView::new("thread", Vec::new(), Vec::new()),
+    );
+    let mut history = create_history_with_items(vec![plan, anchor, open_work, user_msg("a")]);
     let state = make_world_state("stable");
     let (_, first) = history.update_world_state(&state);
     assert!(first.expect("initial snapshot").full);
@@ -4435,6 +4438,10 @@ fn removing_retained_context_blocks_preserves_world_state_baseline() {
     );
     assert_eq!(
         history.remove_content_kind(crate::context::OperatorIntentAnchor::KIND),
+        1
+    );
+    assert_eq!(
+        history.remove_content_kind(crate::context::OpenWorkView::KIND),
         1
     );
     assert!(
@@ -4452,6 +4459,29 @@ fn removing_retained_context_blocks_preserves_world_state_baseline() {
     assert!(
         rollout_item.is_none(),
         "unexpected rollout item: {rollout_item:?}"
+    );
+
+    // A kind that is not one of the replaced-every-turn retained blocks does
+    // affect the world state, so removing it clears the baseline.
+    let other: ResponseItem = crate::context::ContextualUserFragment::into(
+        crate::context::InternalModelContextFragment::new(
+            crate::context::InternalContextSource::from_static("retained_test"),
+            "other content",
+        ),
+    );
+    let mut other_history = create_history_with_items(vec![other, user_msg("a")]);
+    let state = make_world_state("stable");
+    let (_, first) = other_history.update_world_state(&state);
+    assert!(first.expect("initial snapshot").full);
+    assert!(other_history.world_state_baseline().is_some());
+
+    assert_eq!(
+        other_history.remove_content_kind("retained_test.internal_context"),
+        1
+    );
+    assert!(
+        other_history.world_state_baseline().is_none(),
+        "removing a content kind that is not a retained block must clear world_state_baseline"
     );
 }
 

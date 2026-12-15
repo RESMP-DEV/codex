@@ -9,14 +9,28 @@ use serde::Serialize;
 
 /// Maximum total byte size of ask text in one thread's intent document.
 ///
-/// Basis: the anchor restates the operator's own messages, and a summary
-/// compaction already guarantees those messages
-/// [`crate::compact::COMPACT_USER_MESSAGE_MAX_TOKENS`] tokens. The anchor gets
-/// the same budget, at four bytes per token. The earlier 2,048-byte cap had no
-/// recorded basis and evicted the ask that defined the work: in thread
-/// 01a274ce the whole operator text of 30 messages was about 18.7 KB, while the
-/// anchor kept the root plus the newest three, 240 bytes each.
-pub const MAX_INTENT_ANCHOR_BYTES: usize = crate::compact::COMPACT_USER_MESSAGE_MAX_TOKENS * 4;
+/// The anchor is re-injected on every turn next to the uncompacted history, so
+/// its budget has to pay for a repeat of context that is already there. The
+/// earlier budget of 80 KB (`COMPACT_USER_MESSAGE_MAX_TOKENS * 4`) repeated
+/// far too much of the thread on every turn.
+///
+/// It also assumed four bytes per token, which underestimates CJK and other
+/// multi-byte text: those run at one to two bytes per token, so a
+/// byte-only cap lets far more real tokens through than it appears to.
+///
+/// 32 KB with [`MAX_INTENT_ANCHOR_TOKENS`] estimated tokens is a conservative
+/// repeat budget that still fits typical threads without pressuring
+/// compaction: the operator text of thread 01a274ce was about 18.7 KB and the
+/// 501-message test thread is about 19 KB, both comfortably inside it.
+pub const MAX_INTENT_ANCHOR_BYTES: usize = 32_000;
+
+/// Maximum estimated token size of the ask text in one thread's intent
+/// document.
+///
+/// The estimate counts ASCII bytes at four bytes per token and every
+/// non-ASCII character as one token, so CJK and other multi-byte text is
+/// never underestimated.
+pub const MAX_INTENT_ANCHOR_TOKENS: usize = 8_000;
 
 /// One operator ask, normalized and bounded to the anchor's byte cap. The
 /// block renders it verbatim.

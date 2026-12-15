@@ -276,7 +276,16 @@ mod tests {
             .await
             .expect("record baseline");
 
-        sess.update_token_usage_info(&turn, usage(1_320_792), /*includes_reasoning*/ false)
+        let spiked = TokenUsage {
+            input_tokens: 1_320_792,
+            cached_input_tokens: 1_000_000,
+            output_tokens: 300,
+            reasoning_output_tokens: 120,
+            total_tokens: 1_320_792,
+            ..Default::default()
+        }
+        .into();
+        sess.update_token_usage_info(&turn, spiked, /*includes_reasoning*/ false)
             .await
             .expect("record spiked usage");
 
@@ -294,7 +303,13 @@ mod tests {
             info.last_token_usage.total_tokens,
             status.active_context_tokens
         );
-        assert_eq!(info.last_usage_includes_reasoning, Some(true));
+        // Only the context count is replaced by the local estimate; the provider's
+        // per-field breakdown and the caller's includes_reasoning flag are kept.
+        assert_eq!(info.last_token_usage.input_tokens, 1_320_792);
+        assert_eq!(info.last_token_usage.cached_input_tokens, 1_000_000);
+        assert_eq!(info.last_token_usage.output_tokens, 300);
+        assert_eq!(info.last_token_usage.reasoning_output_tokens, 120);
+        assert_eq!(info.last_usage_includes_reasoning, Some(false));
     }
 
     #[tokio::test]

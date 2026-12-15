@@ -947,12 +947,8 @@ pub(crate) async fn run_turn(
                             &breakdown,
                             economics.as_ref(),
                             &turn_context.config.local_epoch_compaction,
-                            super::context_window::context_window_token_status(
-                                sess.as_ref(),
-                                turn_context.as_ref(),
-                            )
-                            .await
-                            .auto_compact_scope_limit,
+                            token_status.auto_compact_scope_limit,
+                            token_status.auto_compact_scope_tokens,
                         )
                     {
                         let local_world_state = Arc::new(
@@ -2252,13 +2248,14 @@ async fn run_pre_sampling_compact(
             history.annotated_items(),
             &turn_context.config.local_epoch_compaction,
         );
+        let token_status =
+            super::context_window::context_window_token_status(sess, turn_context.as_ref()).await;
         if let Some(decision) = crate::compact_local_epoch::evaluate_local_epoch_compaction(
             &breakdown,
             economics.as_ref(),
             &turn_context.config.local_epoch_compaction,
-            super::context_window::context_window_token_status(sess, turn_context.as_ref())
-                .await
-                .auto_compact_scope_limit,
+            token_status.auto_compact_scope_limit,
+            token_status.auto_compact_scope_tokens,
         ) {
             let step_context = sess
                 .capture_step_context(Arc::clone(turn_context), cancellation_token)

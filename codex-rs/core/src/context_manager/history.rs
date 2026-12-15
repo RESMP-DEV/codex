@@ -1412,24 +1412,23 @@ impl ContextManager {
 
     /// Bill `usage` while keeping the stored context count at `context_tokens`, for
     /// provider samples rejected as anomalous spikes. The estimate covers every item
-    /// currently in history, including retained reasoning.
+    /// currently in history, including retained reasoning. The reported per-field
+    /// breakdown (input/cached/output/reasoning) and `includes_reasoning` flag are
+    /// kept as reported; only the context count (`total_tokens`) is replaced.
     pub(crate) fn update_token_info_with_context_estimate(
         &mut self,
         usage: &TokenUsage,
         context_tokens: i64,
         model_context_window: Option<i64>,
+        includes_reasoning: bool,
     ) {
         let mut info = TokenUsageInfo::new_or_append(
             &self.token_info,
             usage,
-            /*includes_reasoning*/ true,
+            includes_reasoning,
             model_context_window,
         );
-        info.last_token_usage = TokenUsage {
-            total_tokens: context_tokens.max(0),
-            ..TokenUsage::default()
-        };
-        info.last_usage_includes_reasoning = Some(true);
+        info.last_token_usage.total_tokens = context_tokens.max(0);
         self.set_token_info_with_boundary(Some(info), self.items.len());
     }
 

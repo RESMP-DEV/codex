@@ -6772,6 +6772,7 @@ impl Session {
                                 token_usage,
                                 local_estimate,
                                 model_context_window,
+                                includes_reasoning,
                             );
                         } else {
                             state.update_token_info_from_usage(

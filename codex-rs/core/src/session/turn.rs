@@ -689,6 +689,7 @@ pub(crate) async fn run_turn(
                     &turn_context,
                     "operator_stop",
                     Some(unfinished),
+                    "",
                 )
                 .await;
                 break;
@@ -1425,12 +1426,17 @@ pub(crate) async fn run_turn(
                         can_drain_pending_input = true;
                         continue;
                     }
-                    super::plan_continuation::ErrorRetryOutcome::Declined(reason, unfinished) => {
+                    super::plan_continuation::ErrorRetryOutcome::Declined(
+                        reason,
+                        unfinished,
+                        error,
+                    ) => {
                         // The count is the one the decision read; no second read.
                         super::plan_continuation::record_decline_with(
                             &turn_context,
                             reason,
                             unfinished,
+                            error,
                         )
                         .await;
                     }

@@ -156,36 +156,49 @@ pub(super) fn precondition(turn_context: &TurnContext, sess: &Session) -> Option
     }
 }
 
-/// How many steps of the thread's stored plan are not completed.
-///
-/// `None` when the plan cannot be read: that is not a finished plan, and no
-/// caller may treat it as one. A plan that does not exist is `Some(0)`.
-async fn unfinished_steps(sess: &Session, turn_context: &TurnContext) -> Option<usize> {
+/// Read the thread's stored plan off the sampling thread: the document, or
+/// `None` when the thread has no plan. A read failure is logged and returned
+/// as `Err(())`; it is not "no plan", and no caller may treat it as one.
+async fn read_plan(
+    sess: &Session,
+    turn_context: &TurnContext,
+) -> Result<Option<crate::plan_store::PlanDocument>, ()> {
     let codex_home = turn_context.config.codex_home.clone();
     let thread_id = sess.thread_id();
     match tokio::task::spawn_blocking(move || crate::plan_store::load_plan(&codex_home, thread_id))
         .await
     {
-        Ok(Ok(plan)) => Some(plan.as_ref().map_or(0, unfinished_count)),
+        Ok(Ok(plan)) => Ok(plan),
         Ok(Err(err)) => {
             tracing::warn!(
                 thread_id = %sess.thread_id(),
                 turn_id = %turn_context.sub_id,
                 error = %err,
-                "failed to load the stored plan document while recording why the turn ended"
+                "failed to load the stored plan document"
             );
-            None
+            Err(())
         }
         Err(err) => {
             tracing::warn!(
                 thread_id = %sess.thread_id(),
                 turn_id = %turn_context.sub_id,
                 error = %err,
-                "failed to run the stored plan read while recording why the turn ended"
+                "failed to run the stored plan read"
             );
-            None
+            Err(())
         }
     }
+}
+
+/// How many steps of the thread's stored plan are not completed.
+///
+/// `None` when the plan cannot be read: that is not a finished plan, and no
+/// caller may treat it as one. A plan that does not exist is `Some(0)`.
+async fn unfinished_steps(sess: &Session, turn_context: &TurnContext) -> Option<usize> {
+    read_plan(sess, turn_context)
+        .await
+        .ok()
+        .map(|plan| plan.as_ref().map_or(0, unfinished_count))
 }
 
 /// Whether the operator's newest words end the work. Read by the gate and by
@@ -210,7 +223,7 @@ async fn record_decline(sess: &Session, turn_context: &TurnContext, reason: &'st
         return;
     }
     let unfinished = unfinished_steps(sess, turn_context).await;
-    record_decline_with(turn_context, reason, unfinished).await;
+    record_decline_with(turn_context, reason, unfinished, "").await;
 }
 
 /// Record why a turn ended on a path the continuation gate never reached.
@@ -262,11 +275,13 @@ pub(super) async fn record_decline_with(
     turn_context: &TurnContext,
     reason: &'static str,
     unfinished: Option<usize>,
+    error: &str,
 ) {
     record_decline_line(
         turn_context.config.continuation_events_path.clone(),
         reason,
         unfinished,
+        error,
         &turn_context.sub_id,
         turn_context.cwd.display().to_string(),
     )
@@ -278,17 +293,23 @@ async fn record_decline_line(
     path: Option<PathBuf>,
     reason: &'static str,
     unfinished: Option<usize>,
+    error: &str,
     turn_id: &str,
     cwd: String,
 ) {
     let Some(unfinished) = decline_count(unfinished, reason) else {
         return;
     };
+    // The error kind, when the end came from one, so a rate-limited turn and
+    // an overloaded one are told apart in the sink.
+    let error = (!error.is_empty())
+        .then(|| format!(" error={error}"))
+        .unwrap_or_default();
     record_decision(
         path,
         "decline",
         reason,
-        format!("unfinished={unfinished} turn={turn_id}"),
+        format!("unfinished={unfinished}{error} turn={turn_id}"),
         cwd,
     )
     .await;
@@ -377,8 +398,8 @@ pub(super) enum ErrorRetryOutcome {
         unfinished: usize,
     },
     /// End the turn; the caller records this reason exactly once, with the
-    /// plan count this decision already read.
-    Declined(&'static str, Option<usize>),
+    /// plan count this decision already read and the error's kind.
+    Declined(&'static str, Option<usize>, &'static str),
 }
 
 /// How long to wait before sampling again after a provider error.
@@ -425,7 +446,9 @@ pub(super) async fn error_retry(
                 unfinished: unfinished.unwrap_or(0),
             }
         }
-        RetryDecision::Decline(reason) => ErrorRetryOutcome::Declined(reason, unfinished),
+        RetryDecision::Decline(reason) => {
+            ErrorRetryOutcome::Declined(reason, unfinished, end_reason(err))
+        }
     }
 }
 
@@ -459,34 +482,13 @@ pub(super) async fn continuation_item(
         record_decline(sess, turn_context, "operator_stop").await;
         return None;
     }
-    // The plan file is read off the thread the turn is sampled on.
-    let codex_home = turn_context.config.codex_home.clone();
-    let thread_id = sess.thread_id();
-    let plan = match tokio::task::spawn_blocking(move || {
-        crate::plan_store::load_plan(&codex_home, thread_id)
-    })
-    .await
-    {
-        Ok(Ok(plan)) => plan,
-        Ok(Err(err)) => {
-            // Not the same as "no plan": the allowance issued so far in this
-            // turn stands, so a transient read error cannot reset it. The end
-            // is still recorded, with an unknown count, as on the retry path.
-            tracing::warn!(
-                thread_id = %sess.thread_id(),
-                error = %err,
-                "failed to load the stored plan document before ending the turn"
-            );
-            record_decline_with(turn_context, PLAN_UNREADABLE, None).await;
-            return None;
-        }
-        Err(err) => {
-            tracing::warn!(
-                thread_id = %sess.thread_id(),
-                error = %err,
-                "failed to run the stored plan read before ending the turn"
-            );
-            record_decline_with(turn_context, PLAN_UNREADABLE, None).await;
+    // Not the same as "no plan": the allowance issued so far in this turn
+    // stands, so a transient read error cannot reset it. The end is still
+    // recorded, with an unknown count, as on the retry path.
+    let plan = match read_plan(sess, turn_context).await {
+        Ok(plan) => plan,
+        Err(()) => {
+            record_decline_with(turn_context, PLAN_UNREADABLE, None, "").await;
             return None;
         }
     };
@@ -503,7 +505,7 @@ pub(super) async fn continuation_item(
             // Only an end with unfinished steps is worth a record; a finished
             // plan is the turn ending as intended.
             if let Some(reason) = state.last_decline() {
-                record_decline_with(turn_context, reason, unfinished).await;
+                record_decline_with(turn_context, reason, unfinished, "").await;
             }
             return None;
         }
@@ -1337,6 +1339,7 @@ mod tests {
             Some(path.clone()),
             PLAN_UNREADABLE,
             None,
+            "",
             "turn-1",
             "/Users/kearm/permctl".to_string(),
         )
@@ -1346,6 +1349,7 @@ mod tests {
             Some(path.clone()),
             "no_progress",
             None,
+            "",
             "turn-1",
             "/Users/kearm/permctl".to_string(),
         )
@@ -1361,6 +1365,32 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("unfinished=unknown")
+        );
+        assert!(!line["detail"].as_str().unwrap().contains("error="));
+    }
+
+    #[tokio::test]
+    async fn a_declined_provider_error_records_its_kind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        record_decline_line(
+            Some(path.clone()),
+            "error_budget",
+            Some(2),
+            end_reason(&CodexErr::ServerOverloaded),
+            "turn-1",
+            "/Users/kearm/permctl".to_string(),
+        )
+        .await;
+        let text = std::fs::read_to_string(&path).expect("written");
+        let line: serde_json::Value =
+            serde_json::from_str(text.lines().next().expect("one line")).expect("one json object");
+        let detail = line["detail"].as_str().unwrap();
+        assert_eq!(line["action"], "error_budget");
+        assert!(detail.contains("unfinished=2"), "{detail}");
+        assert!(
+            detail.contains("error=turn_error:server_overloaded"),
+            "{detail}"
         );
     }
 

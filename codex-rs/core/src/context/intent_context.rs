@@ -43,12 +43,39 @@ const MAX_SCAN_RETAINED_BYTES: usize = MAX_INTENT_ANCHOR_BYTES * 2;
 /// imperatives ("Fix the bug", "Ship it now") are operator asks.
 const MIN_ASK_CHARS: usize = 8;
 
-/// Whether an item is an operator message: user role, not an injected block.
+/// Whether an item is an operator message: user role, not an injected block
+/// or compaction summary.
 pub(crate) fn is_operator_message(item: &ResponseItem) -> bool {
-    let ResponseItem::Message { role, content, .. } = item else {
+    let ResponseItem::Message {
+        role,
+        content,
+        internal_chat_message_metadata_passthrough,
+        ..
+    } = item
+    else {
         return false;
     };
-    role == "user" && !content.iter().any(is_contextual_user_fragment)
+    if role != "user" {
+        return false;
+    }
+    let is_compaction_summary = internal_chat_message_metadata_passthrough
+        .as_ref()
+        .and_then(|metadata| metadata.content_item_kinds.as_ref())
+        .is_some_and(|kinds| {
+            kinds
+                .iter()
+                .any(|kind| kind.0 == super::CompactionSummary::KIND)
+        });
+    if is_compaction_summary {
+        return false;
+    }
+    !content.iter().any(|part| {
+        is_contextual_user_fragment(part)
+            || matches!(
+                part,
+                ContentItem::InputText { text } if crate::compact::is_summary_message(text)
+            )
+    })
 }
 
 /// Whether text carries the anchor's own marker in any form or case. Such text
@@ -1223,5 +1250,19 @@ mod tests {
         let extracted = extract_operator_asks(&items, None, &[]);
         let total_bytes: usize = extracted.iter().map(|ask| ask.text.len()).sum();
         assert!(total_bytes <= MAX_INTENT_ANCHOR_BYTES, "{total_bytes}");
+    }
+
+    #[test]
+    fn compaction_summaries_are_not_operator_messages() {
+        let summary: ResponseItem = ContextualUserFragment::into(
+            crate::context::CompactionSummary::new("Two steps remain."),
+        );
+        assert!(!is_operator_message(&summary));
+
+        let legacy = user_message(
+            Some("u-legacy"),
+            &format!("{}\nTwo steps remain.", crate::compact::SUMMARY_PREFIX),
+        );
+        assert!(!is_operator_message(&legacy.item));
     }
 }

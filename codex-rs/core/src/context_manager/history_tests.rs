@@ -4423,9 +4423,21 @@ fn removing_retained_context_blocks_preserves_world_state_baseline() {
                 text: "Keep the baseline intact.".to_string(),
             }],
         ));
-    let open_work: ResponseItem = crate::context::ContextualUserFragment::into(
-        crate::context::OpenWorkView::new("thread", Vec::new(), Vec::new()),
-    );
+    let open_work: ResponseItem =
+        crate::context::ContextualUserFragment::into(crate::context::OpenWorkView::new(
+            "thread",
+            vec![crate::context::WorkGateItem {
+                id: "wg-1".to_string(),
+                kind: Some("task".to_string()),
+                surface: Some("history.rs".to_string()),
+                reason: Some("open item".to_string()),
+                status: Some("open".to_string()),
+                created_at: None,
+                cwd: None,
+                session: Some("thread".to_string()),
+            }],
+            Vec::new(),
+        ));
     let mut history = create_history_with_items(vec![plan, anchor, open_work, user_msg("a")]);
     let state = make_world_state("stable");
     let (_, first) = history.update_world_state(&state);

@@ -1929,6 +1929,20 @@ mod tests {
         assert_eq!(tool_calls, 2);
         assert_eq!(turn_progress_calls, 0);
         assert_eq!(newest.as_deref(), Some("Wait, did we check why X failed?"));
+
+        // A compaction summary appended after the operator question must not
+        // mask the question.
+        let summary: ResponseItem = crate::context::ContextualUserFragment::into(
+            crate::context::CompactionSummary::new("Two steps remain."),
+        );
+        session
+            .record_conversation_items(&turn_context, turn_context.model_info(), &[summary])
+            .await;
+        let (_, _, newest_after_compaction) = session.turn_progress_snapshot().await;
+        assert_eq!(
+            newest_after_compaction.as_deref(),
+            Some("Wait, did we check why X failed?")
+        );
     }
 
     #[test]

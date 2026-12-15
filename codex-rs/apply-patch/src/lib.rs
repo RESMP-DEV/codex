@@ -1405,4 +1405,65 @@ mod tests {
 
         assert!(!delta.is_exact());
     }
+    #[tokio::test]
+    async fn test_apply_patch_applies_coalesced_update_file_blocks() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "old\nolder\n").unwrap();
+        let patch = wrap_patch(
+            r#"*** Update File: a.txt
+@@
+-old
++new
+*** Update File: a.txt
+@@
+-older
++newer"#,
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        apply_patch(
+            &patch,
+            &PathUri::from_host_native_path(dir.path()).expect("absolute test path"),
+            &mut stdout,
+            &mut stderr,
+            LOCAL_FS.as_ref(),
+            /*sandbox*/ None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new\nnewer\n");
+        assert_eq!(String::from_utf8(stderr).unwrap(), "");
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            "Success. Updated the following files:\nM a.txt\n".to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_patch_applies_unified_diff_hunk_header() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "old\n").unwrap();
+        let patch = wrap_patch(
+            r#"*** Update File: a.txt
+@@ -1 +1 @@
+-old
++new"#,
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        apply_patch(
+            &patch,
+            &PathUri::from_host_native_path(dir.path()).expect("absolute test path"),
+            &mut stdout,
+            &mut stderr,
+            LOCAL_FS.as_ref(),
+            /*sandbox*/ None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
+        assert_eq!(String::from_utf8(stderr).unwrap(), "");
+    }
 }

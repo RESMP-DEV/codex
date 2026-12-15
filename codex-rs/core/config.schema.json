@@ -814,6 +814,9 @@
         "chatgpt_base_url": {
           "type": "string"
         },
+        "compaction_reasoning_effort": {
+          "$ref": "#/definitions/ReasoningEffort"
+        },
         "experimental_compact_prompt_file": {
           "$ref": "#/definitions/AbsolutePathBuf"
         },
@@ -3107,6 +3110,11 @@
           "format": "uint",
           "minimum": 0.0,
           "type": "integer"
+        },
+        "min_occupancy_ratio": {
+          "description": "Minimum share of the auto-compact scope window that must be occupied before local epoch compaction may run. Clamped to `0.0..=1.0`; `0.0` disables the floor. Defaults to `0.40`.",
+          "format": "double",
+          "type": "number"
         },
         "min_output_bytes": {
           "description": "Minimum raw output byte size required before a compressible tool output is evicted.",
@@ -8497,6 +8505,9 @@
     "compact_prompt": {
       "description": "Compact prompt used for history compaction.",
       "type": "string"
+    },
+    "compaction_reasoning_effort": {
+      "$ref": "#/definitions/ReasoningEffort"
     },
     "computer_use": {
       "$ref": "#/definitions/ComputerUseConfigToml"

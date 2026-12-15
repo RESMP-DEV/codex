@@ -187,6 +187,7 @@ impl ConfigRequestProcessor {
                     "model"
                         | "model_reasoning_effort"
                         | "plan_mode_reasoning_effort"
+                        | "compaction_reasoning_effort"
                         | "service_tier"
                         | "personality"
                 )

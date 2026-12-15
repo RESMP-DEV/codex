@@ -496,6 +496,10 @@ pub struct LocalEpochCompactionToml {
     pub default_cache_write_multiplier: Option<f64>,
     /// Whether evicted tool outputs are spooled to disk for lossless inspection. Defaults to `true`.
     pub spool_outputs: Option<bool>,
+    /// Minimum share of the auto-compact scope window that must be occupied before
+    /// local epoch compaction may run. Clamped to `0.0..=1.0`; `0.0` disables the floor.
+    /// Defaults to `0.40`.
+    pub min_occupancy_ratio: Option<f64>,
 }
 
 /// Effective local epoch compaction settings after defaults are applied.
@@ -510,6 +514,7 @@ pub struct LocalEpochCompactionConfig {
     pub default_cache_read_discount: f64,
     pub default_cache_write_multiplier: f64,
     pub spool_outputs: bool,
+    pub min_occupancy_ratio: f64,
 }
 
 impl Default for LocalEpochCompactionConfig {
@@ -524,6 +529,7 @@ impl Default for LocalEpochCompactionConfig {
             default_cache_read_discount: 0.10,
             default_cache_write_multiplier: 1.0,
             spool_outputs: true,
+            min_occupancy_ratio: 0.40,
         }
     }
 }
@@ -560,6 +566,11 @@ impl From<LocalEpochCompactionToml> for LocalEpochCompactionConfig {
             default_cache_read_discount,
             default_cache_write_multiplier,
             spool_outputs: toml.spool_outputs.unwrap_or(defaults.spool_outputs),
+            min_occupancy_ratio: toml
+                .min_occupancy_ratio
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 1.0))
+                .unwrap_or(defaults.min_occupancy_ratio),
         }
     }
 }

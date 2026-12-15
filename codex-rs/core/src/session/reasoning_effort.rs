@@ -98,6 +98,22 @@ impl Session {
         settings: &ResolvedStepSettings,
         usage: RequestEffortUsage,
     ) -> Option<ReasoningEffort> {
+        // An explicitly configured compaction effort applies to compaction requests only.
+        // It resolves through the model and never touches the live sampling pin, even
+        // when effort overrides are disabled for this model.
+        if usage == RequestEffortUsage::Compaction {
+            let compaction_effort = self
+                .state
+                .lock()
+                .await
+                .session_configuration
+                .original_config_do_not_use
+                .compaction_reasoning_effort
+                .clone();
+            if let Some(effort) = compaction_effort {
+                return Some(settings.model_info.resolve_reasoning_effort(effort));
+            }
+        }
         let selected_effort = settings.reasoning_effort().cloned();
         if !self
             .services

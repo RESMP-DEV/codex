@@ -1140,6 +1140,13 @@ pub struct Config {
     /// global default").
     pub plan_mode_reasoning_effort: Option<ReasoningEffort>,
 
+    /// Optional reasoning effort used only for compaction requests.
+    ///
+    /// When unset, compaction inherits the turn's selected effort so effort-keyed
+    /// provider caches are not busted. When set, it applies to compaction requests
+    /// without changing the live sampling effort.
+    pub compaction_reasoning_effort: Option<ReasoningEffort>,
+
     /// Optional value to use for `reasoning.summary` when making a request
     /// using the Responses API. When unset, the model catalog default is used.
     pub model_reasoning_summary: Option<ReasoningSummary>,
@@ -5085,6 +5092,7 @@ impl Config {
                 .unwrap_or_default(),
             model_reasoning_effort: cfg.model_reasoning_effort,
             plan_mode_reasoning_effort: cfg.plan_mode_reasoning_effort,
+            compaction_reasoning_effort: cfg.compaction_reasoning_effort,
             model_reasoning_summary: cfg.model_reasoning_summary,
             model_catalog,
             model_verbosity: cfg.model_verbosity,

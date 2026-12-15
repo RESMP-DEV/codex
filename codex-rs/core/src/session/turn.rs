@@ -1054,20 +1054,6 @@ pub(crate) async fn run_turn(
                 }
 
                 if !needs_follow_up {
-                    // The post-turn compaction candidate, launched once no core
-                    // continuation is pending (see the mid-turn launch above).
-                    if !local_epoch_compacted && !should_roll_over {
-                        super::async_compaction::maybe_start(
-                            &sess,
-                            &step_context,
-                            &world_state,
-                            CompactionPhase::PostTurn,
-                            &cancellation_token,
-                            &token_status,
-                            client_session.turn_state_with_auth_owner(),
-                        )
-                        .await;
-                    }
                     last_agent_message.clone_from(&completion_hooks.last_assistant_message);
                     // The Stop hook runs at every would-be end of the turn,
                     // including one a plan continuation would resume from, and
@@ -1115,6 +1101,22 @@ pub(crate) async fn run_turn(
                             )
                             .await;
                         continue;
+                    } else {
+                        // No reminder is pending, so the turn is ending: the
+                        // post-turn compaction candidate is launched here, after
+                        // the last item a continuation would have recorded.
+                        if !local_epoch_compacted && !should_roll_over {
+                            super::async_compaction::maybe_start(
+                                &sess,
+                                &step_context,
+                                &world_state,
+                                CompactionPhase::PostTurn,
+                                &cancellation_token,
+                                &token_status,
+                                client_session.turn_state_with_auth_owner(),
+                            )
+                            .await;
+                        }
                     }
                     if after_stop.is_finished() {
                         return completion_hooks

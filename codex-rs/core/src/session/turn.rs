@@ -331,6 +331,8 @@ pub(crate) async fn run_turn(
             return Err(err);
         }
         if matches!(err.details(), CodexErrorDetails::ToolCollision(_)) {
+            super::plan_continuation::record_end(&sess, &turn_context, "turn_error:tool_collision")
+                .await;
             return Err(err);
         }
         let error = err.to_codex_protocol_error();
@@ -348,6 +350,12 @@ pub(crate) async fn run_turn(
         )
         .await;
         error!("Failed to run pre-sampling compact");
+        super::plan_continuation::record_end(
+            &sess,
+            &turn_context,
+            "turn_error:pre_sampling_compact",
+        )
+        .await;
         return Ok(None);
     }
 
@@ -377,6 +385,9 @@ pub(crate) async fn run_turn(
                     PersistContext::Standard,
                 )
                 .await;
+                // This arm fails only by cancellation, which is an abort: an
+                // abort is not an early stop and is not recorded. The genuine
+                // setup-error record is on the step-context arm below.
                 return Err(err.into());
             }
         };
@@ -408,7 +419,10 @@ pub(crate) async fn run_turn(
             .await;
             return Err(err);
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            super::plan_continuation::record_end(&sess, &turn_context, "turn_error:setup").await;
+            return Err(err);
+        }
     };
     // Reopened turns can reuse the extension store after a blocked prompt.
     turn_context
@@ -477,6 +491,10 @@ pub(crate) async fn run_turn(
         .await?;
     }
     let mut can_drain_pending_input = input.is_empty();
+    // A provider-error wait that completed: its continuation is recorded only
+    // after the input queued during the wait has been drained and found not
+    // to be a stop.
+    let mut retry_after_input: Option<(std::time::Duration, usize, usize)> = None;
     if run_hooks_and_record_input_entries(
         &sess,
         &turn_context,
@@ -663,6 +681,23 @@ pub(crate) async fn run_turn(
             break;
         }
 
+        // The retried request follows only if the operator did not stop the
+        // turn while it waited. A normal end declines on a stop; so does this.
+        if let Some((wait, attempts, unfinished)) = retry_after_input.take() {
+            if super::plan_continuation::operator_stopped(&sess).await {
+                super::plan_continuation::record_decline_with(
+                    &turn_context,
+                    "operator_stop",
+                    Some(unfinished),
+                    "",
+                )
+                .await;
+                break;
+            }
+            super::plan_continuation::record_error_retry(&turn_context, wait, attempts, unfinished)
+                .await;
+        }
+
         // A continuation can sample without any input to carry instructions.
         sess.record_submission_context(
             &turn_context,
@@ -780,6 +815,9 @@ pub(crate) async fn run_turn(
         }
         .await;
         match sampling_request_result {
+            // A `None` here is a reopened turn (session-start hooks asked for
+            // another pass), not an end, so nothing is recorded. The compaction
+            // failure path records its own end before it returns.
             Ok(None) => return Ok(None),
             Ok(Some((sampling_request_output, notify_messages, next))) => {
                 guardian_budget_compacted = false;
@@ -936,6 +974,12 @@ pub(crate) async fn run_turn(
                                     return Err(err);
                                 }
                                 let error = err.to_codex_protocol_error();
+                                super::plan_continuation::record_end(
+                                    &sess,
+                                    &turn_context,
+                                    "turn_error:compaction",
+                                )
+                                .await;
                                 sess.emit_turn_error_lifecycle(
                                     turn_context.as_ref(),
                                     error.clone(),
@@ -1042,6 +1086,12 @@ pub(crate) async fn run_turn(
                                 return Err(err);
                             }
                             let error = err.to_codex_protocol_error();
+                            super::plan_continuation::record_end(
+                                &sess,
+                                &turn_context,
+                                "turn_error:compaction",
+                            )
+                            .await;
                             sess.emit_turn_error_lifecycle(
                                 turn_context.as_ref(),
                                 error.clone(),
@@ -1284,6 +1334,12 @@ pub(crate) async fn run_turn(
                     CodexErrorDetails::InvalidImageRequest()
                 ) =>
             {
+                super::plan_continuation::record_end(
+                    &sess,
+                    &turn_context,
+                    "turn_error:invalid_image",
+                )
+                .await;
                 sess.track_turn_codex_error(turn_context.as_ref(), &codex_error);
                 let error = CodexErrorInfo::BadRequest;
                 sess.emit_turn_error_lifecycle(
@@ -1319,6 +1375,84 @@ pub(crate) async fn run_turn(
                     CodexErrorDetails::MisalignmentPolicyViolation { .. }
                 ) {
                     sess.conversation.retire_handoffs_for_misalignment().await;
+                }
+                // A provider rate limit is not the model stopping. The stored
+                // plan still has work and the server said when to try again, so
+                // keep the turn open and sample once more instead of ending it.
+                // Bounded by super::plan_continuation, which returns the reason
+                // when it declines, so this arm records the end exactly once.
+                match super::plan_continuation::error_retry(
+                    &sess,
+                    &turn_context,
+                    &mut plan_continuation,
+                    &e,
+                )
+                .await
+                {
+                    super::plan_continuation::ErrorRetryOutcome::Wait {
+                        wait,
+                        attempts,
+                        unfinished,
+                    } => {
+                        tracing::info!(
+                            turn_id = %turn_context.sub_id,
+                            ?wait,
+                            retries = attempts,
+                            "continuing the turn after a provider error"
+                        );
+                        // The wait is visible to the operator, not only to the log.
+                        let state = match e.details() {
+                            CodexErrorDetails::ServerOverloaded => "is overloaded",
+                            _ => "rate-limited",
+                        };
+                        sess.send_event(
+                            &turn_context,
+                            EventMsg::Warning(WarningEvent {
+                                message: format!(
+                                    "The provider {state} this turn; waiting {wait:?} before continuing the unfinished plan."
+                                ),
+                            }),
+                        )
+                        .await;
+                        // An operator interrupt here ends the turn as an abort,
+                        // which is not recorded: an abort is not an early stop.
+                        tokio::select! {
+                            _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                        // Recorded at the top of the loop, after the input queued
+                        // during the wait is drained and is not a stop, so the
+                        // sink never claims a continuation that did not happen.
+                        retry_after_input = Some((wait, attempts, unfinished));
+                        // A steer queued during the wait belongs to the retried request.
+                        can_drain_pending_input = true;
+                        continue;
+                    }
+                    super::plan_continuation::ErrorRetryOutcome::Declined(
+                        reason,
+                        unfinished,
+                        error,
+                    ) => {
+                        // The count is the one the decision read; no second read.
+                        super::plan_continuation::record_decline_with(
+                            &turn_context,
+                            reason,
+                            unfinished,
+                            error,
+                        )
+                        .await;
+                    }
+                    super::plan_continuation::ErrorRetryOutcome::NotApplicable => {
+                        // An interrupt is an abort, not an early stop; not recorded.
+                        if !crate::tasks::ends_turn_as_interrupted(&e) {
+                            super::plan_continuation::record_end(
+                                &sess,
+                                &turn_context,
+                                super::plan_continuation::end_reason(&e),
+                            )
+                            .await;
+                        }
+                    }
                 }
                 let error = e.to_codex_protocol_error();
                 sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone(), e.details())

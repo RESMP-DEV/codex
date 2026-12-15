@@ -16,12 +16,15 @@ use super::session::Session;
 use super::turn_context::TurnContext;
 use crate::plan_store::PlanDocument;
 use codex_protocol::config_types::ModeKind;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::plan_tool::StepStatus;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Ceiling on reminders in one turn. The limit starts at twice the unfinished
 /// steps, so every remaining step gets a second pass, and this caps a model
@@ -48,7 +51,25 @@ fn unfinished_count(plan: &PlanDocument) -> usize {
 /// logged and otherwise ignored. The record is built with `serde_json`, so a
 /// quote or newline in the turn id cannot break the line or forge another.
 /// The path is a parameter so a test can point it at a temp file.
+#[cfg(test)]
 fn append_telemetry(path: &Path, reminders: usize, unfinished: usize, turn_id: &str) {
+    append_record(
+        path,
+        "continue",
+        "turn",
+        format!("reminders={reminders} unfinished={unfinished} turn={turn_id}"),
+        "/tmp",
+    );
+}
+
+/// Append one decision about a turn that would end to the telemetry sink.
+///
+/// `outcome` is `continue` when the turn was kept open and `decline` when it
+/// was left to end; `action` names why. Every path that ends a turn with
+/// unfinished steps writes one of these, so an uncovered end is a line in the
+/// sink rather than a guess. `cwd` is the turn's working directory, passed in
+/// because the process directory of a long-lived daemon is not it.
+fn append_record(path: &Path, outcome: &str, action: &str, detail: String, cwd: &str) {
     // `create(true)` makes the file, not its directory; on a machine where
     // nothing else has written to the sink yet, every record would be lost.
     if let Some(parent) = path.parent() {
@@ -57,9 +78,10 @@ fn append_telemetry(path: &Path, reminders: usize, unfinished: usize, turn_id: &
     let line = serde_json::json!({
         "at": chrono::Utc::now().to_rfc3339(),
         "guard": "turn-continuation",
-        "outcome": "continue",
-        "action": "turn",
-        "detail": format!("reminders={reminders} unfinished={unfinished} turn={turn_id}"),
+        "outcome": outcome,
+        "action": action,
+        "detail": detail,
+        "cwd": cwd,
     });
     let Ok(mut handle) = std::fs::OpenOptions::new()
         .create(true)
@@ -83,15 +105,351 @@ async fn record_continuation(
     reminders: usize,
     unfinished: usize,
     turn_id: &str,
+    cwd: String,
+) {
+    record_decision(
+        path,
+        "continue",
+        "turn",
+        format!("reminders={reminders} unfinished={unfinished} turn={turn_id}"),
+        cwd,
+    )
+    .await;
+}
+
+/// Write one decision to the configured sink off the sampling thread.
+async fn record_decision(
+    path: Option<PathBuf>,
+    outcome: &'static str,
+    action: &'static str,
+    detail: String,
+    cwd: String,
 ) {
     let Some(path) = path else {
         return;
     };
-    let turn_id = turn_id.to_string();
-    let _ = tokio::task::spawn_blocking(move || {
-        append_telemetry(&path, reminders, unfinished, &turn_id)
-    })
+    let _ =
+        tokio::task::spawn_blocking(move || append_record(&path, outcome, action, detail, &cwd))
+            .await;
+}
+
+/// Why the continuation gate does not apply to this turn at all, when it does
+/// not. Shared by the gate and the provider-error retry, so the two can never
+/// disagree about which turns are left alone.
+pub(super) fn precondition(turn_context: &TurnContext, sess: &Session) -> Option<&'static str> {
+    if !turn_context.config.update_plan_enabled {
+        Some("plan_tool_disabled")
+    } else if turn_context.mode() == ModeKind::Plan {
+        Some("plan_mode")
+    } else if !turn_context
+        .config
+        .features
+        .enabled(codex_features::Feature::RetainedOperatorContext)
+    {
+        Some("feature_off")
+    } else if !super::retained_context_applies(&turn_context.session_source) {
+        Some("session_source")
+    } else if sess.work_budget().is_exhausted() {
+        Some("work_budget")
+    } else {
+        None
+    }
+}
+
+/// Read the thread's stored plan off the sampling thread: the document, or
+/// `None` when the thread has no plan. A read failure is logged and returned
+/// as `Err(())`; it is not "no plan", and no caller may treat it as one.
+async fn read_plan(
+    sess: &Session,
+    turn_context: &TurnContext,
+) -> Result<Option<crate::plan_store::PlanDocument>, ()> {
+    let codex_home = turn_context.config.codex_home.clone();
+    let thread_id = sess.thread_id();
+    match tokio::task::spawn_blocking(move || crate::plan_store::load_plan(&codex_home, thread_id))
+        .await
+    {
+        Ok(Ok(plan)) => Ok(plan),
+        Ok(Err(err)) => {
+            tracing::warn!(
+                thread_id = %sess.thread_id(),
+                turn_id = %turn_context.sub_id,
+                error = %err,
+                "failed to load the stored plan document"
+            );
+            Err(())
+        }
+        Err(err) => {
+            tracing::warn!(
+                thread_id = %sess.thread_id(),
+                turn_id = %turn_context.sub_id,
+                error = %err,
+                "failed to run the stored plan read"
+            );
+            Err(())
+        }
+    }
+}
+
+/// How many steps of the thread's stored plan are not completed.
+///
+/// `None` when the plan cannot be read: that is not a finished plan, and no
+/// caller may treat it as one. A plan that does not exist is `Some(0)`.
+async fn unfinished_steps(sess: &Session, turn_context: &TurnContext) -> Option<usize> {
+    read_plan(sess, turn_context)
+        .await
+        .ok()
+        .map(|plan| plan.as_ref().map_or(0, unfinished_count))
+}
+
+/// Whether the operator's newest words end the work. Read by the gate and by
+/// the provider-error retry, so the two agree by construction.
+pub(super) async fn operator_stopped(sess: &Session) -> bool {
+    sess.newest_user_message()
+        .await
+        .is_some_and(|text| is_explicit_stop(&text))
+}
+
+/// Token for an end whose plan could not be read. A constant because the
+/// decision names it and the recorder recognizes it; a literal in each place
+/// could drift apart and silently stop recording these ends.
+pub(super) const PLAN_UNREADABLE: &str = "plan_unreadable";
+
+/// Record why a turn was left to end while its plan had unfinished steps.
+/// Nothing is read or written when no sink is configured. A plan that could
+/// not be read is the one exception to "no count, no line": see
+/// [`decline_count`].
+async fn record_decline(sess: &Session, turn_context: &TurnContext, reason: &'static str) {
+    if turn_context.config.continuation_events_path.is_none() {
+        return;
+    }
+    let unfinished = unfinished_steps(sess, turn_context).await;
+    record_decline_with(turn_context, reason, unfinished, "").await;
+}
+
+/// Record why a turn ended on a path the continuation gate never reached.
+pub(super) async fn record_end(sess: &Session, turn_context: &TurnContext, reason: &'static str) {
+    record_decline(sess, turn_context, reason).await;
+}
+
+/// The unfinished count a decline records, or `None` when nothing is written.
+///
+/// A finished plan is the turn ending as intended, so it gets no line. An
+/// unreadable plan is still an end worth a line: the count is unknown, not
+/// zero. Any other decline with an unreadable plan stays unrecorded, because
+/// whether there was work is exactly what could not be read.
+fn decline_count(unfinished: Option<usize>, reason: &str) -> Option<String> {
+    match unfinished {
+        Some(0) => None,
+        Some(count) => Some(count.to_string()),
+        None if reason == PLAN_UNREADABLE => Some("unknown".to_string()),
+        None => None,
+    }
+}
+
+/// Record a provider-error wait that completed, so the line describes what
+/// happened rather than what was intended.
+pub(super) async fn record_error_retry(
+    turn_context: &TurnContext,
+    wait: Duration,
+    attempts: usize,
+    unfinished: usize,
+) {
+    record_decision(
+        turn_context.config.continuation_events_path.clone(),
+        "continue",
+        "error_retry",
+        format!(
+            "wait_ms={} attempts={attempts} unfinished={unfinished} turn={}",
+            u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            turn_context.sub_id
+        ),
+        turn_context.cwd.display().to_string(),
+    )
     .await;
+}
+
+/// Record a decline with a count that was already read. The count travels
+/// with the decision that used it, so the line never describes a different
+/// read of the plan than the one that ended the turn.
+pub(super) async fn record_decline_with(
+    turn_context: &TurnContext,
+    reason: &'static str,
+    unfinished: Option<usize>,
+    error: &str,
+) {
+    record_decline_line(
+        turn_context.config.continuation_events_path.clone(),
+        reason,
+        unfinished,
+        error,
+        &turn_context.sub_id,
+        turn_context.cwd.display().to_string(),
+    )
+    .await;
+}
+
+/// Write one decline to `path` when there is a line worth writing.
+async fn record_decline_line(
+    path: Option<PathBuf>,
+    reason: &'static str,
+    unfinished: Option<usize>,
+    error: &str,
+    turn_id: &str,
+    cwd: String,
+) {
+    let Some(unfinished) = decline_count(unfinished, reason) else {
+        return;
+    };
+    // The error kind, when the end came from one, so a rate-limited turn and
+    // an overloaded one are told apart in the sink.
+    let error = (!error.is_empty())
+        .then(|| format!(" error={error}"))
+        .unwrap_or_default();
+    record_decision(
+        path,
+        "decline",
+        reason,
+        format!("unfinished={unfinished}{error} turn={turn_id}"),
+        cwd,
+    )
+    .await;
+}
+
+/// Why a turn ended on an error, as a stable token for the sink.
+pub(super) fn end_reason(err: &CodexErr) -> &'static str {
+    match err.details() {
+        CodexErrorDetails::RetryLimit(_) => "turn_error:retry_limit",
+        CodexErrorDetails::ServerOverloaded => "turn_error:server_overloaded",
+        _ => "turn_error:other",
+    }
+}
+
+/// How many provider errors one turn may wait out. Twice the unfinished steps,
+/// bounded like the reminder allowance, so a plan with more work left earns
+/// more waits and a provider that never recovers cannot hold the turn open.
+pub(super) fn error_retry_limit(unfinished: usize) -> usize {
+    unfinished
+        .saturating_mul(2)
+        .clamp(MIN_REMINDERS, MAX_REMINDERS)
+}
+
+/// The longest single wait a turn holds for a provider: the harness's own
+/// maximum retry delay, already the bound on its connection retries. A server
+/// deadline farther than that ends the turn with a recorded reason instead of
+/// holding the session for hours.
+pub(super) fn max_error_wait() -> Duration {
+    crate::responses_retry::MAX_CONNECTION_RETRY_DELAY
+}
+
+/// What a turn does with a provider error while its plan has work.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RetryDecision {
+    /// Sample again after this wait.
+    Wait(Duration),
+    /// End the turn; the token names why, for the sink.
+    Decline(&'static str),
+}
+
+/// The retry decision as a function of its inputs, so it is testable without a
+/// session.
+///
+/// An unreadable plan is declined, not treated as finished. A missing or
+/// already-expired server hint is declined rather than sampled again at once:
+/// the stream retry loop has already waited out that deadline, and a zero wait
+/// would hit a throttling provider back to back.
+pub(super) fn decide_error_retry(
+    precondition: Option<&'static str>,
+    unfinished: Option<usize>,
+    retries: usize,
+    server_wait: Option<Duration>,
+) -> RetryDecision {
+    if let Some(reason) = precondition {
+        return RetryDecision::Decline(reason);
+    }
+    let Some(unfinished) = unfinished else {
+        return RetryDecision::Decline(PLAN_UNREADABLE);
+    };
+    if unfinished == 0 {
+        return RetryDecision::Decline("plan_finished");
+    }
+    if retries >= error_retry_limit(unfinished) {
+        return RetryDecision::Decline("error_budget");
+    }
+    let Some(wait) = server_wait.filter(|wait| !wait.is_zero()) else {
+        return RetryDecision::Decline("no_retry_hint");
+    };
+    if wait > max_error_wait() {
+        return RetryDecision::Decline("retry_too_far");
+    }
+    RetryDecision::Wait(wait)
+}
+
+/// What the retry decided for a turn that hit a provider error.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ErrorRetryOutcome {
+    /// The error is not one the turn waits out; the caller records its own end.
+    NotApplicable,
+    /// Sample again after this wait, once it has completed: the caller
+    /// records it then, so the sink never claims a continuation an interrupt
+    /// cut short. Carries the plan count this decision read.
+    Wait {
+        wait: Duration,
+        attempts: usize,
+        unfinished: usize,
+    },
+    /// End the turn; the caller records this reason exactly once, with the
+    /// plan count this decision already read and the error's kind.
+    Declined(&'static str, Option<usize>, &'static str),
+}
+
+/// How long to wait before sampling again after a provider error.
+///
+/// A rate limit is not the model stopping: the plan still has work and the
+/// error carries the server's own deadline. The wait is that deadline, read
+/// from the error itself so no earlier advice can be reused. A hint beyond
+/// [`max_error_wait`] ends the turn rather than being shortened to it, and the
+/// count is bounded by [`error_retry_limit`]. The
+/// gate's preconditions and an operator's stop apply here exactly as they do
+/// to a normal end. A decline is returned, not recorded, so the caller writes
+/// one line for the end.
+pub(super) async fn error_retry(
+    sess: &Session,
+    turn_context: &TurnContext,
+    state: &mut PlanContinuation,
+    err: &CodexErr,
+) -> ErrorRetryOutcome {
+    if !matches!(
+        err.details(),
+        CodexErrorDetails::RetryLimit(_) | CodexErrorDetails::ServerOverloaded
+    ) {
+        return ErrorRetryOutcome::NotApplicable;
+    }
+    let blocked_by = precondition(turn_context, sess);
+    let unfinished = unfinished_steps(sess, turn_context).await;
+    let stopped = blocked_by.is_none() && operator_stopped(sess).await;
+    let decision = if stopped {
+        RetryDecision::Decline("operator_stop")
+    } else {
+        decide_error_retry(
+            blocked_by,
+            unfinished,
+            state.error_retries,
+            err.server_retry_delay(),
+        )
+    };
+    match decision {
+        RetryDecision::Wait(wait) => {
+            state.error_retries += 1;
+            ErrorRetryOutcome::Wait {
+                wait,
+                attempts: state.error_retries,
+                unfinished: unfinished.unwrap_or(0),
+            }
+        }
+        RetryDecision::Decline(reason) => {
+            ErrorRetryOutcome::Declined(reason, unfinished, end_reason(err))
+        }
+    }
 }
 
 /// Decides once, for a turn that is about to end, whether core continues it.
@@ -107,55 +465,30 @@ pub(super) async fn continuation_item(
     state: &mut PlanContinuation,
     last_message: Option<&str>,
 ) -> Option<ResponseItem> {
-    if !turn_context.config.update_plan_enabled
-        || turn_context.mode() == ModeKind::Plan
-        || !turn_context
-            .config
-            .features
-            .enabled(codex_features::Feature::RetainedOperatorContext)
-        || !super::retained_context_applies(&turn_context.session_source)
-        || sess.work_budget().is_exhausted()
-    {
+    // Each precondition names itself, so a turn that was left to end is a
+    // line in the sink with its cause rather than a silent `None`.
+    let precondition = precondition(turn_context, sess);
+    if let Some(reason) = precondition {
+        record_decline(sess, turn_context, reason).await;
         return None;
     }
     // An operator who says stop means it. The newest user message is read
     // before the plan file: nothing below may override it.
-    if sess
-        .newest_user_message()
-        .await
-        .is_some_and(|text| is_explicit_stop(&text))
-    {
+    if operator_stopped(sess).await {
         tracing::info!(
             turn_id = %turn_context.sub_id,
             "the operator stopped the turn; not continuing it on the plan"
         );
+        record_decline(sess, turn_context, "operator_stop").await;
         return None;
     }
-    // The plan file is read off the thread the turn is sampled on.
-    let codex_home = turn_context.config.codex_home.clone();
-    let thread_id = sess.thread_id();
-    let plan = match tokio::task::spawn_blocking(move || {
-        crate::plan_store::load_plan(&codex_home, thread_id)
-    })
-    .await
-    {
-        Ok(Ok(plan)) => plan,
-        Ok(Err(err)) => {
-            // Not the same as "no plan": the allowance issued so far in this
-            // turn stands, so a transient read error cannot reset it.
-            tracing::warn!(
-                thread_id = %sess.thread_id(),
-                error = %err,
-                "failed to load the stored plan document before ending the turn"
-            );
-            return None;
-        }
-        Err(err) => {
-            tracing::warn!(
-                thread_id = %sess.thread_id(),
-                error = %err,
-                "failed to run the stored plan read before ending the turn"
-            );
+    // Not the same as "no plan": the allowance issued so far in this turn
+    // stands, so a transient read error cannot reset it. The end is still
+    // recorded, with an unknown count, as on the retry path.
+    let plan = match read_plan(sess, turn_context).await {
+        Ok(plan) => plan,
+        Err(()) => {
+            record_decline_with(turn_context, PLAN_UNREADABLE, None, "").await;
             return None;
         }
     };
@@ -165,12 +498,24 @@ pub(super) async fn continuation_item(
         return None;
     }
     let tool_calls = sess.external_tool_call_count().await;
-    let body = state.due(plan.as_ref(), last_message, tool_calls)?;
+    let unfinished = Some(plan.as_ref().map_or(0, unfinished_count));
+    let body = match state.due(plan.as_ref(), last_message, tool_calls) {
+        Some(body) => body,
+        None => {
+            // Only an end with unfinished steps is worth a record; a finished
+            // plan is the turn ending as intended.
+            if let Some(reason) = state.last_decline() {
+                record_decline_with(turn_context, reason, unfinished, "").await;
+            }
+            return None;
+        }
+    };
     record_continuation(
         turn_context.config.continuation_events_path.clone(),
         state.reminders(),
-        plan.as_ref().map_or(0, unfinished_count),
+        unfinished.unwrap_or(0),
         &turn_context.sub_id,
+        turn_context.cwd.display().to_string(),
     )
     .await;
     let fragment = crate::context::InternalModelContextFragment::new(
@@ -288,10 +633,13 @@ fn is_explicit_stop(text: &str) -> bool {
 #[derive(Debug, Default)]
 pub(super) struct PlanContinuation {
     reminders: usize,
+    error_retries: usize,
     limit: usize,
     steps_at_last_reminder: Option<String>,
     tool_calls_at_last_reminder: usize,
     last_message_reminded: Option<String>,
+    /// Why the last decision left the turn to end, when the plan had work.
+    last_decline: Option<&'static str>,
 }
 
 impl PlanContinuation {
@@ -346,14 +694,17 @@ impl PlanContinuation {
             });
             // Without progress a further reminder only buys the same reply.
             if !plan_advanced && !tools_ran {
+                self.last_decline = Some("no_progress");
                 return None;
             }
             // Same closing text, plan unchanged: the model is restating, not working.
             if said_the_same_thing && !plan_advanced {
+                self.last_decline = Some("restating");
                 return None;
             }
         }
         if self.reminders >= self.limit {
+            self.last_decline = Some("reminder_budget");
             return None;
         }
 
@@ -367,6 +718,11 @@ impl PlanContinuation {
     /// Reminders issued so far in this turn.
     pub(super) fn reminders(&self) -> usize {
         self.reminders
+    }
+
+    /// Why the last decision left the turn to end, when the plan had work.
+    pub(super) fn last_decline(&self) -> Option<&'static str> {
+        self.last_decline
     }
 }
 
@@ -516,12 +872,20 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("nested").join("events.jsonl");
         // Nothing is written, and no file made, without a configured sink.
-        record_continuation(None, 1, 2, "turn-1").await;
+        record_continuation(None, 1, 2, "turn-1", "/Users/kearm/permctl".to_string()).await;
         assert!(!path.exists());
-        record_continuation(Some(path.clone()), 1, 2, "turn-1").await;
+        record_continuation(
+            Some(path.clone()),
+            1,
+            2,
+            "turn-1",
+            "/Users/kearm/permctl".to_string(),
+        )
+        .await;
         let text = std::fs::read_to_string(&path).expect("written");
         assert!(text.contains("\"guard\":\"turn-continuation\""), "{text}");
         assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("\"cwd\":\"/Users/kearm/permctl\""), "{text}");
     }
 
     #[test]
@@ -823,6 +1187,233 @@ mod tests {
             continuation
                 .due(Some(&more), Some("Starting on second."), 4)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn a_decline_names_its_cause() {
+        let pending = document(&[("First", StepStatus::Pending)]);
+        let mut continuation = PlanContinuation::new();
+        assert_eq!(continuation.last_decline(), None);
+        assert!(
+            continuation
+                .due(Some(&pending), Some("Working."), 0)
+                .is_some()
+        );
+        // Same plan, no new tool calls: a further reminder buys the same reply.
+        assert_eq!(continuation.due(Some(&pending), Some("Working."), 0), None);
+        assert_eq!(continuation.last_decline(), Some("no_progress"));
+        // Tools ran, but the same closing text repeats over an unchanged plan.
+        assert_eq!(continuation.due(Some(&pending), Some("Working."), 1), None);
+        assert_eq!(continuation.last_decline(), Some("restating"));
+        // Fresh text and tool calls each time, but the plan never advances: the allowance runs out.
+        for calls in 2..=5 {
+            let text = format!("Working on {calls}.");
+            let _ = continuation.due(Some(&pending), Some(&text), calls);
+        }
+        assert_eq!(
+            continuation.due(Some(&pending), Some("Working on 9."), 9),
+            None
+        );
+        assert_eq!(continuation.last_decline(), Some("reminder_budget"));
+    }
+
+    #[test]
+    fn an_error_end_names_its_cause() {
+        let limited = CodexErr::RetryLimit(codex_protocol::error::RetryLimitReachedError {
+            status: http::StatusCode::TOO_MANY_REQUESTS,
+            request_id: None,
+        });
+        assert_eq!(end_reason(&limited), "turn_error:retry_limit");
+        assert_eq!(
+            end_reason(&CodexErr::ServerOverloaded),
+            "turn_error:server_overloaded"
+        );
+        assert_eq!(
+            end_reason(&CodexErr::Io(std::io::Error::other("socket closed"))),
+            "turn_error:other"
+        );
+    }
+
+    #[test]
+    fn the_error_retry_budget_tracks_the_unfinished_steps() {
+        assert_eq!(error_retry_limit(0), MIN_REMINDERS);
+        assert_eq!(error_retry_limit(1), MIN_REMINDERS);
+        assert_eq!(error_retry_limit(20), MAX_REMINDERS);
+    }
+
+    #[test]
+    fn a_recorded_decline_names_its_cause_and_the_turns_working_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        append_record(
+            &path,
+            "decline",
+            "no_progress",
+            "unfinished=2 turn=turn-1".to_string(),
+            "/Users/kearm/permctl",
+        );
+        append_record(
+            &path,
+            "continue",
+            "error_retry",
+            "wait_ms=1000 attempts=1 unfinished=2 turn=turn-1".to_string(),
+            "/Users/kearm/toolbelt",
+        );
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .expect("read events")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one json object per line"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["guard"], "turn-continuation");
+        assert_eq!(lines[0]["outcome"], "decline");
+        assert_eq!(lines[0]["action"], "no_progress");
+        assert_eq!(lines[1]["outcome"], "continue");
+        assert_eq!(lines[1]["action"], "error_retry");
+        // The turn's directory, passed in; not whatever directory the process runs in.
+        assert_eq!(lines[0]["cwd"], "/Users/kearm/permctl");
+        assert_eq!(lines[1]["cwd"], "/Users/kearm/toolbelt");
+    }
+
+    #[test]
+    fn a_provider_error_is_waited_out_only_when_nothing_declines_it() {
+        let wait = Duration::from_millis(1500);
+        assert_eq!(
+            decide_error_retry(None, Some(3), 0, Some(wait)),
+            RetryDecision::Wait(wait)
+        );
+    }
+
+    #[test]
+    fn a_provider_error_names_why_it_was_not_waited_out() {
+        let wait = Duration::from_secs(30);
+        assert_eq!(
+            decide_error_retry(Some("plan_mode"), Some(3), 0, Some(wait)),
+            RetryDecision::Decline("plan_mode")
+        );
+        assert_eq!(
+            decide_error_retry(Some("work_budget"), Some(3), 0, Some(wait)),
+            RetryDecision::Decline("work_budget")
+        );
+        assert_eq!(
+            decide_error_retry(None, None, 0, Some(wait)),
+            RetryDecision::Decline("plan_unreadable")
+        );
+        assert_eq!(
+            decide_error_retry(None, Some(0), 0, Some(wait)),
+            RetryDecision::Decline("plan_finished")
+        );
+        assert_eq!(
+            decide_error_retry(None, Some(1), error_retry_limit(1), Some(wait)),
+            RetryDecision::Decline("error_budget")
+        );
+        assert_eq!(
+            decide_error_retry(None, Some(3), 0, None),
+            RetryDecision::Decline("no_retry_hint")
+        );
+        // An expired hint would mean an immediate re-sample of a throttling provider.
+        assert_eq!(
+            decide_error_retry(None, Some(3), 0, Some(Duration::ZERO)),
+            RetryDecision::Decline("no_retry_hint")
+        );
+    }
+
+    #[test]
+    fn a_decline_records_a_count_only_when_there_is_something_to_name() {
+        assert_eq!(decline_count(Some(0), "no_progress"), None);
+        assert_eq!(decline_count(Some(2), "no_progress"), Some("2".to_string()));
+        // The plan could not be read: the end is real, the count is not known.
+        assert_eq!(
+            decline_count(None, "plan_unreadable"),
+            Some("unknown".to_string())
+        );
+        assert_eq!(decline_count(None, "no_progress"), None);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_plan_records_its_end_with_an_unknown_count() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        record_decline_line(
+            Some(path.clone()),
+            PLAN_UNREADABLE,
+            None,
+            "",
+            "turn-1",
+            "/Users/kearm/permctl".to_string(),
+        )
+        .await;
+        // Any other decline with an unreadable plan writes nothing.
+        record_decline_line(
+            Some(path.clone()),
+            "no_progress",
+            None,
+            "",
+            "turn-1",
+            "/Users/kearm/permctl".to_string(),
+        )
+        .await;
+        let text = std::fs::read_to_string(&path).expect("written");
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let line: serde_json::Value =
+            serde_json::from_str(text.lines().next().expect("one line")).expect("one json object");
+        assert_eq!(line["outcome"], "decline");
+        assert_eq!(line["action"], "plan_unreadable");
+        assert!(
+            line["detail"]
+                .as_str()
+                .unwrap()
+                .contains("unfinished=unknown")
+        );
+        assert!(!line["detail"].as_str().unwrap().contains("error="));
+    }
+
+    #[tokio::test]
+    async fn a_declined_provider_error_records_its_kind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        record_decline_line(
+            Some(path.clone()),
+            "error_budget",
+            Some(2),
+            end_reason(&CodexErr::ServerOverloaded),
+            "turn-1",
+            "/Users/kearm/permctl".to_string(),
+        )
+        .await;
+        let text = std::fs::read_to_string(&path).expect("written");
+        let line: serde_json::Value =
+            serde_json::from_str(text.lines().next().expect("one line")).expect("one json object");
+        let detail = line["detail"].as_str().unwrap();
+        assert_eq!(line["action"], "error_budget");
+        assert!(detail.contains("unfinished=2"), "{detail}");
+        assert!(
+            detail.contains("error=turn_error:server_overloaded"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn a_server_deadline_past_the_harness_maximum_ends_the_turn() {
+        assert_eq!(
+            decide_error_retry(None, Some(3), 0, Some(max_error_wait())),
+            RetryDecision::Wait(max_error_wait())
+        );
+        assert_eq!(
+            decide_error_retry(
+                None,
+                Some(3),
+                0,
+                Some(max_error_wait() + Duration::from_secs(1))
+            ),
+            RetryDecision::Decline("retry_too_far")
+        );
+        // So the longest a turn can ever be held is the count bound times the wait bound.
+        assert_eq!(max_error_wait(), Duration::from_secs(60));
+        assert_eq!(
+            max_error_wait() * MAX_REMINDERS as u32,
+            Duration::from_secs(60 * 32)
         );
     }
 }

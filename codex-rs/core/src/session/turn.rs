@@ -1366,11 +1366,15 @@ pub(crate) async fn run_turn(
                 )
                 .await
                 {
-                    super::plan_continuation::ErrorRetryOutcome::Wait(wait) => {
+                    super::plan_continuation::ErrorRetryOutcome::Wait {
+                        wait,
+                        attempts,
+                        unfinished,
+                    } => {
                         tracing::info!(
                             turn_id = %turn_context.sub_id,
                             ?wait,
-                            retries = plan_continuation.error_retries(),
+                            retries = attempts,
                             "continuing the turn after a provider error"
                         );
                         // The wait is visible to the operator, not only to the log.
@@ -1393,6 +1397,15 @@ pub(crate) async fn run_turn(
                             _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
                             _ = tokio::time::sleep(wait) => {}
                         }
+                        // Recorded only once the wait completed, so the sink never
+                        // claims a continuation that an interrupt cut short.
+                        super::plan_continuation::record_error_retry(
+                            &turn_context,
+                            wait,
+                            attempts,
+                            unfinished,
+                        )
+                        .await;
                         // A steer queued during the wait belongs to the retried request.
                         can_drain_pending_input = true;
                         continue;
@@ -1407,12 +1420,15 @@ pub(crate) async fn run_turn(
                         .await;
                     }
                     super::plan_continuation::ErrorRetryOutcome::NotApplicable => {
-                        super::plan_continuation::record_end(
-                            &sess,
-                            &turn_context,
-                            super::plan_continuation::end_reason(&e),
-                        )
-                        .await;
+                        // An interrupt is an abort, not an early stop; not recorded.
+                        if !crate::tasks::ends_turn_as_interrupted(&e) {
+                            super::plan_continuation::record_end(
+                                &sess,
+                                &turn_context,
+                                super::plan_continuation::end_reason(&e),
+                            )
+                            .await;
+                        }
                     }
                 }
                 let error = e.to_codex_protocol_error();

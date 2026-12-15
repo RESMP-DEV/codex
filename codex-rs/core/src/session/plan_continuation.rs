@@ -169,7 +169,8 @@ async fn unfinished_steps(sess: &Session, turn_context: &TurnContext) -> Option<
         Ok(Ok(plan)) => Some(plan.as_ref().map_or(0, unfinished_count)),
         Ok(Err(err)) => {
             tracing::warn!(
-                thread_id = %turn_context.sub_id,
+                thread_id = %sess.thread_id(),
+                turn_id = %turn_context.sub_id,
                 error = %err,
                 "failed to load the stored plan document while recording why the turn ended"
             );
@@ -177,7 +178,8 @@ async fn unfinished_steps(sess: &Session, turn_context: &TurnContext) -> Option<
         }
         Err(err) => {
             tracing::warn!(
-                thread_id = %turn_context.sub_id,
+                thread_id = %sess.thread_id(),
+                turn_id = %turn_context.sub_id,
                 error = %err,
                 "failed to run the stored plan read while recording why the turn ended"
             );
@@ -229,6 +231,28 @@ fn decline_count(unfinished: Option<usize>, reason: &str) -> Option<String> {
         None if reason == PLAN_UNREADABLE => Some("unknown".to_string()),
         None => None,
     }
+}
+
+/// Record a provider-error wait that completed, so the line describes what
+/// happened rather than what was intended.
+pub(super) async fn record_error_retry(
+    turn_context: &TurnContext,
+    wait: Duration,
+    attempts: usize,
+    unfinished: usize,
+) {
+    record_decision(
+        turn_context.config.continuation_events_path.clone(),
+        "continue",
+        "error_retry",
+        format!(
+            "wait_ms={} attempts={attempts} unfinished={unfinished} turn={}",
+            u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            turn_context.sub_id
+        ),
+        turn_context.cwd.display().to_string(),
+    )
+    .await;
 }
 
 /// Record a decline with a count that was already read. The count travels
@@ -344,8 +368,14 @@ pub(super) fn decide_error_retry(
 pub(super) enum ErrorRetryOutcome {
     /// The error is not one the turn waits out; the caller records its own end.
     NotApplicable,
-    /// Sample again after this wait. The decision is already recorded.
-    Wait(Duration),
+    /// Sample again after this wait, once it has completed: the caller
+    /// records it then, so the sink never claims a continuation an interrupt
+    /// cut short. Carries the plan count this decision read.
+    Wait {
+        wait: Duration,
+        attempts: usize,
+        unfinished: usize,
+    },
     /// End the turn; the caller records this reason exactly once, with the
     /// plan count this decision already read.
     Declined(&'static str, Option<usize>),
@@ -374,8 +404,7 @@ pub(super) async fn error_retry(
     }
     let blocked_by = precondition(turn_context, sess);
     let unfinished = unfinished_steps(sess, turn_context).await;
-    let stopped =
-        blocked_by.is_none() && unfinished.unwrap_or(0) > 0 && operator_stopped(sess).await;
+    let stopped = blocked_by.is_none() && operator_stopped(sess).await;
     let decision = if stopped {
         RetryDecision::Decline("operator_stop")
     } else {
@@ -389,21 +418,11 @@ pub(super) async fn error_retry(
     match decision {
         RetryDecision::Wait(wait) => {
             state.error_retries += 1;
-            record_decision(
-                turn_context.config.continuation_events_path.clone(),
-                "continue",
-                "error_retry",
-                format!(
-                    "wait_ms={} attempts={} unfinished={unfinished} turn={}",
-                    u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
-                    state.error_retries,
-                    turn_context.sub_id,
-                    unfinished = unfinished.unwrap_or(0),
-                ),
-                turn_context.cwd.display().to_string(),
-            )
-            .await;
-            ErrorRetryOutcome::Wait(wait)
+            ErrorRetryOutcome::Wait {
+                wait,
+                attempts: state.error_retries,
+                unfinished: unfinished.unwrap_or(0),
+            }
         }
         RetryDecision::Decline(reason) => ErrorRetryOutcome::Declined(reason, unfinished),
     }

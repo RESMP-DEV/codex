@@ -6731,17 +6731,67 @@ impl Session {
                         includes_reasoning,
                         input_item_count,
                     } => {
-                        state.update_token_info_from_usage(
-                            token_usage,
-                            turn_context.model_context_window(),
-                            includes_reasoning,
-                            input_item_count,
-                        );
+                        let model_context_window = turn_context.model_context_window();
+                        let reported_tokens =
+                            token_usage.total_tokens.max(token_usage.input_tokens);
+                        let prior_context_tokens = state
+                            .token_info()
+                            .map_or(0, |info| info.last_token_usage.total_tokens);
+                        let spike_local_estimate = if context_window::is_usage_spike_candidate(
+                            reported_tokens,
+                            prior_context_tokens,
+                            model_context_window,
+                        ) {
+                            let base_instructions = BaseInstructions {
+                                text: state.session_configuration.base_instructions.clone(),
+                                provenance: state.base_instructions_provenance.clone(),
+                            };
+                            state
+                                .history
+                                .estimate_token_count_with_base_instructions(&base_instructions)
+                                .filter(|&local_estimate| {
+                                    context_window::is_anomalous_usage_spike(
+                                        reported_tokens,
+                                        local_estimate,
+                                        prior_context_tokens,
+                                        model_context_window,
+                                    )
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(local_estimate) = spike_local_estimate {
+                            tracing::warn!(
+                                target: "codex_core::token_usage",
+                                reported_tokens,
+                                local_estimate,
+                                prior_context_tokens,
+                                "rejected anomalous provider usage spike; context occupancy falls back to the local history estimate"
+                            );
+                            state.history.update_token_info_with_context_estimate(
+                                token_usage,
+                                local_estimate,
+                                model_context_window,
+                            );
+                        } else {
+                            state.update_token_info_from_usage(
+                                token_usage,
+                                model_context_window,
+                                includes_reasoning,
+                                input_item_count,
+                            );
+                        }
                         if matches!(
                             turn_context.config.model_auto_compact_token_limit_scope,
                             AutoCompactTokenLimitScope::BodyAfterPrefix
                         ) {
-                            state.ensure_auto_compact_window_server_prefill_from_usage(token_usage);
+                            if let Some(local_estimate) = spike_local_estimate {
+                                state.set_auto_compact_window_estimated_prefill(local_estimate);
+                            } else {
+                                state.ensure_auto_compact_window_server_prefill_from_usage(
+                                    token_usage,
+                                );
+                            }
                         }
                         state.token_info()
                     }

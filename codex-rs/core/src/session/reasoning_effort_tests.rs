@@ -249,3 +249,86 @@ async fn unsupported_model_compaction_uses_selected_effort_without_mutating_pin(
         Some(ReasoningEffort::High),
     );
 }
+
+#[test_case(true; "override_enabled")]
+#[test_case(false; "override_disabled")]
+#[tokio::test]
+async fn compaction_inherits_turn_effort_when_compaction_effort_unset(override_enabled: bool) {
+    let (session, turn_context, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            if override_enabled {
+                config
+                    .features
+                    .enable(Feature::ReasoningEffortOverride)
+                    .unwrap();
+            }
+            config.model_reasoning_effort = Some(ReasoningEffort::High);
+        },
+    )
+    .await;
+    let mut settings = (*turn_context.initial_settings).clone();
+    Arc::make_mut(&mut settings.model_info).supports_reasoning_effort_updates = override_enabled;
+
+    // Unset: compaction shares the turn's selected effort so effort-keyed caches survive.
+    assert_eq!(
+        session
+            .reasoning_effort_for_request(&settings, RequestEffortUsage::Compaction)
+            .await,
+        Some(ReasoningEffort::High),
+    );
+}
+
+#[test_case(true; "override_enabled")]
+#[test_case(false; "override_disabled")]
+#[tokio::test]
+async fn compaction_effort_override_applies_only_to_compaction(override_enabled: bool) {
+    let (session, turn_context, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            if override_enabled {
+                config
+                    .features
+                    .enable(Feature::ReasoningEffortOverride)
+                    .unwrap();
+            }
+            config.model_reasoning_effort = Some(ReasoningEffort::High);
+            config.compaction_reasoning_effort = Some(ReasoningEffort::Low);
+        },
+    )
+    .await;
+    let mut settings = (*turn_context.initial_settings).clone();
+    Arc::make_mut(&mut settings.model_info).supports_reasoning_effort_updates = override_enabled;
+    let slug = settings.model_info.slug.clone();
+
+    // Sampling keeps the turn effort and establishes the live pin.
+    assert_eq!(
+        session
+            .reasoning_effort_for_request(&settings, RequestEffortUsage::Sampling)
+            .await,
+        Some(ReasoningEffort::High),
+    );
+    let pin_after_sampling = session.state.lock().await.reasoning_effort_pin.get(&slug);
+
+    // Compaction uses the configured effort, override feature on or off.
+    assert_eq!(
+        session
+            .reasoning_effort_for_request(&settings, RequestEffortUsage::Compaction)
+            .await,
+        Some(ReasoningEffort::Low),
+    );
+    // The compaction lookup must not mutate the live pin.
+    assert_eq!(
+        session.state.lock().await.reasoning_effort_pin.get(&slug),
+        pin_after_sampling,
+    );
+    // Sampling is unaffected by the compaction override.
+    assert_eq!(
+        session
+            .reasoning_effort_for_request(&settings, RequestEffortUsage::Sampling)
+            .await,
+        Some(ReasoningEffort::High),
+    );
+}

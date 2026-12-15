@@ -596,9 +596,18 @@ pub(crate) fn evaluate_local_epoch_compaction(
     breakdown: &AbsorbedTokenBreakdown,
     economics: Option<&CacheEconomicsSnapshot>,
     cfg: &LocalEpochCompactionConfig,
+    auto_compact_scope_limit: Option<i64>,
 ) -> Option<LocalEpochDecision> {
     if !cfg.enabled || breakdown.evictable_tokens < cfg.min_evictable_tokens {
         return None;
+    }
+
+    // A small context never pays back a cache-busting local epoch compaction: require the
+    // configured share of the auto-compact scope window to be occupied first.
+    if let Some(floor_tokens) = min_occupancy_floor_tokens(cfg, auto_compact_scope_limit) {
+        if breakdown.total_tokens < floor_tokens {
+            return None;
+        }
     }
 
     let (alpha, beta, effort_in_cache_key, effective_max_prompt_tokens) = match economics {
@@ -650,6 +659,23 @@ pub(crate) fn evaluate_local_epoch_compaction(
         retained_tokens,
         total_tokens,
     })
+}
+
+/// Occupancy floor in tokens for local epoch compaction, or `None` when the floor is
+/// disabled or no usable auto-compact scope limit is known.
+pub(crate) fn min_occupancy_floor_tokens(
+    cfg: &LocalEpochCompactionConfig,
+    auto_compact_scope_limit: Option<i64>,
+) -> Option<usize> {
+    let limit = auto_compact_scope_limit.filter(|limit| *limit > 0)?;
+    if !(cfg.min_occupancy_ratio > 0.0) {
+        return None;
+    }
+    let floor = (limit as f64) * cfg.min_occupancy_ratio;
+    if !floor.is_finite() {
+        return None;
+    }
+    Some(floor.ceil().max(0.0) as usize)
 }
 
 fn spool_filename(call_id: &str, fallback_idx: usize) -> String {
@@ -1548,7 +1574,7 @@ mod tests {
             evictable_tokens: 80_000,
             ..Default::default()
         };
-        assert!(evaluate_local_epoch_compaction(&too_small, None, &cfg).is_none());
+        assert!(evaluate_local_epoch_compaction(&too_small, None, &cfg, None).is_none());
 
         // Case 2: rho = 0.40, alpha = 0.10, beta = 1.0 -> k* = (0.9 * 0.4) / (0.1 * 0.6) = 6.0 <= 6.0 -> triggers
         let triggers = AbsorbedTokenBreakdown {
@@ -1557,8 +1583,8 @@ mod tests {
             evictable_tokens: 120_000,
             ..Default::default()
         };
-        let decision =
-            evaluate_local_epoch_compaction(&triggers, None, &cfg).expect("should trigger at k*=6");
+        let decision = evaluate_local_epoch_compaction(&triggers, None, &cfg, None)
+            .expect("should trigger at k*=6");
         assert!((decision.rho - 0.4).abs() < 1e-6);
         assert!((decision.k_star - 6.0).abs() < 1e-6);
 
@@ -1569,7 +1595,7 @@ mod tests {
             evictable_tokens: 90_000,
             ..Default::default()
         };
-        assert!(evaluate_local_epoch_compaction(&too_expensive, None, &cfg).is_none());
+        assert!(evaluate_local_epoch_compaction(&too_expensive, None, &cfg, None).is_none());
 
         // Case 4: live header with higher alpha=0.25, beta=1.0 lowers k* for rho=0.625:
         // k* = (0.75 * 0.625) / (0.25 * 0.375) = 5.0 <= 6.0 -> triggers!
@@ -1583,15 +1609,16 @@ mod tests {
             interval_remaining_pct: Some(58.0),
             weekly_remaining_pct: Some(89.0),
         };
-        let decision_live = evaluate_local_epoch_compaction(&too_expensive, Some(&live_econ), &cfg)
-            .expect("live economics should unlock compaction");
+        let decision_live =
+            evaluate_local_epoch_compaction(&too_expensive, Some(&live_econ), &cfg, None)
+                .expect("live economics should unlock compaction");
         assert!(decision_live.effort_in_cache_key);
         assert_eq!(decision_live.effective_max_prompt_tokens, Some(135_000));
         assert!((decision_live.k_star - 5.0).abs() < 1e-6);
 
         // Case 5: disabled in config -> None
         cfg.enabled = false;
-        assert!(evaluate_local_epoch_compaction(&triggers, Some(&live_econ), &cfg).is_none());
+        assert!(evaluate_local_epoch_compaction(&triggers, Some(&live_econ), &cfg, None).is_none());
     }
 
     #[test]
@@ -1805,7 +1832,7 @@ mod tests {
         let started = Instant::now();
         let breakdown = analyze_absorbed_tokens(&items, &cfg);
         let t_analyze = started.elapsed();
-        let decision = evaluate_local_epoch_compaction(&breakdown, None, &cfg)
+        let decision = evaluate_local_epoch_compaction(&breakdown, None, &cfg, None)
             .expect("350K transcript should trigger compaction");
         let t_compact_start = Instant::now();
         let result = compact_history_locally(&items, &cfg, None);
@@ -1888,6 +1915,7 @@ mod tests {
             &breakdown,
             Some(&econ),
             &turn.config.local_epoch_compaction,
+            None,
         )
         .expect("should trigger local epoch compaction");
 
@@ -1979,6 +2007,111 @@ spool_outputs = false
         assert_eq!(resolved.keep_recent_steps, 4);
         assert!(!resolved.spool_outputs);
         assert_eq!(resolved.min_output_bytes, 1_024);
+    }
+
+    #[test]
+    fn min_occupancy_ratio_deserializes_with_default_and_clamps() {
+        let defaults = LocalEpochCompactionConfig::default();
+        assert_eq!(defaults.min_occupancy_ratio, 0.40);
+
+        let parse = |table: &str| -> LocalEpochCompactionConfig {
+            let parsed: codex_config::config_toml::ConfigToml =
+                toml::from_str(&format!("[local_epoch_compaction]\n{table}"))
+                    .expect("parse local_epoch_compaction");
+            parsed.local_epoch_compaction.expect("table present").into()
+        };
+
+        // Unset inherits the default; an explicit 0.0 disables the floor.
+        assert_eq!(parse("enabled = true").min_occupancy_ratio, 0.40);
+        assert_eq!(
+            parse("enabled = true\nmin_occupancy_ratio = 0.25").min_occupancy_ratio,
+            0.25
+        );
+        assert_eq!(
+            parse("enabled = true\nmin_occupancy_ratio = 0.0").min_occupancy_ratio,
+            0.0
+        );
+        // Out-of-range and non-finite values are clamped or fall back to the default.
+        assert_eq!(
+            parse("enabled = true\nmin_occupancy_ratio = 1.5").min_occupancy_ratio,
+            1.0
+        );
+        assert_eq!(
+            parse("enabled = true\nmin_occupancy_ratio = -0.5").min_occupancy_ratio,
+            0.0
+        );
+        assert_eq!(
+            parse("enabled = true\nmin_occupancy_ratio = nan").min_occupancy_ratio,
+            0.40
+        );
+    }
+
+    #[test]
+    fn occupancy_floor_skips_local_epoch_below_min_ratio_and_permits_at_or_above() {
+        let cfg = LocalEpochCompactionConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let scope_limit = Some(1_000_000_i64);
+        assert_eq!(
+            min_occupancy_floor_tokens(&cfg, scope_limit),
+            Some(400_000),
+            "40% of a 1M scope limit"
+        );
+        assert_eq!(min_occupancy_floor_tokens(&cfg, None), None);
+        assert_eq!(min_occupancy_floor_tokens(&cfg, Some(0)), None);
+        assert_eq!(
+            min_occupancy_floor_tokens(
+                &LocalEpochCompactionConfig {
+                    min_occupancy_ratio: 0.0,
+                    ..cfg.clone()
+                },
+                scope_limit
+            ),
+            None,
+            "0.0 disables the floor"
+        );
+
+        // 149K / 1M: passes mass and break-even gating but sits below the 400K floor.
+        let below_floor = AbsorbedTokenBreakdown {
+            total_tokens: 149_000,
+            protected_tokens: 49_000,
+            evictable_tokens: 100_000,
+            ..Default::default()
+        };
+        assert!(evaluate_local_epoch_compaction(&below_floor, None, &cfg, scope_limit).is_none());
+        // Without a known scope limit the floor cannot apply.
+        assert!(evaluate_local_epoch_compaction(&below_floor, None, &cfg, None).is_some());
+        assert!(
+            evaluate_local_epoch_compaction(
+                &below_floor,
+                None,
+                &LocalEpochCompactionConfig {
+                    min_occupancy_ratio: 0.0,
+                    ..cfg.clone()
+                },
+                scope_limit
+            )
+            .is_some()
+        );
+
+        // Exactly at the floor (400K / 1M) and above it: permitted.
+        let at_floor = AbsorbedTokenBreakdown {
+            total_tokens: 400_000,
+            protected_tokens: 160_000,
+            evictable_tokens: 240_000,
+            ..Default::default()
+        };
+        let decision = evaluate_local_epoch_compaction(&at_floor, None, &cfg, scope_limit)
+            .expect("occupancy at the floor is permitted");
+        assert_eq!(decision.total_tokens, 400_000);
+        let above_floor = AbsorbedTokenBreakdown {
+            total_tokens: 600_000,
+            protected_tokens: 240_000,
+            evictable_tokens: 360_000,
+            ..Default::default()
+        };
+        assert!(evaluate_local_epoch_compaction(&above_floor, None, &cfg, scope_limit).is_some());
     }
 
     #[test]
@@ -2129,7 +2262,7 @@ spool_outputs = false
             weekly_remaining_pct: None,
         };
         assert!(!subnormal.is_valid());
-        let decision = evaluate_local_epoch_compaction(&breakdown, Some(&subnormal), &cfg)
+        let decision = evaluate_local_epoch_compaction(&breakdown, Some(&subnormal), &cfg, None)
             .expect("falls back to clamped default alpha");
         assert!(decision.alpha >= MIN_ALPHA);
         assert!(decision.k_star.is_finite());
@@ -2390,6 +2523,7 @@ spool_outputs = false
             &breakdown,
             Some(&econ),
             &turn.config.local_epoch_compaction,
+            None,
         )
         .expect("should trigger local epoch compaction");
 

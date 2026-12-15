@@ -13,7 +13,7 @@ pub(super) fn fields(path: &str) -> &'static str {
             "agents allow_login_shell allow_symlinked_codex_home analytics approval_policy approvals_reviewer
             apps apps_mcp_product_sku audio auto_review background_terminal_max_timeout browser_use
             chatgpt_base_url check_for_update_on_startup cli_auth_credentials_store cloud code_mode
-            compact_prompt computer_use continuation_events_path daybreak default_permissions desktop developer_instructions
+            compact_prompt compaction_reasoning_effort computer_use continuation_events_path daybreak default_permissions desktop developer_instructions
             disable_paste_burst experimental_compact_prompt_file experimental_realtime_start_instructions
             experimental_realtime_webrtc_call_base_url experimental_realtime_ws_backend_prompt
             experimental_realtime_ws_base_url experimental_realtime_ws_model
@@ -292,8 +292,9 @@ pub(super) fn fields(path: &str) -> &'static str {
         "profiles.*" => "analytics approval_policy approvals_reviewer chatgpt_base_url experimental_compact_prompt_file
             experimental_use_unified_exec_tool features include_apps_instructions
             include_collaboration_mode_instructions include_environment_context include_environment_context_time
-            include_permissions_instructions js_repl_node_module_dirs js_repl_node_path model model_catalog_json
-            model_instructions_file model_provider model_reasoning_effort model_reasoning_summary
+            compaction_reasoning_effort include_permissions_instructions js_repl_node_module_dirs
+            js_repl_node_path model model_catalog_json model_instructions_file model_provider model_reasoning_effort
+            model_reasoning_summary
             model_verbosity oss_provider personality plan_mode_reasoning_effort sandbox_mode service_tier tools
             tui web_search windows",
         "profiles.*.tools" | "tools" => "experimental_request_user_input update_plan web_search",

@@ -385,8 +385,9 @@ pub(super) enum ErrorRetryOutcome {
 ///
 /// A rate limit is not the model stopping: the plan still has work and the
 /// error carries the server's own deadline. The wait is that deadline, read
-/// from the error itself so no earlier advice can be reused, capped by
-/// [`max_error_wait`], and the count is bounded by [`error_retry_limit`]. The
+/// from the error itself so no earlier advice can be reused. A hint beyond
+/// [`max_error_wait`] ends the turn rather than being shortened to it, and the
+/// count is bounded by [`error_retry_limit`]. The
 /// gate's preconditions and an operator's stop apply here exactly as they do
 /// to a normal end. A decline is returned, not recorded, so the caller writes
 /// one line for the end.
@@ -720,11 +721,6 @@ impl PlanContinuation {
     /// Why the last decision left the turn to end, when the plan had work.
     pub(super) fn last_decline(&self) -> Option<&'static str> {
         self.last_decline
-    }
-
-    /// Waits kept open after a provider error in this turn.
-    pub(super) fn error_retries(&self) -> usize {
-        self.error_retries
     }
 }
 

@@ -1356,10 +1356,6 @@ pub(crate) async fn run_turn(
                 // A provider rate limit is not the model stopping. The stored
                 // plan still has work and the server said when to try again, so
                 // keep the turn open and sample once more instead of ending it.
-                // Bounded by super::plan_continuation.
-                // A provider rate limit is not the model stopping. The stored
-                // plan still has work and the server said when to try again, so
-                // keep the turn open and sample once more instead of ending it.
                 // Bounded by super::plan_continuation, which returns the reason
                 // when it declines, so this arm records the end exactly once.
                 match super::plan_continuation::error_retry(
@@ -1412,12 +1408,6 @@ pub(crate) async fn run_turn(
                     }
                 }
                 let error = e.to_codex_protocol_error();
-                super::plan_continuation::record_end(
-                    &sess,
-                    &turn_context,
-                    super::plan_continuation::end_reason(&e),
-                )
-                .await;
                 sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone(), e.details())
                     .await;
                 sess.track_turn_codex_error(turn_context.as_ref(), &e);

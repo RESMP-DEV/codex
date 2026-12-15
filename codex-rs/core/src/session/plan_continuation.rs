@@ -210,15 +210,30 @@ pub(super) async fn record_end(sess: &Session, turn_context: &TurnContext, reaso
     record_decline(sess, turn_context, reason).await;
 }
 
+/// The unfinished count a decline records, or `None` when nothing is written.
+///
+/// A finished plan is the turn ending as intended, so it gets no line. An
+/// unreadable plan is still an end worth a line: the count is unknown, not
+/// zero. Any other decline with an unreadable plan stays unrecorded, because
+/// whether there was work is exactly what could not be read.
+fn decline_count(unfinished: Option<usize>, reason: &str) -> Option<String> {
+    match unfinished {
+        Some(0) => None,
+        Some(count) => Some(count.to_string()),
+        None if reason == "plan_unreadable" => Some("unknown".to_string()),
+        None => None,
+    }
+}
+
 async fn record_decline_with(
     turn_context: &TurnContext,
     reason: &'static str,
     unfinished: Option<usize>,
 ) {
-    let Some(unfinished) = unfinished else {
+    let Some(unfinished) = decline_count(unfinished, reason) else {
         return;
     };
-    if unfinished == 0 || turn_context.config.continuation_events_path.is_none() {
+    if turn_context.config.continuation_events_path.is_none() {
         return;
     }
     record_decision(
@@ -1257,6 +1272,18 @@ mod tests {
             decide_error_retry(None, Some(3), 0, Some(Duration::ZERO)),
             RetryDecision::Decline("no_retry_hint")
         );
+    }
+
+    #[test]
+    fn a_decline_records_a_count_only_when_there_is_something_to_name() {
+        assert_eq!(decline_count(Some(0), "no_progress"), None);
+        assert_eq!(decline_count(Some(2), "no_progress"), Some("2".to_string()));
+        // The plan could not be read: the end is real, the count is not known.
+        assert_eq!(
+            decline_count(None, "plan_unreadable"),
+            Some("unknown".to_string())
+        );
+        assert_eq!(decline_count(None, "no_progress"), None);
     }
 
     #[test]

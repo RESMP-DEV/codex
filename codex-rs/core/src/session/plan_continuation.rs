@@ -24,6 +24,7 @@ use codex_protocol::plan_tool::StepStatus;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 /// Ceiling on reminders in one turn. The limit starts at twice the unfinished
@@ -494,12 +495,22 @@ pub(super) async fn continuation_item(
     };
     if plan.is_none() {
         // No plan file: nothing to continue, and no need to walk the history.
-        state.due(None, last_message, 0);
+        state.due_in_turn(None, last_message, 0, 0, false);
         return None;
     }
-    let tool_calls = sess.external_tool_call_count().await;
+    let (tool_calls, turn_progress_calls, newest_user_message) =
+        sess.turn_progress_snapshot().await;
+    let operator_question = newest_user_message
+        .as_deref()
+        .is_some_and(is_operator_question);
     let unfinished = Some(plan.as_ref().map_or(0, unfinished_count));
-    let body = match state.due(plan.as_ref(), last_message, tool_calls) {
+    let body = match state.due_in_turn(
+        plan.as_ref(),
+        last_message,
+        tool_calls,
+        turn_progress_calls,
+        operator_question,
+    ) {
         Some(body) => body,
         None => {
             // Only an end with unfinished steps is worth a record; a finished
@@ -547,6 +558,7 @@ fn is_progress_call(item: &ResponseItem) -> bool {
 impl Session {
     /// Number of tool calls recorded in the thread's history other than
     /// `update_plan`, which edits the plan instead of doing work.
+    #[cfg(test)]
     pub(super) async fn external_tool_call_count(&self) -> usize {
         self.state
             .lock()
@@ -555,6 +567,52 @@ impl Session {
             .raw_items()
             .filter(|item| is_progress_call(item))
             .count()
+    }
+
+    /// Number of progress tool calls made after the newest operator message,
+    /// so a prior turn's work is not mistaken for work in this one. All
+    /// progress calls count when the history holds no operator message.
+    #[cfg(test)]
+    pub(super) async fn turn_progress_call_count(&self) -> usize {
+        let state = self.state.lock().await;
+        let mut calls = 0usize;
+        for item in state.history.raw_items().rev() {
+            if is_operator_user_message(item) {
+                // The newest operator message ends the turn-scoped count:
+                // nothing older than it belongs to this turn.
+                break;
+            } else if is_progress_call(item) {
+                calls += 1;
+            }
+        }
+        calls
+    }
+
+    /// One locked pass over the history: the tool-call count, the turn's
+    /// progress-call count, and the newest operator message, read together.
+    ///
+    /// The three answers come from the same walk, so the history is locked
+    /// once and nothing is copied into a `Vec` on the way.
+    pub(super) async fn turn_progress_snapshot(&self) -> (usize, usize, Option<String>) {
+        let state = self.state.lock().await;
+        let mut tool_calls = 0usize;
+        let mut turn_progress_calls = 0usize;
+        let mut newest_user_message: Option<String> = None;
+        let mut seen_operator = false;
+        for item in state.history.raw_items().rev() {
+            if newest_user_message.is_none() && is_operator_user_message(item) {
+                newest_user_message = operator_message_text(item);
+                seen_operator = true;
+            } else if is_progress_call(item) {
+                tool_calls += 1;
+                // Anything seen before the newest operator message in this
+                // reverse walk came after it in the history.
+                if !seen_operator {
+                    turn_progress_calls += 1;
+                }
+            }
+        }
+        (tool_calls, turn_progress_calls, newest_user_message)
     }
 
     /// The newest user message that is the operator's own words, or the
@@ -567,24 +625,45 @@ impl Session {
             .history
             .raw_items()
             .rev()
-            .find_map(|item| {
-                let ResponseItem::Message { role, content, .. } = item else {
-                    return None;
-                };
-                if role != "user" {
-                    return None;
-                }
-                let text: String = content
-                    .iter()
-                    .filter_map(|part| match part {
-                        ContentItem::InputText { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                (text.starts_with("<turn_aborted>") || crate::context::is_operator_message(item))
-                    .then_some(text)
-            })
+            .filter(|item| is_operator_user_message(item))
+            .find_map(operator_message_text)
     }
+}
+
+/// The operator's own words in one history item, when it carries any.
+fn operator_message_text(item: &ResponseItem) -> Option<String> {
+    match item {
+        ResponseItem::Message { content, .. } => Some(
+            content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentItem::InputText { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>(),
+        ),
+        _ => None,
+    }
+}
+
+/// Whether one history item is the operator's own words, or the marker of an
+/// interrupted turn. Injected blocks, including this module's own reminders,
+/// are not operator words.
+fn is_operator_user_message(item: &ResponseItem) -> bool {
+    let ResponseItem::Message { role, content, .. } = item else {
+        return false;
+    };
+    if role != "user" {
+        return false;
+    }
+    let text: String = content
+        .iter()
+        .filter_map(|part| match part {
+            ContentItem::InputText { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    text.starts_with("<turn_aborted>") || crate::context::is_operator_message(item)
 }
 
 /// Whether the operator's newest message ends the work. The continuation
@@ -630,12 +709,227 @@ fn is_explicit_stop(text: &str) -> bool {
     .any(|phrase| rest.starts_with(phrase))
 }
 
+/// Whether the operator's newest message is a question rather than an
+/// instruction. A trailing question mark is the direct case; the openings
+/// cover decision questions and question-shaped wh-openings. An imperative
+/// that merely addresses the operator ("Finish the plan without waiting for
+/// me.") is work and stays work, and so is a sentence that merely starts
+/// with a wh-word ("What remains is step two; implement it now.").
+fn is_operator_question(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.ends_with('?') {
+        return true;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let mut rest = lowered.as_str();
+    for _ in 0..2 {
+        let stripped = ["please", "okay", "ok"].iter().find_map(|filler| {
+            let after = rest.strip_prefix(filler)?;
+            let trimmed = after.trim_start_matches(|c: char| !c.is_alphanumeric());
+            (trimmed.len() != after.len()).then_some(trimmed)
+        });
+        match stripped {
+            Some(trimmed) => rest = trimmed,
+            None => break,
+        }
+    }
+    [
+        "can you",
+        "could you",
+        "could we",
+        "would you",
+        "would we",
+        "will you",
+        "should i",
+        "should we",
+        "do you",
+        "do we",
+        "did you",
+        "did we",
+        "does this",
+        "is this",
+        "is there",
+        "are you",
+        "are we",
+        "are there",
+        "have you",
+        "have we",
+        "what is",
+        "what are",
+        "what was",
+        "what were",
+        "what's",
+        "what do",
+        "what does",
+        "what did",
+        "what would",
+        "what should",
+        "what can",
+        "what could",
+        "what will",
+        "why is",
+        "why are",
+        "why was",
+        "why were",
+        "why did",
+        "why does",
+        "why do",
+        "why would",
+        "why should",
+        "how is",
+        "how are",
+        "how do",
+        "how does",
+        "how did",
+        "how would",
+        "how should",
+        "how can",
+        "how could",
+        "how to",
+        "how's",
+        "when is",
+        "when are",
+        "when will",
+        "when should",
+        "when did",
+        "when would",
+        "where is",
+        "where are",
+        "where did",
+        "where should",
+        "where do",
+        "which is",
+        "which are",
+        "which one",
+        "which step",
+        "which option",
+        "which should",
+        "which would",
+        "who is",
+        "who are",
+        "who should",
+        "who would",
+    ]
+    .iter()
+    .any(|opening| {
+        rest.strip_prefix(opening).is_some_and(|tail| {
+            tail.is_empty() || !tail.starts_with(|c: char| c.is_ascii_alphanumeric())
+        })
+    })
+}
+
+/// Whether an unfinished step declares the work blocked on an operator
+/// decision, input, or approval. "Fix blocked requests" names ordinary
+/// engineering work and does not match: the wording must pair a blocker
+/// phrase with the operator side of the decision, and the operator side must
+/// sit inside the clause the blocker phrase governs as an explicit decision
+/// wording: an operator, human, or user (or "you"/"your") paired with a
+/// decision noun, or named as the source of the block ("from operator",
+/// "by the user"). "Blocked on upstream fix, assign to me" is a blocker
+/// clause without an operator decision in it, so it does not match, and
+/// neither does "Blocked on the human verification bug": there the human is
+/// the name of the work, not the side making a decision.
+fn declares_operator_blocker(text: &str) -> bool {
+    let lowered = squeeze(text).to_ascii_lowercase();
+    let mut rest = lowered.as_str();
+    let mut tagged_blocked = false;
+    if let Some(after) = rest.strip_prefix('[')
+        && let Some(end) = after.find(']')
+    {
+        tagged_blocked = after[..end] == *"blocked";
+        rest = after[end + 1..].trim_start();
+    }
+    let blocker_phrases = [
+        "blocked on",
+        "blocked by",
+        "blocked:",
+        "waiting on",
+        "waiting for",
+        "awaiting",
+    ];
+    // The earliest blocker phrase governs the clause that follows it.
+    let blocker_at = blocker_phrases
+        .iter()
+        .filter_map(|phrase| rest.find(phrase).map(|index| (index, phrase.len())))
+        .min_by_key(|(index, _)| *index);
+    let clause = match blocker_at {
+        Some((index, len)) => &rest[index + len..],
+        // A tagged `[blocked]` step with no explicit blocker phrase: the
+        // clause after the tag is the blocker clause.
+        None if tagged_blocked => rest,
+        None => return false,
+    };
+    // The clause ends at the first clause punctuation.
+    let clause = clause
+        .split(|c: char| matches!(c, ',' | ';' | '.' | ':'))
+        .next()
+        .unwrap_or("");
+    OPERATOR_DECISION_PHRASES
+        .iter()
+        .any(|phrase| contains_bounded(clause, phrase))
+}
+
+/// The sides that make a decision on the operator's behalf.
+const DECISION_ACTORS: [&str; 3] = ["operator", "human", "user"];
+
+/// What those sides are asked to give.
+const DECISION_NOUNS: [&str; 7] = [
+    "decision",
+    "input",
+    "approval",
+    "clarification",
+    "confirmation",
+    "response",
+    "choice",
+];
+
+/// Every explicit wording that names an operator decision, each matched as
+/// a whole phrase: an actor paired with a decision noun ("operator
+/// approval"), the same nouns addressed to the reader ("your input"), the
+/// actor named as the source of the block ("from the user", "by operator"),
+/// and "you to" ("blocked until you to choose").
+static OPERATOR_DECISION_PHRASES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let mut phrases = Vec::new();
+    for actor in DECISION_ACTORS {
+        for noun in DECISION_NOUNS {
+            phrases.push(format!("{actor} {noun}"));
+        }
+        for preposition in ["from", "by"] {
+            phrases.push(format!("{preposition} {actor}"));
+            phrases.push(format!("{preposition} the {actor}"));
+        }
+    }
+    for noun in DECISION_NOUNS {
+        phrases.push(format!("your {noun}"));
+    }
+    phrases.push("you to".to_string());
+    phrases
+});
+
+/// Whether `text` contains `phrase` with both ends bounded by the start or
+/// end of the text or a non-ASCII-alphanumeric character (the same boundary
+/// rule the question openings use), so a phrase never matches inside a
+/// longer word.
+fn contains_bounded(text: &str, phrase: &str) -> bool {
+    text.match_indices(phrase).any(|(index, _)| {
+        let before_bounded = text[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_bounded = text[index + phrase.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        before_bounded && after_bounded
+    })
+}
+
 #[derive(Debug, Default)]
 pub(super) struct PlanContinuation {
     reminders: usize,
     error_retries: usize,
     limit: usize,
-    steps_at_last_reminder: Option<String>,
+    steps_at_last_reminder: Option<Vec<(StepStatus, String)>>,
     tool_calls_at_last_reminder: usize,
     last_message_reminded: Option<String>,
     /// Why the last decision left the turn to end, when the plan had work.
@@ -652,17 +946,43 @@ impl PlanContinuation {
     ///
     /// `tool_calls` counts the tool calls in the thread's history other than
     /// `update_plan`, so a plan edit alone does not count as progress.
+    #[cfg(test)]
     pub(super) fn due(
         &mut self,
         plan: Option<&PlanDocument>,
         last_message: Option<&str>,
         tool_calls: usize,
     ) -> Option<String> {
-        let unfinished: Vec<(&StepStatus, &str)> = plan
+        self.due_in_turn(plan, last_message, tool_calls, usize::MAX, false)
+    }
+
+    /// [`Self::due`] with the current turn's context: how many progress tool
+    /// calls were made after the newest operator message, and whether that
+    /// message was a question. A first reminder requires work in the turn
+    /// when the operator asked a question, and a plan that already declares
+    /// an operator blocker ends the turn without one.
+    pub(super) fn due_in_turn(
+        &mut self,
+        plan: Option<&PlanDocument>,
+        last_message: Option<&str>,
+        tool_calls: usize,
+        turn_progress_calls: usize,
+        operator_question: bool,
+    ) -> Option<String> {
+        let unfinished: Vec<(StepStatus, String)> = plan
             .into_iter()
             .flat_map(|plan| plan.steps.iter())
             .filter(|step| !matches!(step.status, StepStatus::Completed))
-            .map(|step| (&step.status, step.step.as_str()))
+            .map(|step| (step.status.clone(), step.step.clone()))
+            .collect();
+        // The snapshot holds every step, not only the unfinished ones: a
+        // completion is progress only when the same step text was unfinished
+        // before, and that cannot be told from a deleted step without the
+        // completed ones.
+        let all_steps: Vec<(StepStatus, String)> = plan
+            .into_iter()
+            .flat_map(|plan| plan.steps.iter())
+            .map(|step| (step.status.clone(), squeeze(&step.step)))
             .collect();
         if unfinished.is_empty() {
             // A finished plan resets the counter: later work in the same turn
@@ -671,16 +991,34 @@ impl PlanContinuation {
             return None;
         }
 
-        let steps = signature(&unfinished);
+        let blocked_on_operator = unfinished
+            .iter()
+            .any(|(_, step)| declares_operator_blocker(step));
         // Twice the unfinished steps, so every remaining step gets a second
         // pass. A plan that grows after the first reminder gets the larger
         // allowance.
         let wanted = (unfinished.len().saturating_mul(2)).clamp(MIN_REMINDERS, MAX_REMINDERS);
         if self.reminders == 0 {
             self.limit = wanted;
+            // A question with no work in the turn is not a moment the plan
+            // can advance, and neither is a plan that already names the
+            // operator as the blocker.
+            if turn_progress_calls == 0 {
+                if operator_question {
+                    self.last_decline = Some("operator_question");
+                    return None;
+                }
+                if blocked_on_operator {
+                    self.last_decline = Some("blocked_on_operator");
+                    return None;
+                }
+            }
         } else {
             self.limit = self.limit.max(wanted);
-            let plan_advanced = self.steps_at_last_reminder.as_deref() != Some(steps.as_str());
+            let plan_advanced = self
+                .steps_at_last_reminder
+                .as_ref()
+                .is_some_and(|previous| plan.is_some_and(|doc| plan_advanced(previous, doc)));
             // Only an increase is progress. The count is over the whole
             // history, which a compaction replaces: a drop means the history
             // was rewritten, not that nothing ran, so the baseline moves with
@@ -692,6 +1030,12 @@ impl PlanContinuation {
             let said_the_same_thing = last_message.is_some_and(|message| {
                 Some(squeeze(message).as_str()) == self.last_message_reminded.as_deref()
             });
+            // The model answered the reminder by renaming the blocker instead
+            // of working: a second reminder buys another rename.
+            if blocked_on_operator && !tools_ran {
+                self.last_decline = Some("blocked_on_operator");
+                return None;
+            }
             // Without progress a further reminder only buys the same reply.
             if !plan_advanced && !tools_ran {
                 self.last_decline = Some("no_progress");
@@ -709,10 +1053,14 @@ impl PlanContinuation {
         }
 
         self.reminders += 1;
-        self.steps_at_last_reminder = Some(steps);
+        self.steps_at_last_reminder = Some(all_steps);
         self.tool_calls_at_last_reminder = tool_calls;
         self.last_message_reminded = last_message.map(squeeze);
-        Some(render(&unfinished))
+        let render_steps: Vec<(&StepStatus, &str)> = unfinished
+            .iter()
+            .map(|(status, step)| (status, step.as_str()))
+            .collect();
+        Some(render(&render_steps))
     }
 
     /// Reminders issued so far in this turn.
@@ -726,13 +1074,71 @@ impl PlanContinuation {
     }
 }
 
-/// The unfinished steps with their statuses, independent of save timestamps.
-fn signature(unfinished: &[(&StepStatus, &str)]) -> String {
-    unfinished
+/// Whether the plan moved forward since the last reminder, read from the
+/// steps themselves, compared per step text.
+///
+/// Only a real promotion counts: a step that was unfinished and is now
+/// completed, or a step that was pending and is now in progress. A step that
+/// was deleted, reworded, or replaced by a different step is not progress, and
+/// neither is adding a step or demoting in-progress work back to pending.
+fn plan_advanced(previous: &[(StepStatus, String)], plan: &PlanDocument) -> bool {
+    let now: Vec<(StepStatus, String)> = plan
+        .steps
         .iter()
-        .map(|(status, step)| format!("{status:?}|{}", squeeze(step)))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|step| (step.status.clone(), squeeze(&step.step)))
+        .collect();
+    // Every distinct step text the plan had at the last reminder, in the
+    // order it was first seen.
+    let mut texts: Vec<&str> = Vec::new();
+    for (_, text) in previous {
+        if !texts.contains(&text.as_str()) {
+            texts.push(text.as_str());
+        }
+    }
+    for text in texts {
+        let prev_pending = status_count(previous, text, |status| {
+            matches!(status, StepStatus::Pending)
+        });
+        let prev_in_progress = status_count(previous, text, |status| {
+            matches!(status, StepStatus::InProgress)
+        });
+        let prev_completed = status_count(previous, text, |status| {
+            matches!(status, StepStatus::Completed)
+        });
+        let now_pending = status_count(&now, text, |status| matches!(status, StepStatus::Pending));
+        let now_in_progress = status_count(&now, text, |status| {
+            matches!(status, StepStatus::InProgress)
+        });
+        let now_completed =
+            status_count(&now, text, |status| matches!(status, StepStatus::Completed));
+        // A step that was unfinished and now carries the same text as
+        // completed is done. The unfinished count for the text must also
+        // drop: adding a Completed copy while the unfinished copy stays as
+        // it was leaves the work where it was.
+        if now_completed > prev_completed
+            && (now_pending + now_in_progress) < (prev_pending + prev_in_progress)
+        {
+            return true;
+        }
+        // A step that was pending and now carries the same text as in
+        // progress has started.
+        if now_in_progress > prev_in_progress && now_pending < prev_pending {
+            return true;
+        }
+    }
+    false
+}
+
+/// How many steps with the given text carry the status the predicate names.
+fn status_count(
+    steps: &[(StepStatus, String)],
+    text: &str,
+    matches_status: impl Fn(&StepStatus) -> bool,
+) -> usize {
+    steps
+        .iter()
+        .filter(|(status, step)| step.as_str() == text && matches_status(status))
+        .count()
 }
 
 fn squeeze(text: &str) -> String {
@@ -1317,6 +1723,390 @@ mod tests {
             decide_error_retry(None, Some(3), 0, Some(Duration::ZERO)),
             RetryDecision::Decline("no_retry_hint")
         );
+    }
+
+    #[test]
+    fn a_reworded_or_demoted_plan_is_not_progress_without_tools() {
+        let plan = document(&[("Second", StepStatus::Pending)]);
+        let mut continuation = PlanContinuation::new();
+        assert!(
+            continuation
+                .due(Some(&plan), Some("Starting on step two."), 5)
+                .is_some()
+        );
+
+        // Rewording the step changes no status: it is not progress.
+        let reworded = document(&[("Step two, reworded", StepStatus::Pending)]);
+        assert_eq!(
+            continuation.due(Some(&reworded), Some("Step two, reworded."), 5),
+            None
+        );
+
+        // Demoting in-progress work back to pending is not progress either.
+        let mut continuation = PlanContinuation::new();
+        let started = document(&[("Second", StepStatus::InProgress)]);
+        assert!(
+            continuation
+                .due(Some(&started), Some("Working on step two."), 5)
+                .is_some()
+        );
+        let demoted = document(&[("Second", StepStatus::Pending)]);
+        assert_eq!(
+            continuation.due(Some(&demoted), Some("Moving it back to pending."), 5),
+            None
+        );
+    }
+
+    #[test]
+    fn a_pending_step_moved_to_in_progress_is_progress_without_tools() {
+        let previous = document(&[
+            ("First", StepStatus::Completed),
+            ("Second", StepStatus::Pending),
+        ]);
+        let mut continuation = PlanContinuation::new();
+        assert!(
+            continuation
+                .due(Some(&previous), Some("Beginning step two."), 5)
+                .is_some()
+        );
+        let started = document(&[
+            ("First", StepStatus::Completed),
+            ("Second", StepStatus::InProgress),
+        ]);
+        assert!(
+            continuation
+                .due(Some(&started), Some("Step two is under way."), 5)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_operator_question_with_no_work_in_the_turn_ends_the_turn() {
+        let plan = document(&[("Second", StepStatus::Pending)]);
+        let mut continuation = PlanContinuation::new();
+        // Prior turns may have made progress calls; the turn-scoped count is
+        // what gates the first reminder.
+        assert_eq!(
+            continuation.due_in_turn(Some(&plan), Some("I can clarify."), 40, 0, true),
+            None
+        );
+        assert_eq!(continuation.last_decline(), Some("operator_question"));
+
+        // Work in the turn keeps the continuation even on a question.
+        let mut continuation = PlanContinuation::new();
+        assert!(
+            continuation
+                .due_in_turn(Some(&plan), Some("I can clarify."), 40, 2, true)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_operator_question_helper_sees_questions_and_not_imperatives() {
+        for text in [
+            "Can you finish the plan?",
+            "what is left to do",
+            "what are the remaining steps",
+            "how do I run the checks",
+            "which step failed",
+            "What would you do next?",
+            "Should we drop the failing step",
+        ] {
+            assert!(is_operator_question(text), "{text}");
+        }
+        for text in [
+            "Finish the plan without waiting for me.",
+            "Fix the build and run the tests.",
+            "Continue with step two.",
+            "However, keep going and finish the remaining steps.",
+            "Whatever is left, implement it now.",
+            "Explain why the build fails and fix it",
+            "Tell me when done and keep going.",
+            "What remains is step two; implement it now.",
+            "Which tests fail is unknown; continue anyway.",
+            "How the parser works is irrelevant; finish the plan.",
+        ] {
+            assert!(!is_operator_question(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_deleted_unfinished_step_is_not_progress() {
+        let previous = document(&[
+            ("First", StepStatus::Pending),
+            ("Second", StepStatus::Pending),
+        ]);
+        let mut continuation = PlanContinuation::new();
+        assert!(
+            continuation
+                .due(Some(&previous), Some("Starting on step one."), 5)
+                .is_some()
+        );
+        // The step is gone, not done: fewer unfinished steps is not progress.
+        let deleted = document(&[("Second", StepStatus::Pending)]);
+        assert_eq!(
+            continuation.due(Some(&deleted), Some("Dropped the first step."), 5),
+            None
+        );
+        assert_eq!(continuation.last_decline(), Some("no_progress"));
+    }
+
+    #[test]
+    fn a_replaced_pending_step_is_not_progress() {
+        let previous = document(&[("First", StepStatus::Pending)]);
+        let mut continuation = PlanContinuation::new();
+        assert!(
+            continuation
+                .due(Some(&previous), Some("Starting on step one."), 5)
+                .is_some()
+        );
+        // A different step is in progress: the pending step was replaced, not
+        // started.
+        let replaced = document(&[("Second", StepStatus::InProgress)]);
+        assert_eq!(
+            continuation.due(Some(&replaced), Some("Replaced the first step."), 5),
+            None
+        );
+        assert_eq!(continuation.last_decline(), Some("no_progress"));
+    }
+
+    #[test]
+    fn an_unchanged_duplicate_step_is_not_progress() {
+        let previous = document(&[
+            ("Step", StepStatus::Completed),
+            ("Step", StepStatus::Pending),
+        ]);
+        let mut continuation = PlanContinuation::new();
+        assert!(
+            continuation
+                .due(Some(&previous), Some("Working on the step."), 5)
+                .is_some()
+        );
+        // The same statuses on the same texts: nothing moved.
+        assert_eq!(
+            continuation.due(Some(&previous), Some("Still on the step."), 5),
+            None
+        );
+        assert_eq!(continuation.last_decline(), Some("no_progress"));
+    }
+
+    #[test]
+    fn a_completed_step_is_progress_even_when_a_step_is_added() {
+        let previous = document(&[("First", StepStatus::InProgress)]);
+        let mut continuation = PlanContinuation::new();
+        assert!(
+            continuation
+                .due(Some(&previous), Some("Working on step one."), 5)
+                .is_some()
+        );
+        let advanced = document(&[
+            ("First", StepStatus::Completed),
+            ("Second", StepStatus::Pending),
+        ]);
+        assert!(
+            continuation
+                .due(Some(&advanced), Some("Step one is done."), 5)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_ordinary_blocker_clause_is_not_an_operator_blocker() {
+        // The blocker clause names no operator decision, so the step is
+        // ordinary engineering work.
+        assert!(!declares_operator_blocker(
+            "Blocked on upstream fix, assign to me"
+        ));
+        assert!(!declares_operator_blocker(
+            "Waiting for CI, ping me when green"
+        ));
+        assert!(!declares_operator_blocker(
+            "Blocked: fix the user login flow"
+        ));
+        assert!(!declares_operator_blocker(
+            "Waiting on my test fixture to build"
+        ));
+    }
+
+    #[tokio::test]
+    async fn turn_progress_call_count_ignores_prior_turns() {
+        let (session, turn_context) = super::super::tests::make_session_and_context().await;
+        let user_msg = |text: &str| ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: text.to_string(),
+            }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        };
+        let exec_call = |id: &str| ResponseItem::FunctionCall {
+            name: "exec_command".to_string(),
+            namespace: None,
+            arguments: "{}".to_string(),
+            call_id: id.to_string(),
+            id: None,
+            status: None,
+            encrypted_content: None,
+            encrypted_function_args: None,
+            internal_chat_message_metadata_passthrough: None,
+        };
+        session
+            .record_conversation_items(
+                &turn_context,
+                turn_context.model_info(),
+                &[
+                    user_msg("Fix the build."),
+                    exec_call("c1"),
+                    exec_call("c2"),
+                    user_msg("Wait, did we check why X failed?"),
+                ],
+            )
+            .await;
+        assert_eq!(session.external_tool_call_count().await, 2);
+        assert_eq!(session.turn_progress_call_count().await, 0);
+        // The one-pass snapshot answers the same questions at once.
+        let (tool_calls, turn_progress_calls, newest) = session.turn_progress_snapshot().await;
+        assert_eq!(tool_calls, 2);
+        assert_eq!(turn_progress_calls, 0);
+        assert_eq!(newest.as_deref(), Some("Wait, did we check why X failed?"));
+
+        // A compaction summary appended after the operator question must not
+        // mask the question.
+        let summary: ResponseItem = crate::context::ContextualUserFragment::into(
+            crate::context::CompactionSummary::new("Two steps remain."),
+        );
+        session
+            .record_conversation_items(&turn_context, turn_context.model_info(), &[summary])
+            .await;
+        let (_, _, newest_after_compaction) = session.turn_progress_snapshot().await;
+        assert_eq!(
+            newest_after_compaction.as_deref(),
+            Some("Wait, did we check why X failed?")
+        );
+    }
+
+    #[test]
+    fn an_operator_blocker_declines_without_new_tools() {
+        let working = document(&[("Run the checks", StepStatus::Pending)]);
+        let mut continuation = PlanContinuation::new();
+        assert!(
+            continuation
+                .due(Some(&working), Some("Running the checks."), 5)
+                .is_some()
+        );
+
+        // The model renamed the step to name an operator blocker instead of
+        // working: no second reminder.
+        let blocked = document(&[(
+            "[pending] Blocked on an operator decision: which database to use",
+            StepStatus::Pending,
+        )]);
+        assert_eq!(
+            continuation.due(Some(&blocked), Some("Blocked on the operator."), 5),
+            None
+        );
+        assert_eq!(continuation.last_decline(), Some("blocked_on_operator"));
+
+        // Ordinary engineering wording is not an operator blocker.
+        assert!(!declares_operator_blocker("Fix blocked requests"));
+        assert!(!declares_operator_blocker(
+            "Blocked: fix the flaky retry loop"
+        ));
+        assert!(declares_operator_blocker(
+            "Blocked on an operator decision: which database to use"
+        ));
+        assert!(declares_operator_blocker(
+            "[blocked] waiting for user approval"
+        ));
+
+        // A plan that declares the blocker before any reminder ends the turn
+        // immediately when the turn itself made no progress calls.
+        let mut fresh = PlanContinuation::new();
+        assert_eq!(
+            fresh.due_in_turn(Some(&blocked), Some("Blocked."), 0, 0, false),
+            None
+        );
+        assert_eq!(fresh.last_decline(), Some("blocked_on_operator"));
+    }
+
+    #[test]
+    fn engineering_blockers_naming_a_person_or_approval_are_not_operator_blockers() {
+        // The work is named by the noun; nobody is asked to decide anything.
+        for text in [
+            "Blocked on the human verification bug",
+            "Blocked on an operator precedence fix",
+            "Waiting on the approval-service outage",
+            "Awaiting clarification of the spec from the design doc",
+            "Blocked on confirmation email delivery",
+        ] {
+            assert!(
+                !declares_operator_blocker(text),
+                "{text} is engineering work, not an operator decision"
+            );
+        }
+        // Explicit decision wordings still count.
+        for text in [
+            "Blocked on operator approval",
+            "Waiting for human confirmation",
+            "Waiting for your input",
+            "Blocked on user decision",
+            "Awaiting your choice",
+            "[blocked] waiting for user approval",
+            "Blocked on an operator decision: which database to use",
+            "Awaiting sign-off by the human",
+            "Waiting on a response from the user",
+            "Blocked on you to choose a database",
+        ] {
+            assert!(
+                declares_operator_blocker(text),
+                "{text} names an operator decision"
+            );
+        }
+    }
+
+    #[test]
+    fn a_duplicate_completed_step_is_not_progress() {
+        let pending = [(StepStatus::Pending, "Run the checks".to_string())];
+        let in_progress = [(StepStatus::InProgress, "Run the checks".to_string())];
+        // A second, Completed copy is added while the unfinished copy stays.
+        let duplicated_pending = document(&[
+            ("Run the checks", StepStatus::Pending),
+            ("Run the checks", StepStatus::Completed),
+        ]);
+        let duplicated_in_progress = document(&[
+            ("Run the checks", StepStatus::InProgress),
+            ("Run the checks", StepStatus::Completed),
+        ]);
+        assert!(!plan_advanced(&pending, &duplicated_pending));
+        assert!(!plan_advanced(&in_progress, &duplicated_in_progress));
+        // A Completed copy added beside two still-unfinished copies: the
+        // unfinished count did not drop and nothing started.
+        let tripled = document(&[
+            ("Run the checks", StepStatus::Pending),
+            ("Run the checks", StepStatus::InProgress),
+            ("Run the checks", StepStatus::Completed),
+        ]);
+        assert!(!plan_advanced(&pending, &tripled));
+
+        // The unfinished copy actually finishing still counts.
+        let done = document(&[("Run the checks", StepStatus::Completed)]);
+        assert!(plan_advanced(&pending, &done));
+        assert!(plan_advanced(&in_progress, &done));
+        // Two unfinished copies, one of which finishes: the count drops.
+        let twice = document(&[
+            ("Run the checks", StepStatus::Completed),
+            ("Run the checks", StepStatus::Completed),
+        ]);
+        assert!(plan_advanced(
+            &[
+                (StepStatus::Pending, "Run the checks".to_string()),
+                (StepStatus::InProgress, "Run the checks".to_string()),
+            ],
+            &twice
+        ));
     }
 
     #[test]

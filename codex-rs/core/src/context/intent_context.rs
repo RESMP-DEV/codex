@@ -10,6 +10,7 @@ use super::ContextualUserFragment;
 use super::contextual_user_message::is_contextual_user_fragment;
 use crate::intent_store::IntentAsk;
 use crate::intent_store::MAX_INTENT_ANCHOR_BYTES;
+use crate::intent_store::MAX_INTENT_ANCHOR_TOKENS;
 use crate::plan_store::PlanDocument;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::models::ContentItem;
@@ -21,34 +22,60 @@ use codex_protocol::models::input_text;
 pub(crate) const INTENT_REMINDER: &str =
     "Do not drop earlier asks when addressing the latest message.";
 
-/// Maximum byte size of one normalized operator ask as the block renders it.
-const MAX_ASK_BYTES: usize = 240;
+/// Maximum byte size of one normalized operator ask as it is stored, compared,
+/// and rendered.
+///
+/// It is a quarter of the anchor's whole budget, so one large pasted ask
+/// cannot consume the anchor and evict the root and the other asks. Asks under
+/// this size (the 900-byte ask and the 300-byte shared-prefix asks in the
+/// tests) are stored and rendered verbatim.
+const MAX_STORED_ASK_BYTES: usize = MAX_INTENT_ANCHOR_BYTES / 4;
 
-/// Maximum byte size of one normalized operator ask as it is stored and
-/// compared. It is the anchor's whole cap, not the render width: two asks that
-/// share their first 240 bytes are different asks when one of them ends with a
-/// correction, and a key that cuts the tail would drop the newer one.
-const MAX_STORED_ASK_BYTES: usize = MAX_INTENT_ANCHOR_BYTES;
-
-/// Number of most recent distinct asks kept beside the root ask.
-const RECENT_ASK_LIMIT: usize = 3;
-
-/// Upper bound on asks held while one thread's history is scanned. Only the
-/// root and the newest few reach the anchor, so the middle of a long thread is
-/// dropped as the scan runs; the first entry is kept because it is the root
-/// when nothing is stored yet.
-const MAX_SCANNED_ASKS: usize = 64;
+/// Working cap for the bytes retained while the thread is scanned.
+///
+/// The scan collects asks before the budget of the anchor is applied, so a
+/// long thread must not materialize the whole thread's text in memory. The
+/// cap is twice the anchor budget: the oldest non-root ask is dropped once
+/// the retained bytes exceed it.
+const MAX_SCAN_RETAINED_BYTES: usize = MAX_INTENT_ANCHOR_BYTES * 2;
 
 /// Minimum normalized length for text to count as an operator ask. Short
 /// imperatives ("Fix the bug", "Ship it now") are operator asks.
 const MIN_ASK_CHARS: usize = 8;
 
-/// Whether an item is an operator message: user role, not an injected block.
+/// Whether an item is an operator message: user role, not an injected block
+/// or compaction summary.
 pub(crate) fn is_operator_message(item: &ResponseItem) -> bool {
-    let ResponseItem::Message { role, content, .. } = item else {
+    let ResponseItem::Message {
+        role,
+        content,
+        internal_chat_message_metadata_passthrough,
+        ..
+    } = item
+    else {
         return false;
     };
-    role == "user" && !content.iter().any(is_contextual_user_fragment)
+    if role != "user" {
+        return false;
+    }
+    let is_compaction_summary = internal_chat_message_metadata_passthrough
+        .as_ref()
+        .and_then(|metadata| metadata.content_item_kinds.as_ref())
+        .is_some_and(|kinds| {
+            kinds
+                .iter()
+                .any(|kind| kind.0 == super::CompactionSummary::KIND)
+        });
+    if is_compaction_summary {
+        return false;
+    }
+    !content.iter().any(|part| {
+        is_contextual_user_fragment(part)
+            || matches!(
+                part,
+                ContentItem::InputText { text } if crate::compact::is_summary_message(text)
+            )
+    })
 }
 
 /// Whether text carries the anchor's own marker in any form or case. Such text
@@ -72,10 +99,14 @@ fn contains_anchor_marker(text: &str) -> bool {
 /// asks that were already windowed out come back and displace newer ones on
 /// alternate turns.
 ///
-/// The result keeps the first operator ask (thread root objective) plus the
-/// most recent [`RECENT_ASK_LIMIT`] distinct asks that fit in
-/// [`MAX_INTENT_ANCHOR_BYTES`], chosen newest first so the cap never starves
-/// the latest ask. A later ask is dropped when a `Completed` plan step covers
+/// The result keeps every outstanding distinct ask, oldest first. There is no
+/// recency window: the ask that defines the work often arrives in the middle
+/// of a thread, after the root and before the latest corrections, and a
+/// window of the newest few evicts exactly that ask. Only when the asks exceed
+/// [`MAX_INTENT_ANCHOR_BYTES`] or [`MAX_INTENT_ANCHOR_TOKENS`] are the
+/// non-root asks dropped, chosen newest first so the cap never starves the
+/// latest ask. An ask that does not fit is skipped, not a stop: a smaller
+/// older ask that still fits stays in the anchor. A later ask is dropped when a `Completed` plan step covers
 /// every significant token of it, so a completed ask leaves the anchor while
 /// the root stays pinned; a step that merely shares words with an ask does not
 /// retire it. Injected blocks, assistant messages, pure acknowledgments,
@@ -86,26 +117,40 @@ pub(crate) fn extract_operator_asks(
     plan: Option<&PlanDocument>,
     stored: &[IntentAsk],
 ) -> Vec<IntentAsk> {
+    select_asks(scan_operator_asks(items, plan, stored))
+}
+
+/// Scans the thread and returns every distinct outstanding ask, oldest first.
+///
+/// The scan keeps its own memory bounded: the asks are keyed by a
+/// collision-resistant hash pair instead of a second copy of their text, the
+/// pending asks are spliced into the collected ones instead of cloned, and
+/// the retained bytes are capped so a long thread cannot materialize its
+/// whole text.
+fn scan_operator_asks(
+    items: &[ResponseItemEnvelope],
+    plan: Option<&PlanDocument>,
+    stored: &[IntentAsk],
+) -> Vec<String> {
     let mut collected: Vec<String> = Vec::new();
-    // Lowercased text of every ask in `collected` or `pending`, so a repeated
+    // Hash pair of every ask in `collected` or `pending`, so a repeated
     // message is one lookup instead of a scan of everything seen so far.
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
     for ask in stored {
         let ask = bound_ask(&normalize_ask(&ask.text));
-        if ask.is_empty() || contains_anchor_marker(&ask) || !seen.insert(ask.to_ascii_lowercase())
-        {
+        if ask.is_empty() || contains_anchor_marker(&ask) {
+            continue;
+        }
+        if !seen.insert(ask_hash_key(&ask)) {
             continue;
         }
         collected.push(ask);
-        if collected.len() > MAX_SCANNED_ASKS {
-            // The root is index 0; the oldest entry beside it can never reach
-            // the anchor.
-            collected.remove(1);
-        }
     }
 
     // Asks seen in history since the last one that matched a stored ask.
     let mut pending: Vec<String> = Vec::new();
+    // Bytes retained in `collected` and `pending` together.
+    let mut retained_bytes: usize = collected.iter().map(String::len).sum();
     for envelope in items {
         if !is_operator_message(&envelope.item) {
             continue;
@@ -124,19 +169,29 @@ pub(crate) fn extract_operator_asks(
             if is_pure_acknowledgment(&ask)
                 || is_machine_originated(&ask)
                 || ask.chars().count() < MIN_ASK_CHARS
-                || (!collected.is_empty() && is_covered_by_completed_step(&ask, plan))
+                || ((!collected.is_empty() || !pending.is_empty())
+                    && is_covered_by_completed_step(&ask, plan))
             {
                 continue;
             }
-            let key = ask.to_ascii_lowercase();
+            let key = ask_hash_key(&ask);
             if !seen.contains(&key) {
                 seen.insert(key);
                 pending.push(ask);
-                if pending.len() > MAX_SCANNED_ASKS {
-                    // Keep the oldest (it can still become the root when it
-                    // is flushed in front of the first stored ask) and the
-                    // newest; the middle never reaches the anchor.
-                    pending.remove(1);
+                retained_bytes += pending.last().map(|ask| ask.len()).unwrap_or(0);
+                // Bound the scan's memory: drop the oldest non-root ask once
+                // the retained bytes pass the working cap. The hashes stay in
+                // `seen`, so a dropped ask is not added again on a repeat.
+                while retained_bytes > MAX_SCAN_RETAINED_BYTES {
+                    if pending.len() > 1 {
+                        let dropped = pending.remove(1);
+                        retained_bytes -= dropped.len();
+                    } else if collected.len() > 1 {
+                        let dropped = collected.remove(1);
+                        retained_bytes -= dropped.len();
+                    } else {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -146,15 +201,12 @@ pub(crate) fn extract_operator_asks(
             {
                 // Everything seen since the previous stored ask is older
                 // than this one: it belongs in front of it.
-                for (offset, older) in pending.iter().enumerate() {
-                    collected.insert(at + offset, older.clone());
-                }
-                pending.clear();
+                collected.splice(at..at, pending.drain(..));
             }
             // Otherwise the message is already pending: a repeat.
         }
     }
-    collected.extend(pending);
+    collected.splice(collected.len()..collected.len(), pending.drain(..));
 
     // A plan step completed after an ask was stored retires that stored ask too.
     // The root stays pinned.
@@ -167,22 +219,34 @@ pub(crate) fn extract_operator_asks(
         }
         collected = kept;
     }
+    collected
+}
 
+/// Chooses the asks that fit the anchor's byte and token budgets.
+///
+/// The root is pinned. The other asks are chosen newest first, so the caps
+/// drop the oldest asks and never the latest. An ask that does not fit is
+/// skipped rather than ending the loop: a smaller older ask can still fit in
+/// the remaining budget.
+fn select_asks(collected: Vec<String>) -> Vec<IntentAsk> {
     let Some(root) = collected.first() else {
         return Vec::new();
     };
     // The root is pinned. The recent asks are chosen newest first, so the byte
     // cap drops the oldest asks and never the latest.
     let mut total_bytes = root.len();
+    let mut total_tokens = estimate_ask_tokens(root);
     let mut chosen: Vec<usize> = Vec::new();
     for index in (1..collected.len()).rev() {
         let size = collected[index].len();
-        if chosen.len() == RECENT_ASK_LIMIT
-            || total_bytes.saturating_add(size) > MAX_INTENT_ANCHOR_BYTES
+        let tokens = estimate_ask_tokens(&collected[index]);
+        if total_bytes.saturating_add(size) > MAX_INTENT_ANCHOR_BYTES
+            || total_tokens.saturating_add(tokens) > MAX_INTENT_ANCHOR_TOKENS
         {
-            break;
+            continue;
         }
         total_bytes += size;
+        total_tokens += tokens;
         chosen.push(index);
     }
     chosen.reverse();
@@ -195,39 +259,116 @@ pub(crate) fn extract_operator_asks(
         .collect()
 }
 
-fn normalize_ask(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Estimates how many tokens one ask costs.
+///
+/// ASCII text is counted at four bytes per token, which is the usual English
+/// prose ratio. Every non-ASCII character counts as one token, because CJK
+/// and other multi-byte text runs at one to two bytes per token and a
+/// byte-only estimate would underestimate it.
+fn estimate_ask_tokens(text: &str) -> usize {
+    let mut ascii_bytes = 0_usize;
+    let mut wide_chars = 0_usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_bytes += 1;
+        } else {
+            wide_chars += 1;
+        }
+    }
+    ascii_bytes.div_ceil(4) + wide_chars
 }
 
+/// Collision-resistant key of one ask.
+///
+/// The key is computed over the ASCII-lowercased characters of the ask
+/// without allocating a second copy of the text, and it pairs two independent
+/// hashes so a collision needs both to fail. The case folding matches the
+/// comparison used when a repeat is matched against a kept ask.
+fn ask_hash_key(text: &str) -> (u64, u64) {
+    use std::hash::Hasher;
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
+    for ch in text.chars() {
+        let value = ch.to_ascii_lowercase() as u32;
+        hasher.write_u32(value);
+        fnv ^= u64::from(value);
+        fnv = fnv.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hasher.finish(), fnv)
+}
+
+const ELISION_MARKER: &str = " ... ";
+
+/// Splits an oversized ask into char-boundary head and tail slices that fit
+/// within [`MAX_STORED_ASK_BYTES`] when joined by [`ELISION_MARKER`].
+fn split_head_tail(text: &str) -> (&str, Option<&str>) {
+    let budget = MAX_STORED_ASK_BYTES - ELISION_MARKER.len();
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+
+    let mut head_end = head_budget;
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len() - tail_budget;
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if head_end >= tail_start {
+        let mut end = budget;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return (&text[..end], None);
+    }
+    (&text[..head_end], Some(&text[tail_start..]))
+}
+
+fn normalize_ask(text: &str) -> String {
+    if text.len() > MAX_STORED_ASK_BYTES {
+        // A multi-megabyte message must not be materialized in full: only the
+        // head and the tail of it are ever kept, so only those are normalized.
+        let (head, tail) = split_head_tail(text);
+        return match tail {
+            Some(tail) => format!(
+                "{}{}{}",
+                collapse_whitespace(head),
+                ELISION_MARKER,
+                collapse_whitespace(tail)
+            ),
+            None => format!("{}{}", collapse_whitespace(head), ELISION_MARKER),
+        };
+    }
+    collapse_whitespace(text)
+}
+
+/// Collapses every run of whitespace into a single space.
+fn collapse_whitespace(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(word);
+    }
+    normalized
+}
+
+/// Bounds one ask to [`MAX_STORED_ASK_BYTES`] bytes.
+///
+/// An oversized ask keeps its head and its tail with a marker between them,
+/// so the correction at the end of a long ask stays visible and two asks that
+/// share a long prefix stay different asks. The result never exceeds the
+/// byte cap.
 fn bound_ask(text: &str) -> String {
     if text.len() <= MAX_STORED_ASK_BYTES {
         return text.to_string();
     }
-    let mut end = MAX_STORED_ASK_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    match split_head_tail(text) {
+        (head, Some(tail)) => format!("{head}{ELISION_MARKER}{tail}"),
+        (head, None) => format!("{head}{ELISION_MARKER}"),
     }
-    format!("{}...", &text[..end])
-}
-
-/// Renders one ask inside the block, keeping the head and the tail of a long
-/// ask: the operative correction is as often at the end as at the start.
-fn render_ask(text: &str) -> String {
-    if text.len() <= MAX_ASK_BYTES {
-        return text.to_string();
-    }
-    const SEPARATOR: &str = " ... ";
-    const TAIL_BYTES: usize = 64;
-    let head_budget = MAX_ASK_BYTES - TAIL_BYTES - SEPARATOR.len();
-    let mut head_end = head_budget;
-    while !text.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = text.len() - TAIL_BYTES;
-    while !text.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    format!("{}{}{}", &text[..head_end], SEPARATOR, &text[tail_start..])
 }
 
 /// Words that carry no ask on their own.
@@ -379,7 +520,9 @@ impl OperatorIntentAnchor {
     pub(crate) fn render_text(&self) -> String {
         let mut text = format!("Outstanding operator asks for thread {}:\n", self.thread_id);
         for (index, ask) in self.asks.iter().enumerate() {
-            let rendered = render_ask(&ask.text);
+            // Verbatim: an excerpt elides the constraints that make an ask
+            // what it is, which is the drift the anchor exists to stop.
+            let rendered = &ask.text;
             if index == 0 {
                 text.push_str(&format!("1. [root] {rendered}\n"));
             } else {
@@ -481,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_root_and_the_most_recent_distinct_asks() {
+    fn keeps_every_distinct_ask_in_order() {
         let mut items = vec![user_message(Some("u-0"), "Ship the release to production.")];
         for i in 0..6 {
             items.push(user_message(
@@ -492,23 +635,61 @@ mod tests {
 
         let extracted = extract_operator_asks(&items, None, &[]);
         let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
-        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert_eq!(texts.len(), 7, "{texts:?}");
         assert_eq!(texts[0], "Ship the release to production.");
-        assert_eq!(
-            texts[1..],
-            [
-                "Handle follow-up task number 3 now.",
-                "Handle follow-up task number 4 now.",
-                "Handle follow-up task number 5 now.",
-            ]
+        assert_eq!(texts[1], "Handle follow-up task number 0 now.");
+        assert_eq!(texts[6], "Handle follow-up task number 5 now.");
+    }
+
+    #[test]
+    fn the_ask_that_defines_the_work_survives_later_corrections() {
+        // Thread 01a274ce: the root was a retarget, the design arrived as the
+        // fifth message, and six corrections followed. A root-plus-newest-three
+        // window evicted the design and the agent built something else.
+        let design = format!(
+            "Pull the KT-FT paper and take the co-design observation: hide the CPU \
+             and DRAM tail behind GPU compute, price PCIe P2P between four GPUs \
+             with no NVLink, offload the rest to DRAM, PEFT on a subset of experts, \
+             n-gram tables frozen. {}",
+            "Further constraint detail. ".repeat(20)
         );
+        let mut items = vec![
+            user_message(
+                Some("u-0"),
+                "Retarget the repo from FlashNext to the December checkpoint.",
+            ),
+            user_message(Some("u-1"), "Record the FlashNext removal as my decision."),
+            user_message(
+                Some("u-2"),
+                "Weights cannot be deprecated; stop looking it up.",
+            ),
+            user_message(Some("u-3"), "Encode Qwen4-35B against Tetra as well."),
+            user_message(Some("u-4"), &design),
+        ];
+        for i in 0..6 {
+            items.push(user_message(
+                Some(&format!("c-{i}")),
+                &format!("Correction {i}: that missed the point, try again."),
+            ));
+        }
+
+        let extracted = extract_operator_asks(&items, None, &[]);
+        assert!(
+            extracted
+                .iter()
+                .any(|ask| ask.text == normalize_ask(&design)),
+            "{extracted:?}"
+        );
+        let rendered = OperatorIntentAnchor::new("thread-1", extracted).render_text();
+        assert!(rendered.contains(&normalize_ask(&design)), "{rendered}");
+        assert!(rendered.contains("Correction 5"), "{rendered}");
     }
 
     #[test]
     fn bounds_each_stored_ask_and_enforces_the_total_byte_cap() {
         let long_ask = format!("Summarize the long report {}", "word ".repeat(80));
         let mut items = vec![user_message(Some("u-1"), &long_ask)];
-        for i in 0..40 {
+        for i in 0..400 {
             items.push(user_message(
                 Some(&format!("u-{i}")),
                 &format!("Check unique item {i} with padding {}", "x".repeat(200)),
@@ -516,46 +697,34 @@ mod tests {
         }
 
         let extracted = extract_operator_asks(&items, None, &[]);
-        // The root ask is stored whole, well past the render width.
-        assert!(extracted[0].text.len() > MAX_ASK_BYTES, "{extracted:?}");
+        // The root ask is stored whole.
+        assert_eq!(extracted[0].text, normalize_ask(&long_ask));
         let total_bytes: usize = extracted.iter().map(|ask| ask.text.len()).sum();
         assert!(total_bytes <= MAX_INTENT_ANCHOR_BYTES, "{total_bytes}");
-        // The cap is applied when the window is chosen, newest first, so the
-        // latest ask is never the one starved by older asks.
+        // Only past the cap are asks dropped, oldest first, so the latest ask
+        // is never the one starved by older asks.
+        assert!(extracted.len() < 401, "{}", extracted.len());
         assert!(
             extracted
                 .last()
-                .is_some_and(|ask| ask.text.starts_with("Check unique item 39")),
+                .is_some_and(|ask| ask.text.starts_with("Check unique item 399")),
             "{extracted:?}"
-        );
-        // What the model sees is bounded per ask.
-        let rendered = OperatorIntentAnchor::new("thread-1", extracted).render_text();
-        assert!(
-            rendered
-                .lines()
-                .all(|line| line.len() <= MAX_ASK_BYTES + 16),
-            "{rendered}"
         );
     }
 
     #[test]
-    fn a_long_ask_renders_its_head_and_its_tail() {
-        // A correction is as often at the end of a long ask as at the start.
+    fn a_long_ask_renders_verbatim() {
+        // A correction is as often in the middle of a long ask as at its ends.
         let text = format!(
-            "{} and finally deploy to staging",
-            "Start by reading the report. ".repeat(20)
+            "{} but never touch the n-gram tables {}",
+            "Start by reading the report. ".repeat(20),
+            "and finally deploy to staging. ".repeat(10)
         );
-        let rendered = render_ask(&text);
-        assert!(rendered.len() <= MAX_ASK_BYTES, "{rendered}");
-        assert!(
-            rendered.starts_with("Start by reading the report."),
-            "{rendered}"
-        );
-        assert!(
-            rendered.ends_with("and finally deploy to staging"),
-            "{rendered}"
-        );
-        assert!(rendered.contains(" ... "), "{rendered}");
+        let ask = normalize_ask(&text);
+        let rendered = OperatorIntentAnchor::new("thread-1", vec![IntentAsk { text: ask.clone() }])
+            .render_text();
+        assert!(rendered.contains(&ask), "{rendered}");
+        assert!(!rendered.contains(" ... "), "{rendered}");
     }
 
     #[test]
@@ -573,9 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_history_keeps_the_root_and_the_newest_asks() {
-        // The working set is bounded while the thread is scanned; the window
-        // it produces is the same as for a short one.
+    fn a_long_history_keeps_the_root_and_every_ask_under_the_cap() {
         let mut items = vec![user_message(Some("u-0"), "Ship the release to production.")];
         for i in 0..500 {
             items.push(user_message(
@@ -585,16 +752,17 @@ mod tests {
         }
         let extracted = extract_operator_asks(&items, None, &[]);
         let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
-        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert_eq!(texts.len(), 501, "{}", texts.len());
         assert_eq!(texts[0], "Ship the release to production.");
-        assert_eq!(texts[3], "Handle follow-up task number 499 now.");
+        assert_eq!(texts[1], "Handle follow-up task number 0 now.");
+        assert_eq!(texts[500], "Handle follow-up task number 499 now.");
     }
 
     #[test]
     fn history_asks_keep_their_place_relative_to_the_stored_ones() {
-        // Stored asks are the previous window. A long thread still holds the
-        // asks that were windowed out (B, C); they must not be appended after
-        // the stored ones, or the next window drops D and E instead.
+        // Stored asks may be a window written by an older build. The thread
+        // still holds the asks that window dropped (B, C); they come back in
+        // their chronological place, not after the stored ones.
         let texts = [
             "Ask A the root objective",
             "Ask B an older request",
@@ -618,8 +786,8 @@ mod tests {
         let extracted = extract_operator_asks(&items, None, &stored);
 
         let result: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
-        assert_eq!(result, vec![texts[0], texts[3], texts[4], texts[5]]);
-        // Rebuilding from that window is a fixed point: no flapping next turn.
+        assert_eq!(result, texts.to_vec());
+        // Rebuilding from that result is a fixed point: no flapping next turn.
         let again = extract_operator_asks(&items, None, &extracted);
         assert_eq!(
             again
@@ -681,9 +849,15 @@ mod tests {
             .into_iter()
             .map(|ask| ask.text)
             .collect();
-        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert_eq!(texts.len(), 6, "{texts:?}");
         assert_eq!(texts[0], "Fix the build error in core.");
-        for label in ["STATUS BOARD:", "URGENT REQUEST:", "NOTE TO SELF:"] {
+        for label in [
+            "TODO:",
+            "API:",
+            "STATUS BOARD:",
+            "URGENT REQUEST:",
+            "NOTE TO SELF:",
+        ] {
             assert!(
                 texts[1..].iter().any(|text| text.starts_with(label)),
                 "{label} missing from {texts:?}"
@@ -941,5 +1115,154 @@ mod tests {
         assert!(!OperatorIntentAnchor::matches_text(
             "Outstanding operator asks"
         ));
+    }
+
+    #[test]
+    fn a_cjk_ask_stream_stays_within_the_byte_and_token_budgets() {
+        // CJK text runs at one to two bytes per token, so a byte-only budget
+        // lets far more tokens through than it looks. The anchor's token
+        // budget has to hold for that text too.
+        let cjk = "請修復這個錯誤".repeat(1600);
+        assert!(cjk.len() > MAX_INTENT_ANCHOR_BYTES, "{}", cjk.len());
+        let items = vec![
+            user_message(Some("u-0"), "Ship the release to production."),
+            user_message(Some("u-1"), &format!("{cjk} and then deploy it.")),
+            user_message(Some("u-2"), "Verify the rollout on the compute host."),
+        ];
+
+        let extracted = extract_operator_asks(&items, None, &[]);
+
+        let total_bytes: usize = extracted.iter().map(|ask| ask.text.len()).sum();
+        assert!(total_bytes <= MAX_INTENT_ANCHOR_BYTES, "{total_bytes}");
+        let total_tokens: usize = extracted
+            .iter()
+            .map(|ask| estimate_ask_tokens(&ask.text))
+            .sum();
+        assert!(total_tokens <= MAX_INTENT_ANCHOR_TOKENS, "{total_tokens}");
+        // The CJK ask itself survives, bounded.
+        assert!(
+            extracted
+                .iter()
+                .any(|ask| ask.text.contains("請修復這個錯誤")),
+            "{extracted:?}"
+        );
+
+        // Multiple ~7.8 KB CJK asks stay under MAX_INTENT_ANCHOR_BYTES when four
+        // of them (~31.2 KB) are combined, yet exceed MAX_INTENT_ANCHOR_TOKENS
+        // (~10.4 K > 8 K); the token budget must cap them independently.
+        let cjk_chunk = "請修復這個錯誤".repeat(370);
+        assert!(cjk_chunk.len() < MAX_STORED_ASK_BYTES);
+        let multi_items: Vec<_> = (0..5)
+            .map(|i| user_message(Some(&format!("m-{i}")), &format!("{cjk_chunk} #{i}")))
+            .collect();
+        let multi_extracted = extract_operator_asks(&multi_items, None, &[]);
+        let multi_tokens: usize = multi_extracted
+            .iter()
+            .map(|ask| estimate_ask_tokens(&ask.text))
+            .sum();
+        assert!(
+            multi_tokens <= MAX_INTENT_ANCHOR_TOKENS,
+            "expected token cap to bind CJK stream: {multi_tokens}"
+        );
+        assert!(
+            multi_extracted.len() <= 3,
+            "four ~7.8 KB CJK asks would exceed MAX_INTENT_ANCHOR_TOKENS: {}",
+            multi_extracted.len()
+        );
+    }
+
+    #[test]
+    fn bound_ask_keeps_the_head_and_the_tail_within_the_byte_cap() {
+        let head = "a".repeat(20_000);
+        let tail = "the trailing correction is the important part";
+        let text = format!("{head} {tail}");
+
+        let bounded = bound_ask(&text);
+
+        assert!(bounded.len() <= MAX_STORED_ASK_BYTES, "{}", bounded.len());
+        assert!(bounded.starts_with("aaa"), "{bounded}");
+        assert!(bounded.contains(" ... "), "{bounded}");
+        assert!(bounded.ends_with(tail), "{bounded}");
+    }
+
+    #[test]
+    fn an_oversized_newest_ask_does_not_evict_the_earlier_asks() {
+        let mut items = vec![
+            user_message(Some("u-0"), "Ship the release to production."),
+            user_message(Some("u-1"), "Keep the rollout notes short."),
+        ];
+        items.push(user_message(
+            Some("u-2"),
+            &format!("{} and the newest ask", "x".repeat(100_000)),
+        ));
+
+        let extracted = extract_operator_asks(&items, None, &[]);
+        let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
+
+        assert_eq!(texts[0], "Ship the release to production.");
+        assert!(
+            texts.contains(&"Keep the rollout notes short."),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn an_ask_that_does_not_fit_does_not_stop_the_older_asks() {
+        // The root plus three 8 KB asks fill the byte budget. The next ask
+        // does not fit, but the smaller older ask still does: the loop skips
+        // the ask that does not fit instead of stopping there.
+        let mut items = vec![
+            user_message(Some("u-0"), "Ship the release to production."),
+            user_message(Some("u-1"), "Keep the rollout notes short."),
+        ];
+        for index in 0..6 {
+            items.push(user_message(
+                Some(&format!("u-{index}")),
+                &format!("{} padded ask {index}", "x".repeat(8_000)),
+            ));
+        }
+
+        let extracted = extract_operator_asks(&items, None, &[]);
+        let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
+
+        assert!(
+            texts.contains(&"Keep the rollout notes short."),
+            "{texts:?}"
+        );
+        let total_bytes: usize = extracted.iter().map(|ask| ask.text.len()).sum();
+        assert!(total_bytes <= MAX_INTENT_ANCHOR_BYTES, "{total_bytes}");
+    }
+
+    #[test]
+    fn the_scan_state_stays_bounded_on_a_long_thread() {
+        let mut items = vec![user_message(Some("u-0"), "Ship the release to production.")];
+        for index in 0..50 {
+            items.push(user_message(
+                Some(&format!("u-{index}")),
+                &format!("{} ask number {index}", "x".repeat(100_000)),
+            ));
+        }
+
+        let scanned = scan_operator_asks(&items, None, &[]);
+        let scanned_bytes: usize = scanned.iter().map(String::len).sum();
+        assert!(scanned_bytes <= MAX_SCAN_RETAINED_BYTES, "{scanned_bytes}");
+
+        let extracted = extract_operator_asks(&items, None, &[]);
+        let total_bytes: usize = extracted.iter().map(|ask| ask.text.len()).sum();
+        assert!(total_bytes <= MAX_INTENT_ANCHOR_BYTES, "{total_bytes}");
+    }
+
+    #[test]
+    fn compaction_summaries_are_not_operator_messages() {
+        let summary: ResponseItem = ContextualUserFragment::into(
+            crate::context::CompactionSummary::new("Two steps remain."),
+        );
+        assert!(!is_operator_message(&summary));
+
+        let legacy = user_message(
+            Some("u-legacy"),
+            &format!("{}\nTwo steps remain.", crate::compact::SUMMARY_PREFIX),
+        );
+        assert!(!is_operator_message(&legacy.item));
     }
 }

@@ -8,10 +8,32 @@ use serde::Deserialize;
 use serde::Serialize;
 
 /// Maximum total byte size of ask text in one thread's intent document.
-pub const MAX_INTENT_ANCHOR_BYTES: usize = 2_048;
+///
+/// The anchor is re-injected on every turn next to the uncompacted history, so
+/// its budget has to pay for a repeat of context that is already there. The
+/// earlier budget of 80 KB (`COMPACT_USER_MESSAGE_MAX_TOKENS * 4`) repeated
+/// far too much of the thread on every turn.
+///
+/// It also assumed four bytes per token, which underestimates CJK and other
+/// multi-byte text: those run at one to two bytes per token, so a
+/// byte-only cap lets far more real tokens through than it appears to.
+///
+/// 32 KB with [`MAX_INTENT_ANCHOR_TOKENS`] estimated tokens is a conservative
+/// repeat budget that still fits typical threads without pressuring
+/// compaction: the operator text of thread 01a274ce was about 18.7 KB and the
+/// 501-message test thread is about 19 KB, both comfortably inside it.
+pub const MAX_INTENT_ANCHOR_BYTES: usize = 32_000;
+
+/// Maximum estimated token size of the ask text in one thread's intent
+/// document.
+///
+/// The estimate counts ASCII bytes at four bytes per token and every
+/// non-ASCII character as one token, so CJK and other multi-byte text is
+/// never underestimated.
+pub const MAX_INTENT_ANCHOR_TOKENS: usize = 8_000;
 
 /// One operator ask, normalized and bounded to the anchor's byte cap. The
-/// block renders a head and tail window of a long one.
+/// block renders it verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntentAsk {
     pub text: String,

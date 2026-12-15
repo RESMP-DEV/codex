@@ -53,6 +53,7 @@ HELPER_BINS = (
 # Only the `all` integration suite spawns these two.
 INTEGRATION_HELPER_BINS = (
     ("codex-rmcp-client", "test_stdio_server"),
+    ("codex-message-board-mcp", "codex-message-board-mcp"),
     ("codex-cli", "codex"),
 )
 MIN_FDS = 10240
@@ -91,19 +92,24 @@ def raise_fd_limit() -> int:
 def cargo_profile_flags(argv: list[str]) -> list[str]:
     """The flags that decide where cargo puts a build.
 
-    A helper binary has to land in the same profile and target directory as
-    the tests that spawn it, or the suite looks for an executable that was
-    never built there.
+    A helper binary has to land in the same profile, target and target
+    directory as the tests that spawn it, or the suite looks for an executable
+    that was never built there. A flag that takes a value but has none is
+    forwarded as it is, so cargo reports it instead of the helper being built
+    for the default target.
     """
+    value_flags = ("--target", "--profile", "--target-dir", "--manifest-path")
     flags: list[str] = []
     index = 0
     while index < len(argv):
         arg = argv[index]
-        if arg in ("--target", "--profile") and index + 1 < len(argv):
+        if arg in value_flags and index + 1 < len(argv):
             flags.extend((arg, argv[index + 1]))
             index += 2
             continue
-        if arg == "--release":
+        if arg == "--release" or arg in value_flags or any(
+            arg.startswith(f"{flag}=") for flag in value_flags
+        ):
             flags.append(arg)
         index += 1
     return flags

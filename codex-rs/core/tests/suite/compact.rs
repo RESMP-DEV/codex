@@ -570,6 +570,10 @@ async fn summarize_context_three_requests_and_instructions(
     // Build config pointing to the mock server and spawn Codex.
     let model_provider = non_openai_model_provider(&server);
     let mut builder = test_codex().with_config(move |config| {
+        config
+            .features
+            .enable(Feature::RetainedOperatorContext)
+            .expect("enable retained operator context");
         config.model = Some("gpt-5.2".to_string());
         config.update_plan_enabled = enable_plan;
         if custom_instructions {

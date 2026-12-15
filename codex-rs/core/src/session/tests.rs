@@ -6085,7 +6085,18 @@ async fn settings_checkpoint_waits_for_accepted_settings_persistence() {
 
 #[tokio::test]
 async fn replace_compacted_history_pins_extracted_standing_constraints() {
-    let (session, turn_context) = make_session_and_context().await;
+    // The carry belongs to the retained-context feature, like the other blocks.
+    let (session, turn_context, _rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config
+                .features
+                .enable(Feature::RetainedOperatorContext)
+                .expect("enable retained operator context");
+        },
+    )
+    .await;
     session
         .replace_history(
             vec![user_message("Never delete user data.")],

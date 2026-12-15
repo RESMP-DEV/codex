@@ -5738,6 +5738,9 @@ impl Session {
             // `items` on the new-context-window path, and it must not suppress
             // carrying the operator's own constraints.
             if preserves_history
+                && self
+                    .features
+                    .enabled(codex_features::Feature::RetainedOperatorContext)
                 && retained_context_applies(&state.session_configuration.session_source)
                 && !items
                     .iter()

@@ -192,10 +192,10 @@ def default_package_cache_root() -> Path:
     `CARGO_TARGET_DIR`: the paths are used as given and are not checked
     against a list of allowed directories.
     """
-    explicit = os.environ.get("CODEX_PACKAGE_CACHE_ROOT", "")
-    if explicit.strip():
+    explicit = os.environ.get("CODEX_PACKAGE_CACHE_ROOT", "").strip()
+    if explicit:
         return Path(explicit)
-    machine = os.environ.get("ALPHAHENG_CACHE_ROOT", "")
-    if machine.strip():
+    machine = os.environ.get("ALPHAHENG_CACHE_ROOT", "").strip()
+    if machine:
         return Path(machine) / "codex-package"
     return Path(tempfile.gettempdir()) / "codex-package"

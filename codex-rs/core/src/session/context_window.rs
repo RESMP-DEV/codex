@@ -63,13 +63,21 @@ async fn context_window_token_status_with_config(
     // Count either the full active context or only the tokens added after the initial prefix.
     let (auto_compact_scope_tokens, auto_compact_scope_limit, auto_compact_window_prefill_tokens) =
         match config.model_auto_compact_token_limit_scope {
-            // Through the model info: the configured limit is applied there as
-            // an override and clamped to 90% of the context window, so a limit
-            // above the window cannot switch auto-compaction off (the model's
-            // whole context is reachable before the configured one).
+            // The smaller of the two limits. The configured limit is applied to
+            // the model info as an override and clamped there to 90% of the
+            // context window, so a limit above the window cannot switch
+            // auto-compaction off (the model's whole context is reachable before
+            // the configured one); an explicit limit below the model's still
+            // wins, as before.
             AutoCompactTokenLimitScope::Total => (
                 active_context_tokens,
-                model_info.auto_compact_token_limit(),
+                match (
+                    config.model_auto_compact_token_limit,
+                    model_info.auto_compact_token_limit(),
+                ) {
+                    (Some(configured), Some(model)) => Some(configured.min(model)),
+                    (configured, model) => configured.or(model),
+                },
                 None,
             ),
             AutoCompactTokenLimitScope::BodyAfterPrefix => {

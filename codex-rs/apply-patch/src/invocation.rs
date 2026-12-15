@@ -1029,4 +1029,181 @@ PATCH"#,
 
         assert!(matches!(result, MaybeApplyPatchVerified::Body(_)));
     }
+    /// Verifies `patch` against `dir`, returning the resulting action or error.
+    async fn verify_patch_in_dir(
+        patch: &str,
+        dir: &std::path::Path,
+    ) -> Result<ApplyPatchAction, ApplyPatchError> {
+        let args = parse_patch(patch).expect("patch should parse");
+        let cwd = PathUri::from_host_native_path(dir).expect("absolute test path");
+        verify_apply_patch_args(args, &cwd, LOCAL_FS.as_ref(), /*sandbox*/ None).await
+    }
+
+    #[tokio::test]
+    async fn test_verify_apply_patch_args_coalesces_repeated_update_file_blocks() {
+        let session_dir = tempdir().unwrap();
+        fs::write(session_dir.path().join("a.txt"), "old\nolder\n").unwrap();
+        fs::write(session_dir.path().join("b.txt"), "old b\n").unwrap();
+
+        let patch = "*** Begin Patch\n\
+*** Update File: a.txt\n\
+@@\n\
+-old\n\
++new\n\
+*** Update File: b.txt\n\
+@@\n\
+-old b\n\
++new b\n\
+*** Update File: a.txt\n\
+@@\n\
+-older\n\
++newer\n\
+*** End Patch";
+        let action = verify_patch_in_dir(patch, session_dir.path())
+            .await
+            .unwrap();
+        assert_eq!(action.changes().len(), 2);
+        let a_path = PathUri::from_host_native_path(session_dir.path().join("a.txt"))
+            .expect("absolute test path");
+        match action
+            .changes()
+            .get(&a_path)
+            .expect("a.txt should be updated")
+        {
+            ApplyPatchFileChange::Update { new_content, .. } => {
+                assert_eq!(new_content, "new\nnewer\n");
+            }
+            other => panic!("expected an update change, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_verify_apply_patch_args_rejects_conflicting_update_operations() {
+        let session_dir = tempdir().unwrap();
+        fs::write(session_dir.path().join("a.txt"), "old\nolder\n").unwrap();
+
+        // `*** Move to:` on the first block.
+        let patch = "*** Begin Patch\n\
+*** Update File: a.txt\n\
+*** Move to: b.txt\n\
+@@\n\
+-old\n\
++new\n\
+*** Update File: a.txt\n\
+@@\n\
+-older\n\
++newer\n\
+*** End Patch";
+        let err = verify_patch_in_dir(patch, session_dir.path())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "invalid patch: multiple operations target {}",
+                session_dir.path().join("a.txt").display()
+            )
+        );
+
+        // `*** Move to:` on the second block.
+        let patch = "*** Begin Patch\n\
+*** Update File: a.txt\n\
+@@\n\
+-old\n\
++new\n\
+*** Update File: a.txt\n\
+*** Move to: b.txt\n\
+@@\n\
+-older\n\
++newer\n\
+*** End Patch";
+        let err = verify_patch_in_dir(patch, session_dir.path())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "invalid patch: multiple operations target {}",
+                session_dir.path().join("a.txt").display()
+            )
+        );
+
+        // `*** Add File:` for the same path.
+        let patch = "*** Begin Patch\n\
+*** Add File: a.txt\n\
++content\n\
+*** Update File: a.txt\n\
+@@\n\
+-old\n\
++new\n\
+*** End Patch";
+        let err = verify_patch_in_dir(patch, session_dir.path())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "invalid patch: multiple operations target {}",
+                session_dir.path().join("a.txt").display()
+            )
+        );
+
+        // `*** Delete File:` for the same path.
+        let patch = "*** Begin Patch\n\
+*** Delete File: a.txt\n\
+*** Update File: a.txt\n\
+@@\n\
+-old\n\
++new\n\
+*** End Patch";
+        let err = verify_patch_in_dir(patch, session_dir.path())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "invalid patch: multiple operations target {}",
+                session_dir.path().join("a.txt").display()
+            )
+        );
+
+        // `*** Add File:` for the same path, after the update.
+        let patch = "*** Begin Patch\n\
+*** Update File: a.txt\n\
+@@\n\
+-old\n\
++new\n\
+*** Add File: a.txt\n\
++content\n\
+*** End Patch";
+        let err = verify_patch_in_dir(patch, session_dir.path())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "invalid patch: multiple operations target {}",
+                session_dir.path().join("a.txt").display()
+            )
+        );
+
+        // `*** Delete File:` for the same path, after the update.
+        let patch = "*** Begin Patch\n\
+*** Update File: a.txt\n\
+@@\n\
+-old\n\
++new\n\
+*** Delete File: a.txt\n\
+*** End Patch";
+        let err = verify_patch_in_dir(patch, session_dir.path())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "invalid patch: multiple operations target {}",
+                session_dir.path().join("a.txt").display()
+            )
+        );
+    }
 }

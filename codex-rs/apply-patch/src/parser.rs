@@ -670,3 +670,234 @@ fn test_parse_patch_environment_id_preamble() {
         ))
     );
 }
+
+#[test]
+fn test_parse_patch_normalizes_unified_diff_hunk_headers() {
+    // A unified-diff hunk header without trailing context has no change context.
+    assert_eq!(
+        parse_patch_text(
+            "*** Begin Patch\n\
+             *** Update File: file.py\n\
+             @@ -10,5 +10,6 @@\n\
+             -old\n\
+             +new\n\
+             *** End Patch",
+            ParseMode::Strict
+        )
+        .unwrap()
+        .hunks,
+        vec![UpdateFile {
+            path: PathBuf::from("file.py"),
+            move_path: None,
+            chunks: vec![UpdateFileChunk {
+                change_context: None,
+                old_lines: vec!["old".to_string()],
+                new_lines: vec!["new".to_string()],
+                context_line_indices: vec![],
+                is_end_of_file: false
+            }]
+        }]
+    );
+
+    // A unified-diff hunk header without line counts is normalized as well.
+    assert_eq!(
+        parse_patch_text(
+            "*** Begin Patch\n\
+             *** Update File: file.py\n\
+             @@ -1 +1 @@\n\
+             -old\n\
+             +new\n\
+             *** End Patch",
+            ParseMode::Strict
+        )
+        .unwrap()
+        .hunks,
+        vec![UpdateFile {
+            path: PathBuf::from("file.py"),
+            move_path: None,
+            chunks: vec![UpdateFileChunk {
+                change_context: None,
+                old_lines: vec!["old".to_string()],
+                new_lines: vec!["new".to_string()],
+                context_line_indices: vec![],
+                is_end_of_file: false
+            }]
+        }]
+    );
+
+    // The trailing text of a unified-diff hunk header is the change context.
+    assert_eq!(
+        parse_patch_text(
+            "*** Begin Patch\n\
+             *** Update File: file.py\n\
+             @@ -10,5 +10,6 @@ fn foo()\n\
+             -old\n\
+             +new\n\
+             *** End Patch",
+            ParseMode::Strict
+        )
+        .unwrap()
+        .hunks,
+        vec![UpdateFile {
+            path: PathBuf::from("file.py"),
+            move_path: None,
+            chunks: vec![UpdateFileChunk {
+                change_context: Some("fn foo()".to_string()),
+                old_lines: vec!["old".to_string()],
+                new_lines: vec!["new".to_string()],
+                context_line_indices: vec![],
+                is_end_of_file: false
+            }]
+        }]
+    );
+
+    // Non-unified `@@ <context>` headers keep their change context.
+    assert_eq!(
+        parse_patch_text(
+            "*** Begin Patch\n\
+             *** Update File: file.py\n\
+             @@ impl Config\n\
+             -old\n\
+             +new\n\
+             *** End Patch",
+            ParseMode::Strict
+        )
+        .unwrap()
+        .hunks,
+        vec![UpdateFile {
+            path: PathBuf::from("file.py"),
+            move_path: None,
+            chunks: vec![UpdateFileChunk {
+                change_context: Some("impl Config".to_string()),
+                old_lines: vec!["old".to_string()],
+                new_lines: vec!["new".to_string()],
+                context_line_indices: vec![],
+                is_end_of_file: false
+            }]
+        }]
+    );
+
+    // Malformed unified-diff-looking headers fall back to `@@ <context>` handling.
+    assert_eq!(
+        parse_patch_text(
+            "*** Begin Patch\n\
+             *** Update File: file.py\n\
+             @@ -1,2 +1,2 @@trailing_no_space\n\
+             -old\n\
+             +new\n\
+             *** End Patch",
+            ParseMode::Strict
+        )
+        .unwrap()
+        .hunks,
+        vec![UpdateFile {
+            path: PathBuf::from("file.py"),
+            move_path: None,
+            chunks: vec![UpdateFileChunk {
+                change_context: Some("-1,2 +1,2 @@trailing_no_space".to_string()),
+                old_lines: vec!["old".to_string()],
+                new_lines: vec!["new".to_string()],
+                context_line_indices: vec![],
+                is_end_of_file: false
+            }]
+        }]
+    );
+}
+
+#[test]
+fn test_parse_patch_coalesces_repeated_update_file_blocks() {
+    // Adjacent repeated update blocks for the same path are coalesced.
+    assert_eq!(
+        parse_patch_text(
+            "*** Begin Patch\n\
+             *** Update File: file.py\n\
+             @@\n\
+             -old\n\
+             +new\n\
+             *** Update File: file.py\n\
+             @@\n\
+             -older\n\
+             +newer\n\
+             *** End Patch",
+            ParseMode::Strict
+        )
+        .unwrap()
+        .hunks,
+        vec![UpdateFile {
+            path: PathBuf::from("file.py"),
+            move_path: None,
+            chunks: vec![
+                UpdateFileChunk {
+                    change_context: None,
+                    old_lines: vec!["old".to_string()],
+                    new_lines: vec!["new".to_string()],
+                    context_line_indices: vec![],
+                    is_end_of_file: false
+                },
+                UpdateFileChunk {
+                    change_context: None,
+                    old_lines: vec!["older".to_string()],
+                    new_lines: vec!["newer".to_string()],
+                    context_line_indices: vec![],
+                    is_end_of_file: false
+                }
+            ]
+        }]
+    );
+
+    // Non-adjacent repeated update blocks for the same path are coalesced too.
+    assert_eq!(
+        parse_patch_text(
+            "*** Begin Patch\n\
+             *** Update File: file.py\n\
+             @@\n\
+             -old\n\
+             +new\n\
+             *** Update File: other.py\n\
+             @@\n\
+             -old other\n\
+             +new other\n\
+             *** Update File: file.py\n\
+             @@\n\
+             -older\n\
+             +newer\n\
+             *** End Patch",
+            ParseMode::Strict
+        )
+        .unwrap()
+        .hunks,
+        vec![
+            UpdateFile {
+                path: PathBuf::from("file.py"),
+                move_path: None,
+                chunks: vec![
+                    UpdateFileChunk {
+                        change_context: None,
+                        old_lines: vec!["old".to_string()],
+                        new_lines: vec!["new".to_string()],
+                        context_line_indices: vec![],
+                        is_end_of_file: false
+                    },
+                    UpdateFileChunk {
+                        change_context: None,
+                        old_lines: vec!["older".to_string()],
+                        new_lines: vec!["newer".to_string()],
+                        context_line_indices: vec![],
+                        is_end_of_file: false
+                    }
+                ]
+            },
+            UpdateFile {
+                path: PathBuf::from("other.py"),
+                move_path: None,
+                chunks: vec![UpdateFileChunk {
+                    change_context: None,
+                    old_lines: vec!["old other".to_string()],
+                    new_lines: vec!["new other".to_string()],
+                    context_line_indices: vec![],
+                    is_end_of_file: false
+                }]
+            }
+        ]
+    );
+}

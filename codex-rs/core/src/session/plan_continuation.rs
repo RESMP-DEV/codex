@@ -450,12 +450,14 @@ pub(super) async fn continuation_item(
         Ok(Ok(plan)) => plan,
         Ok(Err(err)) => {
             // Not the same as "no plan": the allowance issued so far in this
-            // turn stands, so a transient read error cannot reset it.
+            // turn stands, so a transient read error cannot reset it. The end
+            // is still recorded, with an unknown count, as on the retry path.
             tracing::warn!(
                 thread_id = %sess.thread_id(),
                 error = %err,
                 "failed to load the stored plan document before ending the turn"
             );
+            record_decline_with(turn_context, PLAN_UNREADABLE, None).await;
             return None;
         }
         Err(err) => {
@@ -464,6 +466,7 @@ pub(super) async fn continuation_item(
                 error = %err,
                 "failed to run the stored plan read before ending the turn"
             );
+            record_decline_with(turn_context, PLAN_UNREADABLE, None).await;
             return None;
         }
     };

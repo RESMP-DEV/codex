@@ -385,9 +385,13 @@ pub(crate) async fn run_turn(
                     PersistContext::Standard,
                 )
                 .await;
-                super::plan_continuation::record_end(&sess, &turn_context, "turn_error:setup")
-                    .await;
-                return Err(err.into());
+                let err: CodexErr = err.into();
+                // An interrupt is an abort, not an early stop; it is not recorded.
+                if !crate::tasks::ends_turn_as_interrupted(&err) {
+                    super::plan_continuation::record_end(&sess, &turn_context, "turn_error:setup")
+                        .await;
+                }
+                return Err(err);
             }
         };
 
@@ -793,11 +797,10 @@ pub(crate) async fn run_turn(
         }
         .await;
         match sampling_request_result {
-            Ok(None) => {
-                super::plan_continuation::record_end(&sess, &turn_context, "no_sampling_output")
-                    .await;
-                return Ok(None);
-            }
+            // A `None` here is a reopened turn (session-start hooks asked for
+            // another pass), not an end, so nothing is recorded. The compaction
+            // failure path records its own end before it returns.
+            Ok(None) => return Ok(None),
             Ok(Some((sampling_request_output, notify_messages, next))) => {
                 guardian_budget_compacted = false;
 

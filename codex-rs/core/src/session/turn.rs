@@ -491,6 +491,10 @@ pub(crate) async fn run_turn(
         .await?;
     }
     let mut can_drain_pending_input = input.is_empty();
+    // A provider-error wait that completed: its continuation is recorded only
+    // after the input queued during the wait has been drained and found not
+    // to be a stop.
+    let mut retry_after_input: Option<(std::time::Duration, usize, usize)> = None;
     if run_hooks_and_record_input_entries(
         &sess,
         &turn_context,
@@ -675,6 +679,22 @@ pub(crate) async fn run_turn(
         .await?
         {
             break;
+        }
+
+        // The retried request follows only if the operator did not stop the
+        // turn while it waited. A normal end declines on a stop; so does this.
+        if let Some((wait, attempts, unfinished)) = retry_after_input.take() {
+            if super::plan_continuation::operator_stopped(&sess).await {
+                super::plan_continuation::record_decline_with(
+                    &turn_context,
+                    "operator_stop",
+                    Some(unfinished),
+                )
+                .await;
+                break;
+            }
+            super::plan_continuation::record_error_retry(&turn_context, wait, attempts, unfinished)
+                .await;
         }
 
         // A continuation can sample without any input to carry instructions.
@@ -1397,15 +1417,10 @@ pub(crate) async fn run_turn(
                             _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
                             _ = tokio::time::sleep(wait) => {}
                         }
-                        // Recorded only once the wait completed, so the sink never
-                        // claims a continuation that an interrupt cut short.
-                        super::plan_continuation::record_error_retry(
-                            &turn_context,
-                            wait,
-                            attempts,
-                            unfinished,
-                        )
-                        .await;
+                        // Recorded at the top of the loop, after the input queued
+                        // during the wait is drained and is not a stop, so the
+                        // sink never claims a continuation that did not happen.
+                        retry_after_input = Some((wait, attempts, unfinished));
                         // A steer queued during the wait belongs to the retried request.
                         can_drain_pending_input = true;
                         continue;

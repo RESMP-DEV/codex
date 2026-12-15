@@ -190,7 +190,7 @@ async fn unfinished_steps(sess: &Session, turn_context: &TurnContext) -> Option<
 
 /// Whether the operator's newest words end the work. Read by the gate and by
 /// the provider-error retry, so the two agree by construction.
-async fn operator_stopped(sess: &Session) -> bool {
+pub(super) async fn operator_stopped(sess: &Session) -> bool {
     sess.newest_user_message()
         .await
         .is_some_and(|text| is_explicit_stop(&text))

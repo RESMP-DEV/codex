@@ -36,6 +36,11 @@ fn message_response(id: &str, text: &str) -> String {
 /// Runs one user turn against a scripted model and returns every request body
 /// the model server received, in order.
 async fn run_turn(model_responses: Vec<String>) -> Result<Vec<Value>> {
+    run_turn_with_prompt(model_responses, "Finish the plan without waiting for me.").await
+}
+
+/// [`run_turn`] with the operator's own words as the turn input.
+async fn run_turn_with_prompt(model_responses: Vec<String>, prompt: &str) -> Result<Vec<Value>> {
     let server = start_mock_server().await;
     let mock = responses::mount_sse_sequence(&server, model_responses).await;
     let fixture = test_codex()
@@ -51,9 +56,7 @@ async fn run_turn(model_responses: Vec<String>) -> Result<Vec<Value>> {
         .await?;
     fixture
         .codex
-        .start_or_steer_turn(TurnInputRequest::user_input(vec![text(
-            "Finish the plan without waiting for me.",
-        )]))
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![text(prompt)]))
         .await?;
     wait_for_event(&fixture.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -131,5 +134,76 @@ async fn a_session_with_no_stored_plan_is_never_continued() -> Result<()> {
 
     assert_eq!(requests.len(), 1, "no plan, nothing to continue");
     assert_eq!(reminders(&requests[0]), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operator_question_with_no_work_in_the_turn_is_not_continued() -> Result<()> {
+    let requests = run_turn_with_prompt(
+        vec![
+            plan_response("r1", "plan-1", PLAN_OPEN),
+            message_response("r2", "Three steps remain, as listed above."),
+        ],
+        "Can you restate what is left before you continue?",
+    )
+    .await?;
+
+    assert_eq!(
+        requests.len(),
+        2,
+        "a question with no tool work ends the turn"
+    );
+    assert_eq!(requests.iter().map(reminders).sum::<usize>(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plan_reworded_as_blocked_on_an_operator_decision_is_not_continued_again() -> Result<()> {
+    let blocked = r#"{"plan":[{"step":"[pending] Blocked on an operator decision: which database to use","status":"pending"}]}"#;
+    let requests = run_turn(vec![
+        plan_response("r1", "plan-1", PLAN_OPEN),
+        message_response("r2", "I will run the checks next."),
+        // Answered the reminder by renaming the step, with no tool call.
+        plan_response("r3", "plan-2", blocked),
+        message_response("r4", "The work is blocked on an operator decision."),
+    ])
+    .await?;
+
+    assert_eq!(requests.len(), 4, "one reminder, then the turn ends");
+    assert_eq!(reminders(&requests[2]), 1, "the first reminder was issued");
+    assert_eq!(reminders(&requests[3]), 1, "no second reminder");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_in_the_turn_keeps_the_continuation_on_an_operator_question() -> Result<()> {
+    let exec = responses::sse(vec![
+        ev_response_created("r2"),
+        ev_function_call(
+            "exec-1",
+            "exec_command",
+            r#"{"cmd":"true","yield_time_ms":1000}"#,
+        ),
+        ev_completed("r2"),
+    ]);
+    let requests = run_turn_with_prompt(
+        vec![
+            plan_response("r1", "plan-1", PLAN_OPEN),
+            exec,
+            // The tool ran; the model then ends the turn without update_plan.
+            message_response("r3", "The check ran; I will write the receipt next."),
+            plan_response("r4", "plan-2", PLAN_DONE),
+            message_response("r5", "Both steps are done."),
+        ],
+        "Did the checks pass, and what is left?",
+    )
+    .await?;
+
+    assert_eq!(requests.len(), 5, "the tool call needs its own sample");
+    assert_eq!(
+        reminders(&requests[3]),
+        1,
+        "work in the turn keeps the continuation even on a question"
+    );
     Ok(())
 }

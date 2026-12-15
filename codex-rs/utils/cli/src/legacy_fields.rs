@@ -3,6 +3,8 @@
 //! The last addition preserves per-launch revocation of MCP helper environment grants.
 //! Fork-local: `standing_constraints` and `features.retained_operator_context` so a session
 //! can be launched with the retained-context lanes on or off without editing config.toml.
+//! Fork-local: `continuation_events_path`, the sink the turn-continuation gate records to, so a
+//! launch that ignores user config (a headless worker) can both switch the gate on and name the sink.
 //! `*` matches one map key. `**` denotes an opaque user payload.
 
 pub(super) fn fields(path: &str) -> &'static str {
@@ -11,7 +13,7 @@ pub(super) fn fields(path: &str) -> &'static str {
             "agents allow_login_shell allow_symlinked_codex_home analytics approval_policy approvals_reviewer
             apps apps_mcp_product_sku audio auto_review background_terminal_max_timeout browser_use
             chatgpt_base_url check_for_update_on_startup cli_auth_credentials_store cloud code_mode
-            compact_prompt computer_use daybreak default_permissions desktop developer_instructions
+            compact_prompt computer_use continuation_events_path daybreak default_permissions desktop developer_instructions
             disable_paste_burst experimental_compact_prompt_file experimental_realtime_start_instructions
             experimental_realtime_webrtc_call_base_url experimental_realtime_ws_backend_prompt
             experimental_realtime_ws_base_url experimental_realtime_ws_model

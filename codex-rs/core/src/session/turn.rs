@@ -331,6 +331,8 @@ pub(crate) async fn run_turn(
             return Err(err);
         }
         if matches!(err.details(), CodexErrorDetails::ToolCollision(_)) {
+            super::plan_continuation::record_end(&sess, &turn_context, "turn_error:tool_collision")
+                .await;
             return Err(err);
         }
         let error = err.to_codex_protocol_error();
@@ -383,6 +385,8 @@ pub(crate) async fn run_turn(
                     PersistContext::Standard,
                 )
                 .await;
+                super::plan_continuation::record_end(&sess, &turn_context, "turn_error:setup")
+                    .await;
                 return Err(err.into());
             }
         };
@@ -414,7 +418,10 @@ pub(crate) async fn run_turn(
             .await;
             return Err(err);
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            super::plan_continuation::record_end(&sess, &turn_context, "turn_error:setup").await;
+            return Err(err);
+        }
     };
     // Reopened turns can reuse the extension store after a blocked prompt.
     turn_context
@@ -1364,6 +1371,17 @@ pub(crate) async fn run_turn(
                         retries = plan_continuation.error_retries(),
                         "continuing the turn after a provider error"
                     );
+                    // The wait is visible to the operator, not only to the log.
+                    sess.send_event(
+                        &turn_context,
+                        EventMsg::Warning(WarningEvent {
+                            message: format!(
+                                "The provider rate-limited this turn; waiting {}s before continuing the unfinished plan.",
+                                wait.as_secs()
+                            ),
+                        }),
+                    )
+                    .await;
                     tokio::select! {
                         _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
                         _ = tokio::time::sleep(wait) => {}

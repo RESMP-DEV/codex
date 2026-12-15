@@ -31,7 +31,7 @@ use tracing::warn;
 
 const LONG_RETRY_WAIT: Duration = Duration::from_secs(10);
 const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
-const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
+pub(crate) const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
 const MAX_POST_TURN_REMOTE_COMPACTION_RETRIES: u64 = 2;
 
 #[derive(Debug, Clone, Copy)]

@@ -194,9 +194,15 @@ async fn operator_stopped(sess: &Session) -> bool {
         .is_some_and(|text| is_explicit_stop(&text))
 }
 
+/// Token for an end whose plan could not be read. A constant because the
+/// decision names it and the recorder recognizes it; a literal in each place
+/// could drift apart and silently stop recording these ends.
+pub(super) const PLAN_UNREADABLE: &str = "plan_unreadable";
+
 /// Record why a turn was left to end while its plan had unfinished steps.
-/// Nothing is read or written when no sink is configured, and nothing is
-/// written when the plan could not be read.
+/// Nothing is read or written when no sink is configured. A plan that could
+/// not be read is the one exception to "no count, no line": see
+/// [`decline_count`].
 async fn record_decline(sess: &Session, turn_context: &TurnContext, reason: &'static str) {
     if turn_context.config.continuation_events_path.is_none() {
         return;
@@ -220,28 +226,46 @@ fn decline_count(unfinished: Option<usize>, reason: &str) -> Option<String> {
     match unfinished {
         Some(0) => None,
         Some(count) => Some(count.to_string()),
-        None if reason == "plan_unreadable" => Some("unknown".to_string()),
+        None if reason == PLAN_UNREADABLE => Some("unknown".to_string()),
         None => None,
     }
 }
 
-async fn record_decline_with(
+/// Record a decline with a count that was already read. The count travels
+/// with the decision that used it, so the line never describes a different
+/// read of the plan than the one that ended the turn.
+pub(super) async fn record_decline_with(
     turn_context: &TurnContext,
     reason: &'static str,
     unfinished: Option<usize>,
 ) {
+    record_decline_line(
+        turn_context.config.continuation_events_path.clone(),
+        reason,
+        unfinished,
+        &turn_context.sub_id,
+        turn_context.cwd.display().to_string(),
+    )
+    .await;
+}
+
+/// Write one decline to `path` when there is a line worth writing.
+async fn record_decline_line(
+    path: Option<PathBuf>,
+    reason: &'static str,
+    unfinished: Option<usize>,
+    turn_id: &str,
+    cwd: String,
+) {
     let Some(unfinished) = decline_count(unfinished, reason) else {
         return;
     };
-    if turn_context.config.continuation_events_path.is_none() {
-        return;
-    }
     record_decision(
-        turn_context.config.continuation_events_path.clone(),
+        path,
         "decline",
         reason,
-        format!("unfinished={unfinished} turn={}", turn_context.sub_id),
-        turn_context.cwd.display().to_string(),
+        format!("unfinished={unfinished} turn={turn_id}"),
+        cwd,
     )
     .await;
 }
@@ -298,7 +322,7 @@ pub(super) fn decide_error_retry(
         return RetryDecision::Decline(reason);
     }
     let Some(unfinished) = unfinished else {
-        return RetryDecision::Decline("plan_unreadable");
+        return RetryDecision::Decline(PLAN_UNREADABLE);
     };
     if unfinished == 0 {
         return RetryDecision::Decline("plan_finished");
@@ -322,8 +346,9 @@ pub(super) enum ErrorRetryOutcome {
     NotApplicable,
     /// Sample again after this wait. The decision is already recorded.
     Wait(Duration),
-    /// End the turn; the caller records this reason exactly once.
-    Declined(&'static str),
+    /// End the turn; the caller records this reason exactly once, with the
+    /// plan count this decision already read.
+    Declined(&'static str, Option<usize>),
 }
 
 /// How long to wait before sampling again after a provider error.
@@ -380,7 +405,7 @@ pub(super) async fn error_retry(
             .await;
             ErrorRetryOutcome::Wait(wait)
         }
-        RetryDecision::Decline(reason) => ErrorRetryOutcome::Declined(reason),
+        RetryDecision::Decline(reason) => ErrorRetryOutcome::Declined(reason, unfinished),
     }
 }
 
@@ -1284,6 +1309,41 @@ mod tests {
             Some("unknown".to_string())
         );
         assert_eq!(decline_count(None, "no_progress"), None);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_plan_records_its_end_with_an_unknown_count() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        record_decline_line(
+            Some(path.clone()),
+            PLAN_UNREADABLE,
+            None,
+            "turn-1",
+            "/Users/kearm/permctl".to_string(),
+        )
+        .await;
+        // Any other decline with an unreadable plan writes nothing.
+        record_decline_line(
+            Some(path.clone()),
+            "no_progress",
+            None,
+            "turn-1",
+            "/Users/kearm/permctl".to_string(),
+        )
+        .await;
+        let text = std::fs::read_to_string(&path).expect("written");
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let line: serde_json::Value =
+            serde_json::from_str(text.lines().next().expect("one line")).expect("one json object");
+        assert_eq!(line["outcome"], "decline");
+        assert_eq!(line["action"], "plan_unreadable");
+        assert!(
+            line["detail"]
+                .as_str()
+                .unwrap()
+                .contains("unfinished=unknown")
+        );
     }
 
     #[test]

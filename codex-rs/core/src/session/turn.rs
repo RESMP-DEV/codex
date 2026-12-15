@@ -1387,6 +1387,8 @@ pub(crate) async fn run_turn(
                             }),
                         )
                         .await;
+                        // An operator interrupt here ends the turn as an abort,
+                        // which is not recorded: an abort is not an early stop.
                         tokio::select! {
                             _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
                             _ = tokio::time::sleep(wait) => {}
@@ -1395,8 +1397,14 @@ pub(crate) async fn run_turn(
                         can_drain_pending_input = true;
                         continue;
                     }
-                    super::plan_continuation::ErrorRetryOutcome::Declined(reason) => {
-                        super::plan_continuation::record_end(&sess, &turn_context, reason).await;
+                    super::plan_continuation::ErrorRetryOutcome::Declined(reason, unfinished) => {
+                        // The count is the one the decision read; no second read.
+                        super::plan_continuation::record_decline_with(
+                            &turn_context,
+                            reason,
+                            unfinished,
+                        )
+                        .await;
                     }
                     super::plan_continuation::ErrorRetryOutcome::NotApplicable => {
                         super::plan_continuation::record_end(

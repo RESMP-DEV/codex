@@ -352,15 +352,24 @@ mod tests {
             raw_overrides: vec![
                 "features.retained_operator_context=true".to_string(),
                 "standing_constraints=\"Never delete data.\"".to_string(),
+                "continuation_events_path=\"/tmp/events.jsonl\"".to_string(),
+                "tools.update_plan.enabled=true".to_string(),
             ],
         };
         let keys = overrides.legacy_keys().expect("fork keys are known");
         assert!(keys.contains("features.retained_operator_context"));
         assert!(keys.contains("standing_constraints"));
+        // A headless launch ignores user config, so the sink and the plan tool
+        // have to be settable per launch or the gate cannot run or record.
+        assert!(keys.contains("continuation_events_path"));
+        assert!(keys.contains("tools.update_plan.enabled"));
         let parsed = overrides.parse_overrides().expect("parse_overrides");
         assert_eq!(parsed[0].0, "features.retained_operator_context");
         assert_eq!(parsed[0].1.as_bool(), Some(true));
         assert_eq!(parsed[1].0, "standing_constraints");
+        assert_eq!(parsed[2].0, "continuation_events_path");
+        assert_eq!(parsed[2].1.as_str(), Some("/tmp/events.jsonl"));
+        assert_eq!(parsed[3].0, "tools.update_plan.enabled");
     }
 
     #[test]

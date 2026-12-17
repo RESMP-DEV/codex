@@ -2,7 +2,6 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -10,10 +9,11 @@ import tarfile
 import tempfile
 import textwrap
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from npm_alpha_tag import npm_alpha_tag
 import publish_r2_release as r2
+from npm_alpha_tag import npm_alpha_tag
 from releases import is_valid_release_version, should_make_latest, should_update_version
 
 
@@ -170,24 +170,30 @@ class NpmAlphaTagTest(unittest.TestCase):
                 ("latest", "broken"),
                 ("linux-x64", "0.100.0-alpha.1-linux-x64"),
             ):
-                with self.subTest(tag=tag, current=current):
-                    result = subprocess.CompletedProcess(
-                        [], 0, json.dumps({tag: current})
-                    )
-                    with patch("npm_alpha_tag.subprocess.run", return_value=result):
-                        with self.assertRaises(ValueError):
-                            npm_alpha_tag(tarball, "0.99.9", tag)
+                with (
+                    self.subTest(tag=tag, current=current),
+                    patch(
+                        "npm_alpha_tag.subprocess.run",
+                        return_value=subprocess.CompletedProcess(
+                            [], 0, json.dumps({tag: current})
+                        ),
+                    ),
+                    self.assertRaises(ValueError),
+                ):
+                    npm_alpha_tag(tarball, "0.99.9", tag)
 
     def test_registry_failure_prevents_publish(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tarball = Path(tmpdir) / "package.tgz"
             self.write_package(tarball, "@openai/codex")
-            with patch(
-                "npm_alpha_tag.subprocess.run",
-                side_effect=subprocess.CalledProcessError(1, "npm"),
+            with (
+                patch(
+                    "npm_alpha_tag.subprocess.run",
+                    side_effect=subprocess.CalledProcessError(1, "npm"),
+                ),
+                self.assertRaises(subprocess.CalledProcessError),
             ):
-                with self.assertRaises(subprocess.CalledProcessError):
-                    npm_alpha_tag(tarball, "0.158.0-alpha.10", "alpha")
+                npm_alpha_tag(tarball, "0.158.0-alpha.10", "alpha")
 
 
 class DotSlashReleaseConfigTests(unittest.TestCase):
@@ -284,6 +290,7 @@ class MacVoiceBuildTests(unittest.TestCase):
                 cwd=Path(__file__).resolve().parents[2],
                 env={"PATH": f"{tmp}:{os.environ['PATH']}", "TMPDIR": tmp},
                 capture_output=True,
+                check=False,
                 text=True,
                 timeout=10,
             )
@@ -428,6 +435,7 @@ class StablePublicationTests(unittest.TestCase):
                     result = subprocess.run(
                         [bash, str(script)],
                         cwd=directory,
+                        check=False,
                         env={
                             **os.environ,
                             "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
@@ -471,9 +479,8 @@ class StablePublicationTests(unittest.TestCase):
             {"tag_name": "rust-v0.100.0", "draft": True, "prerelease": False},
             {"tag_name": "rust-v0.100.0", "draft": False, "prerelease": True},
         ):
-            with self.subTest(latest=latest):
-                with self.assertRaises(ValueError):
-                    should_make_latest("0.99.9", latest)
+            with self.subTest(latest=latest), self.assertRaises(ValueError):
+                should_make_latest("0.99.9", latest)
 
     def test_r2_checks_its_channel_and_only_repairs_unreadable_prereleases(self):
         with patch.object(r2, "run_command") as command:

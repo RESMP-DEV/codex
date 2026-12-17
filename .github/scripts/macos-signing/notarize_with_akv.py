@@ -90,8 +90,10 @@ class NotarizationConfiguration:
         command.extend(
             [
                 "--query",
-                '{id:key.kid,apple_key_id:tags."apple-key-id",'
-                'apple_issuer_id:tags."apple-issuer-id"}',
+                (
+                    '{id:key.kid,apple_key_id:tags."apple-key-id",'
+                    'apple_issuer_id:tags."apple-issuer-id"}'
+                ),
                 "--output",
                 "json",
                 "--only-show-errors",
@@ -369,7 +371,7 @@ def retry_after_seconds(value: str) -> float:
     try:
         date = parsedate_to_datetime(value)
         if date.tzinfo is None:
-            date = date.replace(tzinfo=datetime.timezone.utc)
+            date = date.replace(tzinfo=datetime.UTC)
         return max(0, date.timestamp() - time.time())
     except (ValueError, OverflowError, OSError):
         return 0
@@ -393,7 +395,7 @@ def json_request(
     )
     # Measure submission creation separately from signing, upload, and polling.
     if body is not None:
-        started_at = datetime.datetime.now(datetime.timezone.utc)
+        started_at = datetime.datetime.now(datetime.UTC)
         start = time.monotonic()
     status = None
     try:
@@ -513,7 +515,7 @@ def upload_to_apple_s3(
     if not 0 < size <= MAX_SINGLE_UPLOAD_BYTES:
         raise NotarizationError("Notarization payload must be between 1 byte and 5 GiB")
 
-    now = timestamp or datetime.datetime.now(datetime.timezone.utc)
+    now = timestamp or datetime.datetime.now(datetime.UTC)
     amz_date = now.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = now.strftime("%Y%m%d")
     host = f"{credentials['bucket']}.s3.{AWS_REGION}.amazonaws.com"
@@ -530,8 +532,8 @@ def upload_to_apple_s3(
     # Build the signature required by the upload endpoint.
     signed_headers = ";".join(sorted(headers))
     canonical_headers = "".join(f"{name}:{headers[name]}\n" for name in sorted(headers))
-    canonical_request = "\n".join(
-        ["PUT", object_path, "", canonical_headers, signed_headers, file_digest]
+    canonical_request = (
+        f"PUT\n{object_path}\n\n{canonical_headers}\n{signed_headers}\n{file_digest}"
     )
     credential_scope = f"{date_stamp}/{AWS_REGION}/s3/aws4_request"
     string_to_sign = "\n".join(

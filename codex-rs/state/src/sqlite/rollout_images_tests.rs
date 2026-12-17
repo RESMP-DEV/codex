@@ -18,10 +18,11 @@ async fn image_pool_keeps_the_guarded_path_after_junction_removal() -> anyhow::R
 
     let alias = root.path().join("alias");
     // Junctions do not require the Windows symlink privilege.
-    let output = std::process::Command::new("cmd")
+    let output = tokio::process::Command::new("cmd")
         .current_dir(root.path())
         .args(["/D", "/C", "mklink", "/J", "alias", "home"])
-        .output()?;
+        .output()
+        .await?;
     assert!(output.status.success(), "mklink /J failed: {output:?}");
     let existing = PrivateDbPath::open(image_db_path(&alias), /*create*/ false)?;
     let writable = PrivateDbPath::open(image_db_path(&alias), /*create*/ true)?;

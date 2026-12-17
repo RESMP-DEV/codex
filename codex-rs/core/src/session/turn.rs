@@ -717,6 +717,13 @@ pub(crate) async fn run_turn(
                 &turn_context.capture_current_model_info(),
             )
             .await;
+            // Keep the documented block order: anchor first, then the plan
+            // and open-work blocks. Replacing the anchor alone would leave
+            // the turn-start plan ahead of the newest operator ask.
+            sess.record_plan_context(&turn_context, &turn_context.capture_current_model_info())
+                .await;
+            sess.record_open_work_view(&turn_context, &turn_context.capture_current_model_info())
+                .await;
         }
 
         // The retried request follows only if the operator did not stop the

@@ -61,6 +61,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn absolute_path_string(path: &str) -> String {
@@ -2245,6 +2246,7 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
             cli_auth_credentials_store: None,
             chatgpt_base_url: None,
             additional_developer_instructions: None,
+            workspace_announcements: None,
             allowed_approval_policies: Some(vec![AskForApproval::Granular {
                 sandbox_approval: true,
                 rules: true,
@@ -3356,7 +3358,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
             },
             CoreUserInput::Image {
                 image: CoreImageReference::Inline {
-                    image_url: "https://example.com/image.png".to_string(),
+                    image_url: Arc::from("https://example.com/image.png"),
                 },
                 detail: Some(ImageDetail::Original),
             },
@@ -3400,7 +3402,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
                 },
                 UserInput::Image {
                     image: ImageReference::Inline {
-                        url: "https://example.com/image.png".to_string(),
+                        url: Arc::from("https://example.com/image.png"),
                     },
                     detail: Some(ImageDetail::Original),
                 },
@@ -3571,6 +3573,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
     let command_item = TurnItem::CommandExecution(CommandExecutionItem {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: Some("launch-environment".to_string()),
         id: "exec-1".to_string(),
         plugin_id: Some("sample@openai-curated".to_string()),
         script_path: Some("scripts/run.py".to_string()),
@@ -3597,11 +3600,17 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         duration: Some(Duration::from_millis(5)),
     });
 
+    let wire = serde_json::to_string(&command_item).expect("serialize core command");
+    assert!(!wire.contains("launch-environment"));
+    let command = ThreadItemPayload::from(command_item);
+    let wire = serde_json::to_string(&command).expect("serialize app-server command");
+    assert!(!wire.contains("launch-environment"));
     assert_eq!(
-        ThreadItemPayload::from(command_item),
+        command,
         ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: Some("launch-environment".to_string()),
             id: "exec-1".to_string(),
             plugin_id: Some("sample@openai-curated".to_string()),
             script_path: Some("scripts/run.py".to_string()),
@@ -3632,7 +3641,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
                 text: "ok".to_string(),
             },
             codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,AAA".to_string(),
+                image_url: Arc::from("data:image/png;base64,AAA"),
             },
             codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem::InputAudio {
                 audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),
@@ -3656,7 +3665,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
                     text: "ok".to_string(),
                 },
                 DynamicToolCallOutputContentItem::InputImage {
-                    image_url: "data:image/png;base64,AAA".to_string(),
+                    image_url: Arc::from("data:image/png;base64,AAA"),
                 },
                 DynamicToolCallOutputContentItem::InputAudio {
                     audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),
@@ -4021,7 +4030,7 @@ fn user_input_image_references_round_trip_with_stable_wire_shapes() {
         (
             UserInput::Image {
                 image: ImageReference::Inline {
-                    url: "data:image/png;base64,AAA".to_string(),
+                    url: Arc::from("data:image/png;base64,AAA"),
                 },
                 detail: Some(ImageDetail::High),
             },
@@ -4083,14 +4092,14 @@ fn user_input_into_core_preserves_media_fields() {
     assert_eq!(
         UserInput::Image {
             image: ImageReference::Inline {
-                url: "https://example.com/image.png".to_string(),
+                url: Arc::from("https://example.com/image.png"),
             },
             detail: Some(ImageDetail::Original),
         }
         .into_core(),
         CoreUserInput::Image {
             image: CoreImageReference::Inline {
-                image_url: "https://example.com/image.png".to_string(),
+                image_url: Arc::from("https://example.com/image.png"),
             },
             detail: Some(ImageDetail::Original),
         }
@@ -5291,7 +5300,7 @@ fn dynamic_tool_response_serializes_text_image_and_audio_content_items() {
                 text: "dynamic-ok".to_string(),
             },
             DynamicToolCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,AAA".to_string(),
+                image_url: Arc::from("data:image/png;base64,AAA"),
             },
             DynamicToolCallOutputContentItem::InputAudio {
                 audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),

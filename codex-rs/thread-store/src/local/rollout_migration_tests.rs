@@ -341,7 +341,7 @@ async fn migration_publishes_canonical_projected_history_and_is_idempotent() {
     let thread_id = ThreadId::new();
     let user_event = UserMessageEvent {
         message: "first question".to_string(),
-        images: Some(vec!["https://example.com/image.png".to_string()]),
+        images: Some(vec![Arc::from("https://example.com/image.png")]),
         image_details: vec![Some(ImageDetail::Original)],
         file_ids: Some(vec!["file_123".to_string()]),
         file_id_details: vec![Some(ImageDetail::High)],
@@ -420,7 +420,7 @@ async fn migration_publishes_canonical_projected_history_and_is_idempotent() {
         },
         UserInput::Image {
             image: ImageReference::Inline {
-                image_url: "https://example.com/image.png".to_string(),
+                image_url: Arc::from("https://example.com/image.png"),
             },
             detail: Some(ImageDetail::Original),
         },
@@ -528,9 +528,9 @@ async fn migration_projects_explicit_and_implicit_legacy_completed_items() {
     assert_eq!(items.items[0].turn_id, "explicit");
     assert_eq!(items.items[3].turn_id, turns.turns[1].turn_id);
     let command: serde_json::Value =
-        serde_json::from_slice(&items.items[0].item_json).expect("parse projected command");
+        serde_json::to_value(&items.items[0].payload).expect("parse projected command");
     let reasoning: serde_json::Value =
-        serde_json::from_slice(&items.items[3].item_json).expect("parse projected reasoning");
+        serde_json::to_value(&items.items[3].payload).expect("parse projected reasoning");
     assert_eq!(command["type"], "commandExecution");
     let aggregated_output = command["aggregatedOutput"]
         .as_str()
@@ -545,7 +545,7 @@ async fn migration_projects_explicit_and_implicit_legacy_completed_items() {
     for (item, model) in items.items[1..3].iter().zip([None, Some("gpt-5")]) {
         assert_eq!(item.turn_id, "explicit");
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&item.item_json).unwrap(),
+            serde_json::to_value(&item.payload).unwrap(),
             json!({
                 "type": "subAgentActivity",
                 "id": if model.is_some() { "spawn" } else { "old-spawn" },
@@ -568,7 +568,7 @@ async fn migration_preserves_image_generation_failure_metadata() {
         status: "failed".to_string(),
         revised_prompt: Some("paint a blue whale".to_string()),
         image: GeneratedImageRef::Inline {
-            result: String::new(),
+            result: Arc::default(),
         },
         transparent_background: None,
         failure: Some(ImageGenerationFailure::UsageLimitExceeded {
@@ -636,7 +636,7 @@ async fn migration_preserves_image_generation_input_observations() {
         status: "completed".to_string(),
         revised_prompt: Some("paint a blue whale".to_string()),
         image: GeneratedImageRef::Inline {
-            result: "cG5n".to_string(),
+            result: Arc::from("cG5n"),
         },
         transparent_background: None,
         failure: None,

@@ -4,6 +4,7 @@ use super::*;
 use crate::app_event::AppEvent;
 use crate::branch_summary::PullRequestLookup;
 use crate::chatwidget::rate_limits::RATE_LIMIT_SWITCH_PROMPT_VIEW_ID;
+use codex_protocol::openai_models::ModelAccessPrograms;
 
 impl ChatWidget {
     pub(crate) fn set_daybreak_enabled(&mut self, enabled: bool) {
@@ -62,7 +63,7 @@ impl ChatWidget {
             .iter()
             .find(|entry| entry.model == model)
             .and_then(|entry| entry.available_access_programs.as_ref())
-            .is_some_and(|programs| programs.standard().is_none() && programs.daybreak().is_some())
+            .is_some_and(ModelAccessPrograms::requires_daybreak)
     }
 
     pub(crate) fn daybreak_enabled_for_model(&self, model: &str) -> bool {
@@ -645,11 +646,19 @@ impl ChatWidget {
             self.config.cwd = local;
             self.permission_discovery = None;
         }
-        crate::session_state::retarget_workspace_root(
-            &mut self.current_workspace_roots,
-            &self.current_cwd,
-            &cwd,
-        );
+        if replay_kind.is_none()
+            && let Some(envs) = settings.environments.as_deref()
+            && !matches!(envs, [env] if env.environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID)
+            && let Some(confirmed) = &self.confirmed_permissions
+        {
+            self.current_workspace_roots.clone_from(&confirmed.roots);
+        } else {
+            crate::session_state::retarget_workspace_root(
+                &mut self.current_workspace_roots,
+                &self.current_cwd,
+                &cwd,
+            );
+        }
         crate::session_state::sync_local_workspace_roots(
             &mut self.config,
             &self.current_workspace_roots,

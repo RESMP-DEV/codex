@@ -92,7 +92,8 @@ pub(super) fn transcript(
                 item.at_ms,
             ))
         }
-        cloud::TranscriptUpdate::CommandOutputDelta(_)
+        cloud::TranscriptUpdate::Voice(_)
+        | cloud::TranscriptUpdate::CommandOutputDelta(_)
         | cloud::TranscriptUpdate::FileChangeOutputDelta(_)
         | cloud::TranscriptUpdate::FileChangePatchUpdated(_) => return Ok(None),
     }))
@@ -132,7 +133,7 @@ pub(super) fn item_summary(item: cloud::ItemSummary) -> Option<protocol::ThreadI
                         protocol::UserInput::Image {
                             image: match image {
                                 cloud::ImageReference::Url(url) => {
-                                    protocol::ImageReference::Inline { url }
+                                    protocol::ImageReference::Inline { url: url.into() }
                                 }
                                 cloud::ImageReference::FileId(file_id) => {
                                     protocol::ImageReference::File { file_id }

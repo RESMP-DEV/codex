@@ -256,6 +256,7 @@ use wiremock::ResponseTemplate;
 use uuid::Uuid;
 
 use codex_protocol::mcp::CallToolResult as McpCallToolResult;
+use codex_rollout::RolloutImageMode;
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
 use serde_json::json;
@@ -308,6 +309,7 @@ impl StepContext {
             sampled_through_sequence: None,
             native_realtime_origin: Default::default(),
             worker_self_stop: None,
+            source_response_id: Default::default(),
             turn_cancellation: tokio_util::sync::CancellationToken::new(),
             preempt: turn
                 .config
@@ -1546,12 +1548,6 @@ async fn danger_full_access_tool_attempts_do_not_enforce_managed_network() -> an
                 tty: false,
                 proposed_execpolicy_amendment: None,
             })
-        }
-    }
-
-    impl crate::tools::sandboxing::Sandboxable for ProbeToolRuntime {
-        fn sandbox_preference(&self) -> codex_sandboxing::SandboxablePreference {
-            codex_sandboxing::SandboxablePreference::Auto
         }
     }
 
@@ -2973,13 +2969,13 @@ async fn prepares_image_failures_before_history_insertion() {
                 },
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,%%%".to_string(),
+                        image_url: Arc::from("data:image/png;base64,%%%"),
                     },
                     detail: Some(ImageDetail::High),
                 },
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "https://example.com/image.png".to_string(),
+                        image_url: Arc::from("https://example.com/image.png"),
                     },
                     detail: Some(ImageDetail::High),
                 },
@@ -3048,13 +3044,13 @@ async fn prepares_resumed_history_before_installing_it() {
         content: vec![
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,%%%".to_string(),
+                    image_url: Arc::from("data:image/png;base64,%%%"),
                 },
                 detail: Some(ImageDetail::High),
             },
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "https://example.com/image.png".to_string(),
+                    image_url: Arc::from("https://example.com/image.png"),
                 },
                 detail: Some(ImageDetail::High),
             },
@@ -4619,10 +4615,9 @@ async fn set_rate_limits_updates_plan_type_when_present() {
 }
 
 #[test]
-fn prefers_structured_content_when_present() {
+fn structured_content_alone_remains_text() {
     let ctr = McpCallToolResult {
-        // Content present but should be ignored because structured_content is set.
-        content: vec![text_block("ignored")],
+        content: vec![],
         is_error: None,
         structured_content: Some(json!({
             "ok": true,
@@ -4792,19 +4787,25 @@ fn falls_back_to_content_when_structured_is_null() {
 }
 
 #[test]
-fn success_flag_reflects_is_error_true() {
+fn preserves_structured_error_and_explanation_on_failure() {
     let ctr = McpCallToolResult {
-        content: vec![text_block("unused")],
+        content: vec![text_block("execution_failed: file_not_found")],
         is_error: Some(true),
-        structured_content: Some(json!({ "message": "bad" })),
+        structured_content: Some(json!({"error_code": "INVALID_ARGUMENT"})),
         meta: None,
     };
 
-    let got = ctr.into_function_call_output_payload();
+    let got =
+        ctr.as_function_call_output_payload(codex_protocol::models::McpOutputMode::PreserveBoth);
     let expected = FunctionCallOutputPayload {
-        body: FunctionCallOutputBody::Text(
-            serde_json::to_string(&json!({ "message": "bad" })).unwrap(),
-        ),
+        body: FunctionCallOutputBody::ContentItems(vec![
+            FunctionCallOutputContentItem::InputText {
+                text: r#"{"error_code":"INVALID_ARGUMENT"}"#.into(),
+            },
+            FunctionCallOutputContentItem::InputText {
+                text: "execution_failed: file_not_found".into(),
+            },
+        ]),
         success: Some(false),
     };
 
@@ -4874,6 +4875,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -7181,7 +7183,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
             Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&skill_fs)),
         )
         .await;
-    let turn_context = Session::make_turn_context(
+    let turn_context = session.make_turn_context(
         thread_id,
         SessionId::from(thread_id),
         Arc::clone(&session.services.granted_permissions_by_environment_id),
@@ -7949,7 +7951,6 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     let handle = tokio::spawn({
         let session = Arc::clone(&session);
-        let turn_context = Arc::clone(&turn_context);
         let step_context = Arc::clone(&step_context);
         let tracker = Arc::clone(&tracker);
         let call_id = call_id.clone();
@@ -7957,7 +7958,6 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
             let invocation = ToolInvocation {
                 session,
                 step_context,
-                turn: turn_context,
                 cancellation_token: CancellationToken::new(),
                 tracker,
                 call_id: call_id.into(),
@@ -8044,7 +8044,6 @@ async fn request_permissions_tool_rejects_invalid_requests(
     let invocation = ToolInvocation {
         session: Arc::new(session),
         step_context,
-        turn: turn_context,
         cancellation_token: CancellationToken::new(),
         tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
         call_id: "call-1".into(),
@@ -8789,6 +8788,7 @@ async fn shutdown_complete_does_not_append_to_thread_store_after_shutdown() {
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -8930,6 +8930,7 @@ async fn submission_loop_channel_close_runs_full_thread_teardown() -> anyhow::Re
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -9491,7 +9492,7 @@ where
             Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&skill_fs)),
         )
         .await;
-    let turn_context = Arc::new(Session::make_turn_context(
+    let turn_context = Arc::new(session.make_turn_context(
         thread_id,
         SessionId::from(thread_id),
         Arc::clone(&session.services.granted_permissions_by_environment_id),
@@ -10385,6 +10386,7 @@ async fn step_context_keeps_its_mcp_runtime_for_tools() -> anyhow::Result<()> {
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,
             disabled_reason: None,
+            upstream_url: None,
             startup_timeout_sec: None,
             tool_timeout_sec: None,
             default_tools_approval_mode: None,
@@ -12161,6 +12163,7 @@ async fn attach_in_memory_thread_store(
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -12971,7 +12974,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
         },
         UserInput::Image {
             image: ImageReference::Inline {
-                image_url: image_url.clone(),
+                image_url: Arc::from(image_url.as_str()),
             },
             detail: Some(ImageDetail::High),
         },
@@ -13007,7 +13010,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
             },
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: image_url.clone(),
+                    image_url: Arc::from(image_url.as_str()),
                 },
                 detail: Some(ImageDetail::Original),
             },
@@ -13065,7 +13068,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
             local_images,
             ..
         }) if message == "late pending input"
-            && images == Some(vec![image_url])
+            && images == Some(vec![Arc::from(image_url)])
             && text_elements == vec![text_element]
             && local_images.is_empty()
     ));
@@ -13652,7 +13655,7 @@ async fn fatal_tool_error_stops_turn_and_reports_error() {
     };
 
     let call = router
-        .build_tool_call(item.clone())
+        .build_tool_call(&item)
         .expect("build tool call")
         .expect("tool call present");
     let tracker = Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new()));
@@ -13802,7 +13805,6 @@ async fn unified_exec_rejects_escalated_permissions_when_policy_not_on_request()
     let resp = handler
         .handle(ToolInvocation {
             session: Arc::clone(&session),
-            turn: Arc::clone(&turn_context),
             step_context,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::clone(&tracker),

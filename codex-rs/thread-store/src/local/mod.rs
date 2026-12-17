@@ -13,6 +13,7 @@ mod pending_thread_metadata;
 mod projects;
 mod read_thread;
 mod revert_thread;
+mod rollout_image_hydration;
 mod rollout_migration;
 // This lands before the reader PRs that consume the shared lineage resolver.
 #[allow(dead_code)]
@@ -21,11 +22,15 @@ mod search_threads;
 mod thread_attachments;
 mod thread_history;
 mod thread_history_materialization;
+#[cfg(test)]
+#[path = "thread_image_cleanup_tests.rs"]
+mod thread_image_cleanup_tests;
 mod thread_rollout_resolver;
 mod thread_sections;
 mod unarchive_thread;
 mod update_thread_metadata;
 
+pub use thread_history::ImageHydration;
 pub use thread_history::turn_sources::TurnChange;
 
 #[cfg(test)]
@@ -49,10 +54,12 @@ mod test_support;
 mod timestamp_metadata_tests;
 
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::realtime::RealtimeItem;
 use codex_rollout::ResponseItemEnvelope;
+use codex_rollout::RolloutGitInfo;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::StateDbHandle;
@@ -345,6 +352,15 @@ impl LocalThreadStore {
         self.state_db.is_some() && matches!(self.config.sqlite.is_nfs().await, Ok(false))
     }
 
+    /// Finds images owned by a thread even when an earlier deletion already removed its rollout.
+    pub async fn has_owned_thread_images(&self, thread_id: ThreadId) -> ThreadStoreResult<bool> {
+        codex_rollout::has_thread_images(self.config.codex_home.as_path(), &[thread_id])
+            .await
+            .map_err(|err| ThreadStoreError::Internal {
+                message: format!("failed to inspect thread images: {err}"),
+            })
+    }
+
     async fn thread_history_db(&self) -> ThreadStoreResult<&sqlx::SqlitePool> {
         if self.state_db.is_none() {
             return Err(ThreadStoreError::Unsupported {
@@ -536,17 +552,30 @@ impl LocalThreadStore {
         &self,
         params: ListTurnsParams,
         turn_id: Option<&str>,
+        images: ImageHydration,
     ) -> ThreadStoreResult<TurnPage> {
         let options = thread_history::TurnReadOptions {
             include_sources: true,
             turn_id,
+            images,
         };
         thread_history::list_turns(self, params, options).await
     }
 
-    /// Lists projection-backed items without enabling app-server routing yet.
+    /// Lists items with all image references resolved.
     pub async fn list_items(&self, params: ListItemsParams) -> ThreadStoreResult<ItemPage> {
-        thread_history::list_items(self, params).await
+        self.list_items_with_images(params, ImageHydration::Eager)
+            .await
+    }
+
+    /// Selects which images to load before projecting an item page or reading a single image.
+    /// Only eager pages can be returned to a client without further processing.
+    pub async fn list_items_with_images(
+        &self,
+        params: ListItemsParams,
+        images: ImageHydration,
+    ) -> ThreadStoreResult<ItemPage> {
+        thread_history::list_items(self, params, images).await
     }
 
     /// Reads the independent realtime projection without starting a runtime.
@@ -613,7 +642,23 @@ impl ThreadStore for LocalThreadStore {
     }
 
     fn create_thread(&self, params: CreateThreadParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(async move { live_writer::create_thread(self, params).await })
+        Box::pin(live_writer::create_thread(
+            self,
+            params,
+            RolloutGitInfo::CollectOnWrite,
+        ))
+    }
+
+    fn create_thread_with_git_info(
+        &self,
+        params: CreateThreadParams,
+        git_info: Option<GitInfo>,
+    ) -> ThreadStoreFuture<'_, ()> {
+        Box::pin(live_writer::create_thread(
+            self,
+            params,
+            RolloutGitInfo::Captured(git_info),
+        ))
     }
 
     fn stage_pending_thread_metadata(
@@ -715,6 +760,13 @@ impl ThreadStore for LocalThreadStore {
         params: LoadThreadHistoryParams,
     ) -> ThreadStoreFuture<'_, StoredModelContext> {
         Box::pin(async move { model_context::load_latest_model_context(self, params).await })
+    }
+
+    fn load_latest_fork_settings(
+        &self,
+        thread_id: ThreadId,
+    ) -> ThreadStoreFuture<'_, Vec<RolloutItem>> {
+        Box::pin(model_context::load_latest_fork_settings(self, thread_id))
     }
 
     fn read_original_history(
@@ -1069,6 +1121,7 @@ mod tests {
     use codex_protocol::protocol::TurnContextItem;
     use codex_protocol::protocol::TurnStartedEvent;
     use codex_protocol::protocol::UserMessageEvent;
+    use codex_rollout::RolloutImageMode;
     use codex_rollout::RolloutItem;
     use pretty_assertions::assert_eq;
     use tempfile::TempDir;
@@ -1307,6 +1360,7 @@ mod tests {
                     cwd: Some(home.path().to_path_buf()),
                     model_provider: "test-provider".to_string(),
                     memory_mode: ThreadMemoryMode::Enabled,
+                    rollout_image_mode: RolloutImageMode::Inline,
                 },
             },
             /*resume_preparation*/ None,
@@ -1704,6 +1758,7 @@ mod tests {
                     cwd: Some(home.path().to_path_buf()),
                     model_provider: "different-provider".to_string(),
                     memory_mode: ThreadMemoryMode::Enabled,
+                    rollout_image_mode: RolloutImageMode::Inline,
                 },
             },
             /*resume_preparation*/ None,
@@ -1761,6 +1816,7 @@ mod tests {
                     cwd: Some(home.path().to_path_buf()),
                     model_provider: "different-provider".to_string(),
                     memory_mode: ThreadMemoryMode::Enabled,
+                    rollout_image_mode: RolloutImageMode::Inline,
                 },
             },
             /*resume_preparation*/ None,
@@ -2251,6 +2307,7 @@ mod tests {
                     cwd: None,
                     model_provider: "test-provider".to_string(),
                     memory_mode: ThreadMemoryMode::Enabled,
+                    rollout_image_mode: RolloutImageMode::Inline,
                 },
             })
             .await
@@ -2684,6 +2741,7 @@ mod tests {
             cwd: Some(std::env::current_dir().expect("cwd")),
             model_provider: "test-provider".to_string(),
             memory_mode: ThreadMemoryMode::Enabled,
+            rollout_image_mode: RolloutImageMode::Inline,
         }
     }
 

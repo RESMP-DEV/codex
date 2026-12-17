@@ -17,6 +17,24 @@ fn cloud_exec_rejects_unsupported_options_before_starting_a_thread() {
 }
 
 #[test]
+fn cloud_exec_keeps_explicit_effort_out_of_config_overrides() {
+    let thread = uuid::Uuid::nil().to_string();
+    for (cmd, level) in [(vec![], "high"), (vec!["resume", &thread], "disabled")] {
+        let args = ["codex-exec", "--cloud", "--effort", level];
+        let mut cli = Cli::parse_from(args.into_iter().chain(cmd).chain(["hello"]));
+        cli.apply_conversation_options().unwrap();
+        crate::remote::validate_cloud(&cli).unwrap();
+        assert_eq!(cli.conversation.effort.as_ref().unwrap().as_str(), level);
+
+        cli.config_overrides.raw_overrides = vec!["model_reasoning_effort=low".into()];
+        cli.apply_conversation_options().unwrap();
+        assert!(crate::remote::validate_cloud(&cli).is_err());
+    }
+    let mut typo = Cli::parse_from(["codex-exec", "--cloud", "--effort", "hgh"]);
+    assert!(typo.apply_conversation_options().is_err());
+}
+
+#[test]
 fn resume_parses_prompt_after_global_flags() {
     const PROMPT: &str = "echo resume-with-global-flags-after-subcommand";
     let cli = Cli::parse_from([
@@ -222,4 +240,36 @@ fn remote_accepts_a_turn_without_a_permission_profile() {
     let cli = Cli::parse_from(["codex-exec", "--remote", "ws://127.0.0.1:1", "hello"]);
 
     assert!(crate::remote::ensure_supported_flags(&cli).is_ok());
+}
+
+#[test]
+fn subagent_preference_follows_the_last_flag_on_local_prompts() {
+    for (args, expected) in [
+        (vec!["hello"], None),
+        (vec!["--", "--subagents"], None),
+        (vec!["--", "--no-subagents"], None),
+        (vec!["--subagents", "--no-subagents", "hello"], Some(false)),
+        (vec!["--no-subagents", "--subagents", "hello"], Some(true)),
+    ] {
+        let prompt = args.last().copied();
+        let mut cli = Cli::try_parse_from(std::iter::once("codex-exec").chain(args)).unwrap();
+        cli.apply_launch_flags().unwrap();
+        assert_eq!(cli.prompt.as_deref(), prompt);
+        let expected = expected.map(|v| format!("agents.enabled={v}"));
+        assert_eq!(cli.config_overrides.raw_overrides, expected.as_slice());
+    }
+}
+
+#[test]
+fn subagent_flags_require_a_fresh_local_exec_prompt() {
+    for args in [
+        vec!["--subagents", "review", "--uncommitted"],
+        vec!["--no-subagents", "resume", "--last"],
+        vec!["--subagents", "fork", "id"],
+        vec!["--remote", "unix://", "--no-subagents"],
+        vec!["--cloud", "--no-subagents", "hello"],
+    ] {
+        let mut cli = Cli::try_parse_from(std::iter::once("codex-exec").chain(args)).unwrap();
+        assert!(cli.apply_launch_flags().is_err());
+    }
 }

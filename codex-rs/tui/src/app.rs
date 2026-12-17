@@ -107,7 +107,7 @@ use codex_app_server_protocol::ConfigBatchWriteParams;
 use codex_app_server_protocol::ConfigReadResponse;
 use codex_app_server_protocol::ConfigValueWriteParams;
 use codex_app_server_protocol::ConfigWriteResponse;
-use codex_app_server_protocol::FeedbackUploadParams;
+use codex_app_server_protocol::FeedbackParams;
 use codex_app_server_protocol::GetAccountRateLimitsResponse;
 use codex_app_server_protocol::HooksListEntry;
 use codex_app_server_protocol::ListMcpServerStatusParams;
@@ -160,7 +160,6 @@ use codex_protocol::openai_models::ModelAvailabilityNux;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ModelUpgrade;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
-use codex_rollout::StateDbHandle;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_approval_presets::builtin_permission_profile_for_active_permission_profile;
 use color_eyre::eyre::Result;
@@ -206,6 +205,7 @@ mod agents_overview_actions;
 mod agents_overview_archive;
 mod agents_overview_details;
 pub(crate) mod agents_overview_discovery;
+pub(crate) mod agents_overview_pins;
 mod agents_overview_preload;
 mod agents_overview_threads;
 mod agents_overview_usage;
@@ -282,6 +282,7 @@ mod replay_filter;
 mod resize_reflow;
 mod resume_config;
 mod resume_preparation;
+mod rex_links;
 mod right_click_paste;
 mod root_view;
 mod status_line_settings;
@@ -619,11 +620,6 @@ pub(crate) struct App {
     launch_cwd: PathBuf,
     /// Resume anchor selected by `/cd`; ordinary resumes retain the immutable launch cwd.
     runtime_working_directory_override: Option<PathBuf>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "retain the state runtime for the app lifetime")
-    )]
-    pub(crate) state_db: Option<StateDbHandle>,
     cli_kv_overrides: Vec<(String, TomlValue)>,
     harness_overrides: ConfigOverrides,
     loader_overrides: LoaderOverrides,
@@ -653,6 +649,7 @@ pub(crate) struct App {
     terminal_title_invalid_items_warned: Arc<AtomicBool>,
 
     pub(crate) feedback: codex_feedback::CodexFeedback,
+    tui_log_dir: crate::session_logs::LogSource,
     feedback_audience: FeedbackAudience,
     environment_manager: Arc<EnvironmentManager>,
     app_server_target: AppServerTarget,
@@ -773,6 +770,8 @@ enum RuntimePolicyOverrideScope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuntimePermissionProfileTurnOverride {
+    /// Keep the launch definition for directory checks without replaying it on a turn.
+    DirectoryGuard,
     Preserve,
     LegacySandbox,
 }
@@ -866,6 +865,8 @@ impl App {
     fn shortcut_guide_owns_input(&self, tui: &tui::Tui) -> bool {
         self.overlay.is_none()
             && self.chat_widget.shortcut_overlay_visible()
+            && self.chat_widget.composer_is_empty()
+            && !self.workspace_center_owns_input()
             && !self.focused_sidebar_chooser(tui)
             && !(tui.is_owned_screen()
                 && (self.backtrack.overlay_preview_active
@@ -873,6 +874,13 @@ impl App {
                     || self
                         .transcript_view
                         .owns_interaction_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))))
+    }
+
+    fn sync_shortcut_guide_keyboard_mode(&self, tui: &mut tui::Tui) {
+        let enabled = self.shortcut_guide_owns_input(tui)
+            && self.chat_widget.shortcut_guide_is_keyboard()
+            && tui.is_terminal_focused();
+        tui.set_shortcut_guide_keyboard_mode(enabled);
     }
 
     pub(crate) async fn handle_tui_event(
@@ -887,6 +895,10 @@ impl App {
         }
         if let TuiEvent::Key(key) = &mut event {
             *key = self.resolve_key_layout(tui, *key);
+            // Suppress a held chord completion before legacy Vim input splits Alt into Escape.
+            if self.chat_widget.consume_view_transition_key_event(*key) {
+                return Ok(AppRunControl::Continue);
+            }
         }
         if matches!(event, TuiEvent::Draw) && tui::mouse_capture_disabled() {
             self.sidebar_press = None;
@@ -916,7 +928,16 @@ impl App {
         self.transcript_view.agent_links = self
             .side_retention_enabled(tui)
             .then(|| app_server.backend_id());
-        self.transcript_view.document_links = self.document_preview_available(tui, app_server);
+        let previews = self.document_preview_available(tui, app_server);
+        self.transcript_view.document_links = previews && self.chat_widget.has_preview_workspace();
+        if let Some(source) = self
+            .current_displayed_thread_id()
+            .and_then(|id| self.side_conversation_target(id))
+            && let Some(peer) = self.view_for_thread_mut(source)
+        {
+            peer.transcript_view.document_links =
+                previews && peer.chat_widget.has_preview_workspace();
+        }
         crate::markdown_render::preferences::set_document_links(
             self.transcript_view.document_links,
         );
@@ -926,16 +947,17 @@ impl App {
         // Input for a chooser or the previous prompt must not decide an unseen request.
         let queued_prompt_needs_draw =
             !self.overlay_owns_input() && self.chat_widget.queued_prompt_needs_draw();
-        if (queued_prompt_needs_draw
-            || self.conversation_frame.panel_area().is_some()
-            || self.sidebar().is_some_and(|pane| pane.close.is_some()))
-            && self.chat_widget.has_active_modal()
+        let modal_replaced_sidebar = self.chat_widget.has_active_modal()
+            && (self.conversation_frame.panel_area().is_some()
+                || self.sidebar().is_some_and(|pane| pane.close.is_some()));
+        if (queued_prompt_needs_draw || modal_replaced_sidebar)
             && matches!(
                 &event,
                 TuiEvent::Key(_) | TuiEvent::Mouse(_) | TuiEvent::Paste(_)
             )
         {
             if let TuiEvent::Key(key) = &event
+                && !self.chat_widget.consume_view_transition_key_event(*key)
                 && key.kind != KeyEventKind::Release
             {
                 self.chat_widget.suppress_current_view_key_until_release(
@@ -973,7 +995,12 @@ impl App {
         if self.guard_pending_paste_submission(tui, &event) {
             return Ok(AppRunControl::Continue);
         }
-        self.invalidate_right_click_paste(&event);
+        let modifier_report =
+            matches!(&event, TuiEvent::Key(key) if matches!(key.code, KeyCode::Modifier(_)));
+        // Defer invalidation for standalone reports the keyboard guide may consume.
+        if !modifier_report {
+            self.invalidate_right_click_paste(&event);
+        }
         self.finish_clipboard(tui, &event);
         // Clipboard reads started by the composer already have a validated target.
         let composer_paste = matches!(event, TuiEvent::Draw);
@@ -987,7 +1014,26 @@ impl App {
                 TuiEvent::Key(_) | TuiEvent::Paste(_) | TuiEvent::Mouse(_)
             )
         {
+            if modifier_report {
+                self.invalidate_right_click_paste(&event);
+            }
             self.discard_startup_modal_input(tui)?;
+            return Ok(AppRunControl::Continue);
+        }
+        let guide_owns_input = self.shortcut_guide_owns_input(tui);
+        self.sync_shortcut_guide_keyboard_mode(tui);
+        if (modifier_report || !matches!(event, TuiEvent::Key(_)) || !guide_owns_input)
+            && self
+                .chat_widget
+                .handle_shortcut_guide_event(&event, guide_owns_input)
+        {
+            return Ok(AppRunControl::Continue);
+        }
+        if modifier_report {
+            self.invalidate_right_click_paste(&event);
+        }
+        // A terminal can queue modifier reports before the chord hint disables guide mode.
+        if modifier_report && self.key_chord_matcher.is_pending() {
             return Ok(AppRunControl::Continue);
         }
         if matches!(&event, TuiEvent::Key(key) if key.kind != KeyEventKind::Release)
@@ -1029,7 +1075,7 @@ impl App {
             }
             self.backtrack.select_exit_key = None;
         }
-        if self.continue_passive_link_drag(tui, &event)?
+        if self.continue_passive_link_drag(tui, app_server, &event)?
             || self.handle_divider_event(tui, &event).await?
             || self.handle_rendered_selection_event(tui, &event)?
         {
@@ -1055,10 +1101,6 @@ impl App {
             match &event {
                 TuiEvent::Key(key) => {
                     Box::pin(self.handle_workspace_key(tui, app_server, *key)).await;
-                    if !self.agents_overview.workspace.is_open() {
-                        self.cancel_cloud_inventory_refresh(app_server).await;
-                        self.leave_reconnect_overview();
-                    }
                     return Ok(AppRunControl::Continue);
                 }
                 TuiEvent::Paste(text) if !composer_paste => {
@@ -1118,13 +1160,18 @@ impl App {
         };
         if let TuiEvent::Key(key) = &event
             && crate::text_selection::is_copy_key(*key)
-            && !transcript_owns_input
             && self.conversation_focus_available(tui)
             && let Some(painted) = self.conversation_frame.side_pane()
             && let Some(current) =
                 side_pane::layout(self, tui, tui.terminal.last_known_screen_size.into())
             && current.passive_thread == painted.passive_thread
-            && self.handle_passive_transcript_event(tui, current.passive_thread, &event)
+            // Find can own Ctrl+C even after a drag selected text in the other chat.
+            && (!transcript_owns_input
+                || (self.transcript_view.is_search_editing()
+                    && !self.transcript_view.has_selection_range()
+                    && self.view_for_thread(current.passive_thread)
+                        .is_some_and(|peer| peer.transcript_view.has_selection_range())))
+            && self.handle_passive_transcript_event(tui, app_server, current.passive_thread, &event)
         {
             self.cancel_pending_key_chord();
             return Ok(AppRunControl::Continue);
@@ -1146,6 +1193,9 @@ impl App {
                         && self.chat_widget.composer_is_empty()
                         && self.chat_widget.no_modal_or_popup_active()))
             {
+                if self.chat_widget.consume_view_transition_key_event(*key) {
+                    return Ok(AppRunControl::Continue);
+                }
                 return Ok(AppRunControl::Exit(ExitReason::UserRequested));
             }
             if crate::key_hint::ctrl(KeyCode::Char('r')).is_press(*key)
@@ -1214,7 +1264,13 @@ impl App {
             && self.is_side_toggle(*key)
             && (self.transcript_view.has_dot_focus()
                 || matches!(&self.overlay, Some(Overlay::Transcript(o)) if o.is_dot_exchange() || o.is_select_mode()))
+            // The Dot switch yields only when the chord can actually hide a pane.
+            && !matches!(self.key_chord_matcher.clone().advance(
+                *key, &self.keymap.chords, self.key_chord_contexts(tui),
+            ), crate::keymap::KeyChordMatch::Completed(action)
+                if self.keymap.app.hide_all_sidebars.is_pressed(action) && self.can_hide_all_sidebars())
         {
+            self.cancel_pending_key_chord();
             if matches!(&self.overlay, Some(Overlay::Transcript(o)) if o.is_dot_exchange()) {
                 self.close_transcript_overlay(tui);
             }
@@ -1249,6 +1305,13 @@ impl App {
                 && !(tui.is_owned_screen()
                     && crate::transcript_view::JumpTarget::from_key(key_event).is_some())
             {
+                // A held Alt motion is one physical key, not Escape followed by a command.
+                if self
+                    .chat_widget
+                    .consume_view_transition_key_event(key_event)
+                {
+                    return Ok(AppRunControl::Continue);
+                }
                 // Restore both strokes before chords or global shortcuts can consume them.
                 if let Some(escape) = self.route_key_chord_event(tui, escape) {
                     self.handle_key_event(tui, app_server, escape).await;
@@ -1259,10 +1322,14 @@ impl App {
             let Some(key_event) = self.route_key_chord_event(tui, key_event) else {
                 return Ok(AppRunControl::Continue);
             };
-            if self.routed_key_activation.is_none()
-                && self.shortcut_guide_owns_input(tui)
-                && self.chat_widget.handle_shortcut_view_key(key_event)
+            let guide_owns_routed_input = self.shortcut_guide_owns_input(tui);
+            if guide_owns_input
+                && self.routed_key_activation.is_none()
+                && self
+                    .chat_widget
+                    .handle_shortcut_guide_event(&TuiEvent::Key(key_event), guide_owns_routed_input)
             {
+                self.sync_shortcut_guide_keyboard_mode(tui);
                 return Ok(AppRunControl::Continue);
             }
             TuiEvent::Key(key_event)
@@ -1292,24 +1359,16 @@ impl App {
                 && painted.passive.union(painted.focused) == self.workspace_chat_area(size.into())
             {
                 let painted_area = painted.passive;
-                if let Some(link) = self.transcript_link_at(*press) {
-                    use crate::terminal_hyperlinks::ReaderLink;
+                if self.transcript_link_at(*press).is_some() {
                     if press.modifiers.is_empty() {
-                        self.passive_link_drag = Some((current.passive_thread, painted.passive));
-                        self.handle_passive_transcript_event(tui, current.passive_thread, &event);
-                    } else {
-                        match link {
-                            ReaderLink::Agent(agent) => {
-                                self.app_event_tx.send(AppEvent::OpenSidebarAgent {
-                                    backend: app_server.backend_id(),
-                                    source: current.passive_thread,
-                                    agent,
-                                });
-                            }
-                            ReaderLink::External(url) => self.open_url_in_browser(url),
-                            ReaderLink::Document(link) => self.open_url_in_browser(link.path),
-                        }
+                        self.passive_link_drag = Some((current.passive_thread, painted_area));
                     }
+                    self.handle_passive_transcript_event(
+                        tui,
+                        app_server,
+                        current.passive_thread,
+                        &event,
+                    );
                     return Ok(AppRunControl::Continue);
                 }
                 if self.reconnect.offline {
@@ -1410,7 +1469,10 @@ impl App {
                         .chat_widget
                         .blocked_thread_command_center_key_pressed(*key))
             {
-                self.open_agents_overview(app_server);
+                self.open_agents_overview_from_key(
+                    app_server,
+                    crate::key_hint::KeyBinding::from_event(*key),
+                );
             } else if self
                 .chat_widget
                 .active_view_accepts_input_when_disconnected()
@@ -1503,6 +1565,7 @@ impl App {
                         .selected_index_for_present_view(overview_id)
                         .is_some();
                     self.handle_key_event(tui, app_server, key_event).await;
+                    self.sync_shortcut_guide_keyboard_mode(tui);
                     if overview_was_open
                         && self
                             .chat_widget
@@ -1540,6 +1603,7 @@ impl App {
                             RestrictedInputMode::Disconnected,
                         );
                     }
+                    self.sync_shortcut_guide_keyboard_mode(tui);
                 }
                 TuiEvent::Draw | TuiEvent::Resume | TuiEvent::Resize(_) | TuiEvent::FocusGained => {
                     if self.backtrack_render_pending && !tui.is_owned_screen() {
@@ -1575,10 +1639,23 @@ impl App {
                     self.chat_widget.pre_draw_tick();
                     self.preload_cloud_overview_thread(tui.frame_requester());
                     self.refresh_agents_overview_usage(app_server, tui.frame_requester());
+                    // A delayed prompt can also replace the picker during pre_draw_tick.
+                    let drain_input =
+                        queued_prompt_needs_draw || self.chat_widget.queued_prompt_needs_draw();
+                    let protect_modal = self.chat_widget.has_active_modal();
+                    // Keep fresh typing once the composer is visible. A replacement
+                    // prompt must also discard input buffered while it was painted.
+                    if drain_input && !protect_modal {
+                        self.finish_thread_input_drain(tui, ThreadTransition::DiscardTypeahead);
+                        if self.pending_input_drain.is_some() {
+                            tui.defer_screen_size(screen_size);
+                            tui.frame_requester().schedule_frame();
+                            return Ok(AppRunControl::Continue);
+                        }
+                    }
                     let rendered_area =
                         self.render_chat_frame(tui, screen_size, /*preserve_pet*/ true)?;
-                    if queued_prompt_needs_draw {
-                        // A redraw can win the race with input buffered for the old prompt.
+                    if drain_input && protect_modal {
                         self.finish_thread_input_drain(tui, ThreadTransition::DiscardTypeahead);
                     }
                     if tui.is_owned_screen()
@@ -1709,6 +1786,7 @@ impl App {
         screen_size: Size,
         preserve_pet: bool,
     ) -> Result<Rect> {
+        self.chat_widget.begin_prompt_draw();
         self.chat_widget.bidi_layout = tui.terminal.bidi_layout;
         self.chat_widget
             .set_sparkle_terminal_focus(tui.is_terminal_focused());
@@ -1721,7 +1799,6 @@ impl App {
         if tui.is_owned_screen() {
             return self.render_owned_frame(tui, screen_size, preserve_pet);
         }
-        self.agents_overview.view().rendered_threads.clear();
         self.prepare_frame_images(tui);
         self.chat_widget
             .empty_state_animation
@@ -1775,6 +1852,8 @@ impl App {
                 if let Some((x, y)) = chat_widget.cursor_pos(widget_area) {
                     frame.set_cursor_style(chat_widget.cursor_style(widget_area));
                     frame.set_cursor_position((x, y));
+                } else {
+                    self.chat_widget.park_approval_cursor(frame, area);
                 }
             })
         })?;

@@ -316,8 +316,8 @@ async fn queued_persistent_command_keeps_draft_images() {
         set_test_model_catalog(&mut chat, vec![model]);
         chat.sync_model_commands();
         handle_turn_started(&mut chat, "turn-1");
-        let image = "https://example.com/draft.png".to_string();
-        chat.set_remote_image_urls(vec![image.clone()]);
+        let image = Arc::from("https://example.com/draft.png");
+        chat.set_remote_image_urls(vec![Arc::clone(&image)]);
         queue_composer_text_with_tab(&mut chat, command);
         assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
         complete_turn_with_message(&mut chat, "turn-1", Some("done"));
@@ -930,13 +930,13 @@ async fn goal_slash_command_emits_attached_images() {
     enable_traditional_goals(&mut chat);
     let thread_id = ThreadId::new();
     chat.thread_id = Some(thread_id);
-    let remote_url = "https://example.com/goal.png".to_string();
+    let remote_url = Arc::from("https://example.com/goal.png");
     let local_image = chat.config.codex_home.join("goal-local.png");
     std::fs::write(&local_image, b"png bytes").expect("write local image");
     let placeholder = "[Image #2]";
     let command = format!("/goal literal {placeholder} describe {placeholder}");
     let placeholder_start = command.rfind(placeholder).expect("placeholder in command");
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
     chat.bottom_pane.set_composer_text(
         command,
         vec![TextElement::new(
@@ -1057,8 +1057,8 @@ async fn persistent_toggle_restores_supported_effort_and_goal_only_enables() {
             let menu = normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 80));
             assert_chatwidget_snapshot!("disable_persistent_command", menu);
         }
-        let image = "https://example.com/draft.png".to_string();
-        chat.set_remote_image_urls(vec![image.clone()]);
+        let image = Arc::from("https://example.com/draft.png");
+        chat.set_remote_image_urls(vec![Arc::clone(&image)]);
         chat.handle_key_event(KeyCode::Enter.into());
         assert_eq!(chat.remote_image_urls(), vec![image]);
         let selections: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
@@ -1209,7 +1209,7 @@ async fn bare_goal_slash_command_drains_pending_submission_state() {
         ),
         None
     );
-    let remote_url = "https://example.com/goal-menu.png".to_string();
+    let remote_url = Arc::from("https://example.com/goal-menu.png");
     let local_image = PathBuf::from("/tmp/goal-menu-local.png");
     chat.set_remote_image_urls(vec![remote_url]);
     chat.bottom_pane
@@ -1452,12 +1452,12 @@ async fn queued_goal_slash_command_preserves_current_draft_metadata() {
     submit_composer_text(&mut chat, command);
     assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
 
-    let remote_url = "https://example.com/current-draft.png".to_string();
+    let remote_url = Arc::from("https://example.com/current-draft.png");
     let local_image = PathBuf::from("/tmp/current-draft-local.png");
     let placeholder = "[Image #3]";
     let draft = format!("draft with {placeholder}");
     let placeholder_start = draft.find(placeholder).expect("placeholder in draft");
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
     chat.bottom_pane.set_composer_text(
         draft.clone(),
         vec![TextElement::new(
@@ -2779,6 +2779,32 @@ async fn copy_action_reports_when_no_agent_response_exists() {
 }
 
 #[tokio::test]
+async fn slash_keymap_offers_change_host_only_with_an_alternate_backend() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.set_feature_enabled(Feature::TuiMultiBackend, /*enabled*/ true);
+    chat.dispatch_command(SlashCommand::Keymap);
+    chat.handle_paste("where to run".into());
+    let single = render_bottom_popup(&chat, /*width*/ 100);
+    chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    chat.has_alternate_backend = true;
+    chat.dispatch_command(SlashCommand::Keymap);
+    chat.handle_paste("where to run".into());
+    let multiple = render_bottom_popup(&chat, /*width*/ 100);
+    // Snapshot only the search results so adding unrelated keybindings does not change it.
+    insta::assert_snapshot!(
+        single.lines().chain(multiple.lines())
+            .filter(|line| line.contains("no matches") || line.contains("Change Where to Run"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        @r"
+        no matches
+        › Global         Change Where to Run      leader b (ctrl-x b)
+        "
+    );
+}
+
+#[tokio::test]
 async fn keymap_capture_can_capture_current_copy_shortcut() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     let runtime_keymap = crate::keymap::RuntimeKeymap::defaults();
@@ -3295,12 +3321,26 @@ async fn slash_archive_cancellation_keeps_task_running() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.bottom_pane.set_task_running(/*running*/ true);
 
-    chat.dispatch_command(SlashCommand::Archive);
-
-    assert!(chat.bottom_pane.has_active_view());
-    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-
-    assert!(!chat.bottom_pane.has_active_view());
+    for key in [
+        KeyEvent::from(KeyCode::Enter),
+        KeyEvent::from(KeyCode::Esc),
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    ] {
+        chat.dispatch_command(SlashCommand::Archive);
+        render_bottom_popup(&chat, /*width*/ 80);
+        assert!(chat.bottom_pane.has_active_view());
+        chat.handle_key_event(key);
+        assert!(chat.consume_view_transition_key_event(KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..key
+        }));
+        assert!(!chat.bottom_pane.has_active_view());
+        assert!(chat.queued_prompt_needs_draw());
+        chat.bottom_pane.pre_draw_tick();
+        assert!(chat.queued_prompt_needs_draw());
+        chat.begin_prompt_draw();
+        assert!(!chat.queued_prompt_needs_draw());
+    }
     assert!(chat.bottom_pane.is_task_running());
     assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
     assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
@@ -3351,16 +3391,33 @@ async fn slash_mcp_login_targets_the_active_thread() {
     let thread_id = ThreadId::new();
     chat.thread_id = Some(thread_id);
 
-    for (args, expected_name, expected_environment_id) in [
-        ("enterprise", "enterprise", None),
-        ("Team's notes", "Team's notes", None),
+    for (prefix, args, expected_name, expected_environment_id) in [
+        (Some("sam"), "sample-files", "sample-files", None),
+        (Some("-s"), "-sample", "-sample", None),
+        (Some("Team's - "), "Team's - notes", "Team's - notes", None),
         (
+            None,
             "\"Team notes\" --environment env-b",
             "Team notes",
             Some("env-b"),
         ),
     ] {
-        submit_composer_text(&mut chat, &format!("/mcp login {args}"));
+        let completed = format!("/mcp login {args}");
+        if let Some(prefix) = prefix {
+            let draft = format!("/mcp login {prefix}");
+            queue_composer_text_with_tab(&mut chat, &draft);
+            let AppEvent::FetchMcpServerNames { request_id, .. } = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(chat.bottom_pane.composer_text(), draft);
+            chat.on_mcp_server_names(request_id, Some(vec![args.into()]));
+            chat.handle_key_event(KeyCode::Tab.into());
+            assert_eq!(chat.bottom_pane.composer_text(), completed);
+            assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
+            chat.handle_key_event(KeyCode::Enter.into());
+        } else {
+            submit_composer_text(&mut chat, &completed);
+        }
         assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
         assert_matches!(
             rx.try_recv(),
@@ -3370,6 +3427,35 @@ async fn slash_mcp_login_targets_the_active_thread() {
         );
     }
     assert!(op_rx.try_recv().is_err(), "expected no core op to be sent");
+}
+
+#[tokio::test]
+async fn slash_mcp_login_tab_preserves_collapsed_paste() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    let paste = format!("login sample-files{}", " ".repeat(1024));
+    let expanded = format!("/mcp {paste}");
+
+    for (running, head) in [(true, "lo"), (false, "login"), (true, ""), (false, "")] {
+        chat.bottom_pane.set_task_running(running);
+        chat.bottom_pane
+            .set_composer_text(format!("/mcp {head}"), Vec::new(), Vec::new());
+        chat.handle_paste(paste[head.len()..].to_owned());
+        let collapsed = chat.bottom_pane.composer_text();
+        assert_ne!(collapsed, expanded);
+        chat.handle_key_event(KeyEvent::from(KeyCode::Tab));
+        assert_eq!(chat.bottom_pane.composer_text(), collapsed);
+        assert_eq!(chat.bottom_pane.composer_text_with_pending(), expanded);
+        assert!(chat.input_queue.queued_user_messages.is_empty());
+        assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    submit_current_composer(&mut chat);
+    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
+    assert_matches!(rx.try_recv(), Ok(AppEvent::StartMcpLogin { name, thread_id: actual, .. })
+        if name == "sample-files" && actual == thread_id);
+    assert_no_submit_op(&mut op_rx);
 }
 
 #[tokio::test]
@@ -3437,6 +3523,12 @@ async fn slash_archive_confirmation_requests_current_thread_archive() {
         assert!(chat.bottom_pane.has_active_view());
         assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
         assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
+
+        render_bottom_popup_at_size(&chat, /*width*/ 80, /*height*/ 3);
+        chat.handle_key_event(KeyEvent::from(KeyCode::Char('2')));
+        chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+        assert!(chat.bottom_pane.has_active_view());
+        assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
 
         let popup = render_bottom_popup(&chat, /*width*/ 80);
         if running {
@@ -3808,9 +3900,12 @@ async fn rejected_queued_cd_drains_following_input() {
 #[tokio::test]
 async fn slash_cd_rejects_pending_input_and_unsupported_session_ownership() {
     let mut errors = Vec::new();
-    for state in "new active pending queued steer side owned ephemeral mcp exec".split(' ') {
+    for state in
+        "new active pending queued steer side owned ephemeral mcp exec exec-no-id".split(' ')
+    {
         let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-        chat.thread_id = (state != "new").then(ThreadId::new);
+        let thread_id = ThreadId::new();
+        chat.thread_id = (state != "new").then_some(thread_id);
         let (queued, steer) = (UserMessage::from("q").into(), pending_steer("s"));
         match state {
             "active" => chat.bottom_pane.set_task_running(/*running*/ true),
@@ -3820,7 +3915,10 @@ async fn slash_cd_rejects_pending_input_and_unsupported_session_ownership() {
             "side" => chat.set_side_conversation_active(/*active*/ true),
             "owned" => chat.set_parent_owned_thread(),
             "ephemeral" => chat.config.ephemeral = true,
-            "exec" => chat.track_unified_exec_process_begin("call", Some("process"), "sleep"),
+            "exec" => chat.track_unified_exec_process_begin("call", Some("42"), "sleep"),
+            "exec-no-id" => {
+                chat.track_unified_exec_process_begin("call", /*process_id*/ None, "sleep")
+            }
             "mcp" => {
                 let cell =
                     history_cell::new_mcp_inventory_loading(/*animations_enabled*/ false);
@@ -3836,12 +3934,17 @@ async fn slash_cd_rejects_pending_input_and_unsupported_session_ownership() {
         let Ok(AppEvent::InsertHistoryCell(cell)) = rx.try_recv() else {
             unreachable!("missing error for {state}");
         };
-        errors.push(lines_to_single_string(&cell.display_lines(/*width*/ 200)));
+        if matches!(state, "new" | "queued" | "exec" | "exec-no-id") {
+            let output = lines_to_single_string(&cell.display_lines(/*width*/ 200));
+            errors.push(output.replace(&thread_id.to_string(), "<thread>"));
+        }
         assert!(rx.try_recv().is_err(), "{state}");
     }
-    insta::assert_snapshot!(format!("{}{}", errors[0], errors[3]), @r"
+    insta::assert_snapshot!(errors.concat(), @r"
 ■ The session must start before you can change its working directory.
 ■ Changing directories requires an idle primary session without queued input.
+■ A background terminal (session 42) in thread <thread> prevents changing the working directory.
+■ A background terminal in thread <thread> prevents changing the working directory.
 ");
 }
 

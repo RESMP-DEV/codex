@@ -25,6 +25,26 @@ use codex_protocol_test_support::ContentItemTestExt;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
+async fn shared_review_requires_the_same_workspace_even_when_the_reuse_key_matches() {
+    let (mut reviewer, _, _) = test_review_session().await;
+    for changed_cwd in [false, true] {
+        let mut params = test_review_params().await;
+        reviewer.session = Arc::clone(&params.parent_session);
+        if changed_cwd {
+            let crate::environment_selection::TurnEnvironmentState::Ready(env) =
+                &mut params.parent_context.environments.environments[0]
+            else {
+                panic!("expected a ready local environment");
+            };
+            env.selection.cwd = env.selection.cwd.join("other").unwrap();
+        }
+        let setup = setup::prepare_review(params).await.unwrap().setup();
+        reviewer.reuse_key = setup.reuse_key(/*previous*/ None);
+        assert_eq!(setup.can_share_session(&reviewer).await, !changed_cwd);
+    }
+}
+
+#[tokio::test]
 async fn run_review_preserves_evidence_during_parent_compaction() {
     const EVIDENCE: &str = "The inspected repository is public.";
     let (parent, turn, _events) =
@@ -48,6 +68,7 @@ async fn run_review_preserves_evidence_during_parent_compaction() {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .unwrap();
     params.parent_session = Arc::clone(&parent);
@@ -279,6 +300,7 @@ async fn test_review_params() -> GuardianReviewSessionParams {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .expect("guardian config");
 
@@ -288,6 +310,7 @@ async fn test_review_params() -> GuardianReviewSessionParams {
         parent_session: Arc::new(session),
         parent_context: GuardianReviewContext::from(Arc::new(turn)),
         spawn_config,
+        reviewer_header_model: None,
         node_repl_policy: GuardianNodeReplPolicy::from_messages(ResolvedModelMessages::bundled()),
         category: GuardianScope::Shell,
         request: GuardianApprovalRequest::ExecCommand {
@@ -425,6 +448,7 @@ async fn guardian_review_session_config_change_invalidates_cached_session() {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .expect("cached guardian config");
     let cached_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
@@ -448,6 +472,7 @@ async fn guardian_review_session_config_change_invalidates_cached_session() {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .expect("next guardian config");
     let next_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
@@ -603,6 +628,7 @@ async fn guardian_review_session_compact_scope_change_invalidates_cached_session
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .expect("cached guardian config");
     let cached_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
@@ -626,6 +652,7 @@ async fn guardian_review_session_compact_scope_change_invalidates_cached_session
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .expect("next guardian config");
     let next_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
@@ -709,6 +736,7 @@ async fn guardian_review_session_config_resolves_policy_and_template(
         ResolvedModelMessages::from_model(&model),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
+        /*managed_reviewer*/ None,
     )
     .expect("guardian config");
 

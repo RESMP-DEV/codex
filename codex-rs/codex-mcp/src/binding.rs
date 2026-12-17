@@ -14,6 +14,7 @@ use codex_exec_server::FileSystemSandboxContext;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::PermissionProfile;
+use codex_rmcp_client::ToolCallTimeout;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use rmcp::model::ListResourceTemplatesResult;
 use rmcp::model::ListResourcesResult;
@@ -40,8 +41,22 @@ pub struct McpBinding {
     clients: Arc<McpBindingClients>,
     config: Arc<McpConfig>,
     plugins_available: bool,
-    tools: Arc<[ToolInfo]>,
-    calls: HashMap<(McpServerKey, String), PreparedMcpCall>,
+    pub(crate) catalog: Arc<McpBindingCatalog>,
+    sources: HashMap<McpServerKey, McpCallSource>,
+}
+
+/// Model-specific descriptions. No clients, credentials, or executable calls.
+#[derive(Default)]
+pub(crate) struct McpBindingCatalog {
+    pub(crate) tools: Arc<[ToolInfo]>,
+    pub(crate) calls: HashMap<McpServerKey, HashMap<String, PreparedToolInfo>>,
+}
+
+pub(crate) struct McpCallSource {
+    pub(crate) snapshot: Arc<ToolCatalogSnapshot>,
+    pub(crate) metadata: McpServerMetadata,
+    pub(crate) plugin_id: Option<String>,
+    pub(crate) selected_plugin_server: bool,
 }
 
 impl McpBinding {
@@ -52,7 +67,7 @@ impl McpBinding {
             Arc::new(McpBindingClients::default()),
             config,
             /*plugins_available*/ false,
-            Vec::new(),
+            Arc::default(),
             HashMap::new(),
         )
     }
@@ -62,16 +77,16 @@ impl McpBinding {
         clients: Arc<McpBindingClients>,
         config: Arc<McpConfig>,
         plugins_available: bool,
-        tools: impl Into<Arc<[ToolInfo]>>,
-        calls: HashMap<(McpServerKey, String), PreparedMcpCall>,
+        catalog: Arc<McpBindingCatalog>,
+        sources: HashMap<McpServerKey, McpCallSource>,
     ) -> Self {
         Self {
             connections,
             clients,
             config,
             plugins_available,
-            tools: tools.into(),
-            calls,
+            catalog,
+            sources,
         }
     }
 
@@ -85,22 +100,35 @@ impl McpBinding {
 
     /// Returns the frozen model-visible catalog captured for this binding.
     pub fn tools(&self) -> &[ToolInfo] {
-        &self.tools
+        &self.catalog.tools
     }
 
     /// Returns permitted tool metadata, including app-only tools.
     pub fn tool_info(&self, server: &McpServerKey, tool: &str) -> Option<&ToolInfo> {
-        self.calls
-            .get(&(server.clone(), tool.to_string()))
-            .map(PreparedMcpCall::tool_info)
+        self.catalog
+            .calls
+            .get(server)?
+            .get(tool)
+            .map(PreparedToolInfo::get)
     }
 
     /// Binds a model-visible call to the exact client and metadata in this binding.
     pub fn prepare_call(&self, server: &McpServerKey, tool: &str) -> Option<PreparedMcpCall> {
-        self.calls
-            .get(&(server.clone(), tool.to_string()))
-            .filter(|call| crate::tool_is_model_visible(call.tool_info()))
-            .cloned()
+        let source = self.sources.get(server)?;
+        let info = self.catalog.calls.get(server)?.get(tool)?;
+        if !crate::tool_is_model_visible(info.get()) {
+            return None;
+        }
+        PreparedMcpCall::new(
+            Arc::clone(&self.connections),
+            self.clients.client(server)?,
+            Arc::clone(&self.config),
+            Arc::clone(&source.snapshot),
+            info.clone(),
+            source.metadata.clone(),
+            source.plugin_id.clone(),
+            source.selected_plugin_server,
+        )
     }
 
     pub fn has_servers(&self) -> bool {
@@ -178,8 +206,8 @@ impl fmt::Debug for McpBinding {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("McpBinding")
-            .field("tools", &self.tools)
-            .field("prepared_call_count", &self.calls.len())
+            .field("tools", &self.catalog.tools)
+            .field("server_count", &self.sources.len())
             .finish_non_exhaustive()
     }
 }
@@ -474,7 +502,7 @@ impl PreparedMcpCall {
         let operation =
             self.client
                 .tool_catalog
-                .run_with_snapshot(&self.catalog_snapshot, || async {
+                .run_with_snapshot(&self.catalog_snapshot, |permit| async {
                     let (arguments, meta) = prepare().await?;
                     let timeout_deadline =
                         effective_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
@@ -494,7 +522,7 @@ impl PreparedMcpCall {
                         }
                         None => add_trusted_access_context.await,
                     };
-                    let remaining_timeout = match effective_timeout.zip(timeout_deadline) {
+                    let timeout = match effective_timeout.zip(timeout_deadline) {
                         Some((timeout, deadline)) => {
                             let remaining =
                                 deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -504,9 +532,17 @@ impl PreparedMcpCall {
                                     timeout,
                                 ));
                             }
-                            Some(remaining)
+                            if requested_timeout.is_some() {
+                                ToolCallTimeout::Overall(Some(remaining))
+                            } else {
+                                // Trusted access preparation counts only against tools/call.
+                                ToolCallTimeout::PerRequest {
+                                    initial: remaining,
+                                    follow_up: timeout,
+                                }
+                            }
                         }
-                        None => None,
+                        None => ToolCallTimeout::Overall(None),
                     };
                     let policy_meta = self.connections.network_policy_meta_for_call(
                         &self.client,
@@ -514,14 +550,14 @@ impl PreparedMcpCall {
                         self.server_environment_id(),
                         meta,
                     );
+                    // Keep the catalog pinned through every tools/call attempt. Once the
+                    // server accepts a task, polling by ID no longer uses its tool definition.
+                    let admit = move || {
+                        let _catalog_permit = &permit;
+                        admit()
+                    };
                     self.client
-                        .call_tool(
-                            tool_name.clone(),
-                            arguments,
-                            policy_meta,
-                            remaining_timeout,
-                            admit,
-                        )
+                        .call_tool(tool_name.clone(), arguments, policy_meta, timeout, admit)
                         .await
                         .with_context(|| {
                             format!("tool call failed for `{server_name}/{tool_name}`")

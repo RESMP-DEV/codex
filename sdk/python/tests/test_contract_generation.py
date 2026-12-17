@@ -140,14 +140,17 @@ def test_schema_generation_failure_does_not_update_python(monkeypatch):
     ],
 )
 def test_model_provider_errors_round_trip_wire_names(payload):
-    from openai_codex.generated.v2_all import ModelProviderError
+    from openai_codex.generated.v2_all import ModelProviderError  # ty: ignore[import-not-found]
 
     error = ModelProviderError.model_validate(payload)
     assert error.model_dump(by_alias=True) == payload
 
 
 def test_answer_display_is_read_in_thread_history_and_notifications():
-    from openai_codex.generated.v2_all import ItemCompletedNotification, ThreadItemsListResponse
+    from openai_codex.generated.v2_all import (  # ty: ignore[import-not-found]
+        ItemCompletedNotification,
+        ThreadItemsListResponse,
+    )
 
     display = {
         "version": 1,
@@ -178,3 +181,18 @@ def test_answer_display_is_read_in_thread_history_and_notifications():
     ).item.root.moderation
     assert moderated.moderated is True
     assert moderated.display is None
+
+
+def test_compact_feature_rows_preserve_stage_and_wire_shape():
+    from openai_codex.generated.v2_all import (  # ty: ignore[import-not-found]
+        ExperimentalFeatureListResponse,
+    )
+
+    feature = {"name": "x", "stage": "stable", "enabled": True, "defaultEnabled": False}
+    full = ExperimentalFeatureListResponse.model_validate({"data": [feature]})
+    payload = {"data": [], "states": [["x", "stable", True, False], feature]}
+    compact = ExperimentalFeatureListResponse.model_validate(payload)
+    assert compact.states is not None
+    row, record = compact.states
+    assert row.root.root[1] is record.root.stage is full.data[0].stage
+    assert compact.model_dump(mode="json", by_alias=True, exclude_unset=True) == payload

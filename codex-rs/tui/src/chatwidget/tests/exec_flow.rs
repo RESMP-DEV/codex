@@ -107,8 +107,9 @@ async fn replayed_background_terminals_belong_to_the_displayed_thread() {
 async fn replayed_command_completion_preserves_tracking_without_duplicate_starts() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.on_task_started();
-    let mut item =
-        begin_unified_exec_startup(&mut chat, "call-replay", "process-replay", "cat replay");
+    let token = "eHh4".repeat(448);
+    let command = format!("printf '%s' '{token}' | base64 -d | git apply --whitespace=nowarn");
+    let mut item = begin_unified_exec_startup(&mut chat, "call-replay", "process-replay", &command);
     if let AppServerThreadItemPayload::CommandExecution { status, .. } = &mut item {
         *status = AppServerCommandExecutionStatus::Completed;
     }
@@ -126,14 +127,13 @@ async fn replayed_command_completion_preserves_tracking_without_duplicate_starts
 
     assert!(chat.running_commands.is_empty());
     assert!(chat.unified_exec_processes.is_empty());
-    let history = drain_insert_history(&mut rx)
-        .iter()
-        .map(|lines| lines_to_single_string(lines))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        history,
-        vec!["• Ran cat replay\n  └ (no output)\n".to_string()]
-    );
+    let history = drain_insert_history_with(&mut rx, |cell| cell.display_lines(u16::MAX));
+    assert_eq!(history.len(), 1);
+    let rendered = lines_to_single_string(&history[0]).replace(&token, "<base64>");
+    insta::assert_snapshot!(rendered, @r"
+    • Ran printf '%s' '<base64>' | base64 -d | git apply --whitespace=nowarn
+      └ (no output)
+    ");
 }
 
 #[tokio::test]
@@ -300,6 +300,7 @@ async fn adjacent_exploration_groups_across_reasoning_live_and_replayed() {
             let mut item = AppServerThreadItemPayload::CommandExecution {
                 model_context: None,
                 sandbox_type: None,
+                executor_environment_id: None,
                 id: id.to_string(),
                 command: codex_shell_command::parse_command::shlex_join(&command),
                 cwd: chat.config.cwd.clone().into(),
@@ -395,6 +396,7 @@ async fn replayed_commands_preserve_individual_output_and_failure_status() {
         AppServerThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: id.to_string(),
             command: format!("printf {output}"),
             cwd: cwd.clone().into(),
@@ -598,6 +600,7 @@ async fn exec_end_without_begin_uses_event_command() {
         AppServerThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: "call-orphan".to_string(),
             command: codex_shell_command::parse_command::shlex_join(&command),
             cwd: cwd.into(),

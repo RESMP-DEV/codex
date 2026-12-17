@@ -1,6 +1,7 @@
 import base64
 import contextlib
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -35,17 +36,24 @@ CREDENTIALS = {
 }
 
 
+class Response(io.BytesIO):
+    """A file-like HTTP response body with the status code the signer reads."""
+
+    status: int = 200
+
+
 def response(payload):
-    result = io.BytesIO(
+    result = Response(
         json.dumps(payload).encode() if isinstance(payload, dict) else payload
     )
-    result.status = 200
     return result
 
 
 def http_error(code, retry_after=""):
+    headers = http.client.HTTPMessage()
+    headers["Retry-After"] = retry_after
     return notary.urllib.error.HTTPError(
-        "", code, "secret", {"Retry-After": retry_after}, response(b"secret")
+        "", code, "secret", headers, response(b"secret")
     )
 
 

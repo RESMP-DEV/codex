@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from codex_package.v8 import cargo_v8_env
 from codex_package import dotslash
+from codex_package.v8 import cargo_v8_env
 
 GNU = "x86_64-unknown-linux-gnu"
 PAIR = {
@@ -35,9 +35,12 @@ class V8PackageTest(unittest.TestCase):
             "RUSTY_V8_SRC_BINDING_PATH",
             "RUSTY_V8_SKIP_DOWNLOAD",
         ):
-            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, key):
-                with patch.dict(os.environ, {key: "1"}, clear=True):
-                    cargo_v8_env(GNU)
+            with (
+                self.subTest(key=key),
+                self.assertRaisesRegex(RuntimeError, key),
+                patch.dict(os.environ, {key: "1"}, clear=True),
+            ):
+                cargo_v8_env(GNU)
 
 
 class DotslashCacheRootTest(unittest.TestCase):
@@ -46,7 +49,10 @@ class DotslashCacheRootTest(unittest.TestCase):
     def test_explicit_root_wins(self) -> None:
         with patch.dict(
             "os.environ",
-            {"CODEX_PACKAGE_CACHE_ROOT": "/explicit", "ALPHAHENG_CACHE_ROOT": "/machine"},
+            {
+                "CODEX_PACKAGE_CACHE_ROOT": "/explicit",
+                "ALPHAHENG_CACHE_ROOT": "/machine",
+            },
             clear=True,
         ):
             self.assertEqual(dotslash.default_cache_root(), Path("/explicit"))
@@ -54,9 +60,7 @@ class DotslashCacheRootTest(unittest.TestCase):
     def test_machine_cache_root_is_used_when_set(self) -> None:
         # A launchd job has no session environment; with the machine root set
         # it finds the same cache a shell build filled.
-        with patch.dict(
-            "os.environ", {"ALPHAHENG_CACHE_ROOT": "/machine"}, clear=True
-        ):
+        with patch.dict("os.environ", {"ALPHAHENG_CACHE_ROOT": "/machine"}, clear=True):
             self.assertEqual(
                 dotslash.default_cache_root(), Path("/machine") / "codex-package"
             )

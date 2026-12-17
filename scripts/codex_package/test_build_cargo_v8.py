@@ -2,15 +2,16 @@
 
 import hashlib
 import os
-from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(os.environ["CODEX_REPO_ROOT"]) / "codex-rs/scripts"))
 
-import build_cargo_v8
+# Resolved at runtime from the path inserted above.
+import build_cargo_v8  # ty: ignore[import-not-found]
 
 
 class CargoV8Test(unittest.TestCase):

@@ -7,7 +7,8 @@ from .targets import REPO_ROOT
 
 sys.path.insert(0, str(REPO_ROOT / "codex-rs/scripts"))
 
-import build_cargo_v8
+# Resolved at runtime from the path inserted above.
+import build_cargo_v8  # ty: ignore[import-not-found]
 
 
 def cargo_v8_env(target: str) -> dict[str, str]:

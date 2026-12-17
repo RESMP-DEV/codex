@@ -392,6 +392,9 @@ pub enum ConfigWriteErrorCode {
 pub struct ConfigReadParams {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_layers: bool,
+    /// Return an empty `origins` map when only the configuration values are needed.
+    #[ts(optional = nullable)]
+    pub exclude_origins: Option<bool>,
     /// Optional working directory to resolve project config layers. If specified,
     /// return the effective config as seen from that directory (i.e., including any
     /// project layers between `cwd` and the project/repo root).
@@ -426,6 +429,8 @@ pub struct ConfigRequirements {
     pub cli_auth_credentials_store: Option<CliAuthCredentialsStoreMode>,
     pub chatgpt_base_url: Option<String>,
     pub additional_developer_instructions: Option<String>,
+    /// Managed workspace announcements in display order.
+    pub workspace_announcements: Option<Vec<WorkspaceAnnouncement>>,
     #[experimental(nested)]
     pub allowed_approval_policies: Option<Vec<AskForApproval>>,
     #[experimental("configRequirements/read.allowedApprovalsReviewers")]
@@ -477,6 +482,16 @@ pub enum CliAuthCredentialsStoreMode {
     Keyring,
     Auto,
     Ephemeral,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct WorkspaceAnnouncement {
+    pub id: String,
+    pub message: String,
+    pub title: Option<String>,
+    pub button_label: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]

@@ -131,6 +131,8 @@ pub(super) struct ThreadEventStore {
     pub(super) pending_cloud_turn: Option<tokio::sync::oneshot::Receiver<String>>,
     // Replay still needs the current turn's start after it falls out of the event buffer.
     pub(super) evicted_active_turn: Option<Box<Turn>>,
+    /// Ignore delayed starts and deltas for superseded replies, but accept real completions.
+    pub(super) discarded_fragments: HashMap<String, String>,
     /// This snapshot was read after opening the live stream.
     pub(super) preloaded: bool,
     pub(super) buffer_truncated: bool,
@@ -138,6 +140,7 @@ pub(super) struct ThreadEventStore {
     pub(super) active_reasoning_item: Option<codex_app_server_protocol::ItemStartedNotification>,
     // Lifecycle identity must survive bounded replay-buffer eviction.
     pub(super) latest_turn_id: Option<String>,
+    feedback_turn_stale: bool,
     pub(super) pending_interrupt_turn_id: Option<String>,
     pub(super) input_state: Option<ThreadInputState>,
     pub(super) capacity: usize,
@@ -189,10 +192,12 @@ impl ThreadEventStore {
             parked_cloud_probe: None,
             pending_cloud_turn: None,
             evicted_active_turn: None,
+            discarded_fragments: HashMap::new(),
             preloaded: false,
             buffer_truncated: false,
             active_reasoning_item: None,
             latest_turn_id: None,
+            feedback_turn_stale: false,
             pending_interrupt_turn_id: None,
             input_state: None,
             capacity,
@@ -213,6 +218,15 @@ impl ThreadEventStore {
         store.session = Some(session);
         store.set_turns(turns);
         store
+    }
+
+    pub(super) fn replays_discarded_fragment(&self, event: &ServerNotification) -> bool {
+        let stale = |id: &str, turn| self.discarded_fragments.get(id) == Some(turn);
+        match event {
+            ServerNotification::AgentMessageDelta(n) => stale(&n.item_id, &n.turn_id),
+            ServerNotification::ItemStarted(n) => stale(n.item.id(), &n.turn_id),
+            _ => false,
+        }
     }
 
     /// Ignore overlapping lifecycle events and don't reopen questions from completed turns.
@@ -270,6 +284,11 @@ impl ThreadEventStore {
     }
 
     pub(super) fn set_turns(&mut self, turns: Vec<Turn>) {
+        self.discarded_fragments.retain(|id, owner| {
+            turns
+                .iter()
+                .any(|turn| &turn.id == owner && !turn.items.iter().any(|row| row.id() == id))
+        });
         self.parked_cloud_probe = None;
         self.evicted_active_turn = None;
         if self.active_reasoning_item.as_ref().is_some_and(|started| {
@@ -287,8 +306,16 @@ impl ThreadEventStore {
             .rev()
             .find(|turn| matches!(turn.status, TurnStatus::InProgress))
             .map(|turn| turn.id.clone());
+        self.feedback_turn_stale = false;
         self.latest_turn_id = turns.last().map(|turn| turn.id.clone());
         self.turns = turns;
+    }
+
+    pub(super) fn feedback_turn_id(&self, live: Option<&str>) -> Option<&str> {
+        let latest = self.latest_turn_id.as_deref()?;
+        // An idle resumed chat may have only a snapshot.
+        let displayed = live.or_else(|| self.turns.last().map(|turn| turn.id.as_str()));
+        (!self.feedback_turn_stale && displayed == Some(latest)).then_some(latest)
     }
 
     pub(super) fn set_active_turn_id(&mut self, turn_id: String) {
@@ -349,7 +376,17 @@ impl ThreadEventStore {
         self.pending_interactive_replay
             .note_server_notification(notification.as_ref());
         match notification.as_ref() {
+            // A revert does not tell subscribers which turns remain.
+            ServerNotification::ThreadReverted(_) => self.feedback_turn_stale = true,
+            // Inline review can appear before the delegate emits TurnStarted.
+            ServerNotification::ItemStarted(n)
+                if matches!(n.item.payload, ThreadItemPayload::EnteredReviewMode { .. })
+                    && self.latest_turn_id.as_ref() != Some(&n.turn_id) =>
+            {
+                self.feedback_turn_stale = true;
+            }
             ServerNotification::TurnStarted(turn) => {
+                self.feedback_turn_stale = false;
                 self.set_active_turn_id(turn.turn.id.clone());
                 if self
                     .active_reasoning_item
@@ -1117,6 +1154,29 @@ mod tests {
                 last_recapped_turn_count: Some(2),
             }
         );
+    }
+
+    #[test]
+    fn revert_invalidates_feedback_until_a_fresh_turn_or_snapshot() {
+        let thread_id = ThreadId::new();
+        let mut store = ThreadEventStore::new(/*capacity*/ 8);
+        store.set_turns(vec![test_turn("b", TurnStatus::Completed, vec![])]);
+        let revert = ServerNotification::ThreadReverted(
+            codex_app_server_protocol::ThreadRevertedNotification {
+                thread_id: thread_id.to_string(),
+            },
+        );
+        store.push_notification_ref(&revert);
+        assert_eq!(store.feedback_turn_id(Some("b")), None);
+        assert_eq!(store.feedback_turn_id(/*live*/ None), None);
+
+        store.push_notification(turn_started_notification(thread_id, "c"));
+        assert_eq!(store.feedback_turn_id(Some("b")), None);
+        assert_eq!(store.feedback_turn_id(Some("c")), Some("c"));
+
+        store.push_notification(revert);
+        store.set_turns(vec![test_turn("a", TurnStatus::Completed, vec![])]);
+        assert_eq!(store.feedback_turn_id(/*live*/ None), Some("a"));
     }
 
     #[test]

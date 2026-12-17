@@ -260,6 +260,7 @@ mod tests {
     use codex_protocol::protocol::USER_MESSAGE_BEGIN;
     use codex_protocol::protocol::UserMessageEvent;
     use codex_protocol::user_input::UserInput;
+    use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
     use std::path::PathBuf;
@@ -322,6 +323,8 @@ mod tests {
                 thread_id: metadata.id,
                 turn_id: "turn-1".to_string(),
                 item: TurnItem::FunctionCallOutput(codex_protocol::items::FunctionCallOutputItem {
+                    kind: None,
+                    is_steer: false,
                     id: "output-1".to_string(),
                     name: "create_thread".to_string(),
                     namespace: Some("codex_app".to_string()),
@@ -435,7 +438,7 @@ mod tests {
         let item = RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
             client_id: None,
             message: String::new(),
-            images: Some(vec!["https://example.com/image.png".to_string()]),
+            images: Some(vec![Arc::from("https://example.com/image.png")]),
             local_images: vec![],
             text_elements: vec![],
             ..Default::default()

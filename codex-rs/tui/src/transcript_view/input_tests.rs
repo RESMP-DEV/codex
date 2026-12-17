@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::history_cell::AgentMarkdownCell;
+use crate::transcript_view::tests;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -131,6 +132,79 @@ fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
 }
 
 #[test]
+fn partial_history_selection_tracks_the_painted_rows() {
+    for (height, resized) in [(2, 3), (6, 7), (6, 5), (6, 0)] {
+        let mut cells = vec![tests::cell("First\nSecond")];
+        let (mut view, frame) = tests::partial_chat(&cells, height);
+        view.copy_on_select = true;
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let mut event = mouse(down, /*column*/ 0, /*row*/ 0);
+        if height > 2 {
+            assert!(view.handle_mouse(event, &cells).is_none());
+            event.row = height - 2;
+            cells.push(tests::cell("Arriving"));
+        }
+        view.handle_mouse(event, &cells);
+        let pressed = tests::chat(&mut view, &cells, height + 1);
+        assert!(pressed.content.starts_with(&frame.content));
+        event.kind = MouseEventKind::Drag(MouseButton::Left);
+        event.column = 5;
+        view.handle_mouse(event, &cells);
+        let selected = tests::chat(&mut view, &cells, resized);
+        cells.insert(/*index*/ 0, tests::cell("Older"));
+        view.history_loaded(&cells, 0..1);
+        view.history = TranscriptHistoryState::Complete;
+        assert_eq!(tests::chat(&mut view, &cells, resized), selected);
+        tests::chat(&mut view, &cells, height);
+        event.kind = MouseEventKind::Up(MouseButton::Left);
+        let action = view.handle_mouse(event, &cells);
+        assert!(matches!(action, Some(ViewAction::CopyOnSelect(s)) if s == "First"));
+    }
+}
+
+#[test]
+fn partial_history_multiline_drag_survives_height_changes() {
+    let cells = vec![tests::cell("First\nSecond\nThird\nFourth")];
+    let (mut view, _) = tests::partial_chat(&cells, /*rows*/ 8);
+    view.copy_on_select = true;
+    let down = MouseEventKind::Down(MouseButton::Left);
+    view.handle_mouse(mouse(down, /*column*/ 0, /*row*/ 4), &cells);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    let mut event = mouse(drag, /*column*/ 6, /*row*/ 5);
+    view.handle_mouse(event, &cells);
+    for rows in [8, 7, 8] {
+        tests::chat(&mut view, &cells, rows);
+        assert_eq!(view.selected_text(&cells).as_deref(), Some("First\nSecond"));
+    }
+    event.kind = MouseEventKind::Up(MouseButton::Left);
+    let action = view.handle_mouse(event, &cells);
+    assert!(matches!(action, Some(ViewAction::CopyOnSelect(s)) if s == "First\nSecond"));
+}
+
+#[test]
+fn partial_history_selection_includes_pages_loaded_before_and_after_press() {
+    for rows in [2, 6] {
+        let mut cells = vec![tests::cell("Recent")];
+        let (mut view, _) = tests::partial_chat(&cells, rows);
+        cells.insert(/*index*/ 0, tests::cell("Middle"));
+        view.history_page_loaded(&cells, 0..1, /*inserted_images*/ None);
+        let down = MouseEventKind::Down(MouseButton::Left);
+        view.handle_mouse(mouse(down, /*column*/ 6, rows - 1), &cells);
+        cells.insert(/*index*/ 0, tests::cell("Oldest"));
+        view.history_page_loaded(&cells, 0..1, /*inserted_images*/ None);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+        view.handle_mouse(mouse(drag, /*column*/ 0, /*row*/ 0), &cells);
+        while view.tick_selection(&cells) {
+            // The composer measures with and without the copy feedback separator.
+            tests::chat(&mut view, &cells, rows + 1);
+            tests::chat(&mut view, &cells, rows);
+        }
+        let copied = view.selected_text(&cells);
+        assert_eq!(copied.as_deref(), Some("Oldest\nMiddle\nRecent"));
+    }
+}
+
+#[test]
 fn hover_links_match_wrapped_click_targets_and_refresh_after_scrolling() {
     let (mut view, cells) = transcript(
         "before [wide 界 wrapped label](https://example.com) after\n\nplain\n\nmore\n\nlast",
@@ -172,6 +246,40 @@ fn hover_links_match_wrapped_click_targets_and_refresh_after_scrolling() {
             .iter()
             .any(|(column, row, _)| view.link_at(*column, *row).is_none())
     );
+}
+
+#[test]
+fn select_enter_opens_the_keyboard_cursor_link_unless_text_is_marked() {
+    let (mut view, cells) = transcript(
+        "[first](https://example.com/one) [wide 界 wrapped label](https://example.com/two)",
+        /*width*/ 14,
+    );
+    assert!(view.begin_select_mode(&cells));
+    view.handle_key(KeyCode::Char('g').into(), &cells);
+    view.handle_key(KeyCode::Char('e').into(), &cells);
+    view.render(view.area, &mut Buffer::empty(view.area), &cells);
+    let other = view
+        .area
+        .positions()
+        .find(|p| view.link_at(p.x, p.y).as_deref() == Some("https://example.com/two"))
+        .expect("second link");
+    view.handle_mouse(mouse(MouseEventKind::Moved, other.x, other.y), &cells);
+
+    let footer = view
+        .footer_with_navigation(/*width*/ 32, crate::motion::MotionMode::Reduced, "")
+        .unwrap();
+    insta::assert_snapshot!(footer.text.to_string(), @"enter open link · q close");
+    assert!(matches!(
+        view.handle_key(KeyCode::Enter.into(), &cells),
+        Some(ViewAction::OpenLink(url)) if url == "https://example.com/one"
+    ));
+    assert!(view.is_select_mode());
+
+    view.handle_key(KeyCode::Char('v').into(), &cells);
+    assert!(matches!(
+        view.handle_key(KeyCode::Enter.into(), &cells),
+        Some(ViewAction::CopyAndFollow(text)) if text == "t"
+    ));
 }
 
 #[test]
@@ -240,6 +348,23 @@ fn workspace_file_links_show_the_title_with_subtle_hover_and_open_the_same_locat
     view.render(area, &mut idle, &cells);
     let title = ScreenPosition::new(area.x + 3, area.y);
     let path = ScreenPosition::new(area.x + 13, area.y);
+    let targets = view
+        .visible_document_links()
+        .map(|(rect, destination)| {
+            let label = rect
+                .positions()
+                .map(|point| idle[point].symbol())
+                .collect::<String>();
+            (label, destination)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        targets,
+        vec![
+            ("Guide".to_string(), "./guide.md"),
+            ("./guide.md:3:2".to_string(), "./guide.md")
+        ]
+    );
     let mut observations = vec![
         crate::transcript_view::tests::text(&idle)
             .trim()

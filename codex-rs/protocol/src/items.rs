@@ -50,6 +50,7 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use ts_rs::TS;
 
@@ -100,6 +101,25 @@ pub struct UserMessageItem {
     pub content: Vec<UserInput>,
 }
 
+/// How the sender classifies a tool output for display. This grants no authority.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase", export_to = "v2/")]
+pub enum FunctionCallOutputKind {
+    ToolResult,
+    Delegation,
+    Automation,
+}
+
+impl FunctionCallOutputKind {
+    pub fn is_prompt(self) -> bool {
+        match self {
+            Self::ToolResult => false,
+            Self::Delegation | Self::Automation => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
 pub struct FunctionCallOutputItem {
     pub id: String,
@@ -107,6 +127,14 @@ pub struct FunctionCallOutputItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub namespace: Option<String>,
+    /// Absent on older items whose senders did not classify the output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub kind: Option<FunctionCallOutputKind>,
+    /// Set by Core when this delivery joined a turn that was already running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<_>", optional)]
+    pub is_steer: bool,
     pub output: FunctionCallOutputBody,
 }
 
@@ -285,6 +313,11 @@ pub struct CommandExecutionItem {
     #[schemars(skip)]
     #[ts(skip)]
     pub sandbox_type: Option<crate::sandbox::SandboxType>,
+    /// Provisioned environment at launch. Used only for live command analytics.
+    #[serde(skip)]
+    #[schemars(skip)]
+    #[ts(skip)]
+    pub executor_environment_id: Option<String>,
     #[serde(skip)]
     #[schemars(skip)]
     #[ts(skip)]
@@ -439,7 +472,7 @@ pub struct ImageGenerationItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub revised_prompt: Option<String>,
-    pub result: String,
+    pub result: Arc<str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub saved_path: Option<AbsolutePathBuf>,
@@ -618,7 +651,7 @@ impl UserMessageItem {
         out
     }
 
-    pub fn image_urls(&self) -> Vec<String> {
+    pub fn image_urls(&self) -> Vec<Arc<str>> {
         self.content
             .iter()
             .filter_map(|c| match c {

@@ -1,14 +1,13 @@
 ---
 source: core/tests/suite/scenarios.rs
-assertion_line: 2686
 expression: "context_snapshot::format_context_snapshot(\"Astra loads the explicitly selected env-04 skill, reads Cloud instructions, discovers an omitted installation, and reads env-04 again.\",\n&bodies.iter().map(SnapshotEntry::body).collect::<Vec<_>>(),\n&ContextSnapshotOptions::default().rewrite_known_segments(),)"
 ---
 Scenario: Astra loads the explicitly selected env-04 skill, reads Cloud instructions, discovers an omitted installation, and reads env-04 again.
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (3; hash=840e0562bc19ca65):
-        - namespace/functions: Tools in the functions namespace.; hash=a225919bf26c65c4
+00:additional_tools/developer (3; hash=22a0621da36424a2):
+        - namespace/functions; hash=eb71596a5e9af5a3
           - custom/exec
           - function/wait
           - function/request_user_input_async

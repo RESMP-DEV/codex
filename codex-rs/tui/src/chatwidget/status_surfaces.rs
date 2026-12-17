@@ -520,8 +520,28 @@ impl ChatWidget {
         &self.current_cwd
     }
 
+    /// Match the server-local workspace required by `preview_workspace`. The connection
+    /// to the app server may itself be remote, so use the thread's environment metadata.
+    pub(crate) fn has_preview_workspace(&self) -> bool {
+        self.default_environment_cwd.as_ref().is_some_and(|cwd| {
+            cwd.is_server_local
+                && cwd.path.to_inferred_path_uri().is_some_and(|path| {
+                    path.infer_path_convention()
+                        == Some(codex_utils_path_uri::PathConvention::Posix)
+                })
+        })
+    }
+
     pub(crate) fn session_workspace_roots(&self) -> &[PathUri] {
         &self.current_workspace_roots
+    }
+
+    pub(crate) fn fork_parent_permissions(&self) -> Option<ConfirmedPermissions> {
+        let mut parent = self.confirmed_permissions.as_deref()?.clone();
+        // The display snapshot can describe a foreign executor. Only the app server's
+        // own roots can be sent back as native thread/fork paths.
+        parent.roots.clone_from(&self.current_workspace_roots);
+        Some(parent)
     }
 
     pub(super) fn status_line_workspace_cwd(&self) -> PathBuf {

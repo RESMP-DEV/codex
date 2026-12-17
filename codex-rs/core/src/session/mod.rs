@@ -148,6 +148,7 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::SandboxEnforcement;
 use codex_protocol::openai_models::CatalogModel;
 use codex_protocol::openai_models::ModelInfo;
+use codex_protocol::openai_models::ModelMessages;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::FileSystemSandboxPolicyContext;
@@ -404,7 +405,6 @@ use crate::rollout::map_session_init_error;
 use crate::session::startup_prewarm::SessionStartupPrewarmHandle;
 use crate::shell;
 use crate::state::AutoCompactWindowIds;
-use crate::state::AutoCompactWindowSnapshot;
 use crate::state::PendingApproval;
 use crate::state::ReasoningEffortPin;
 use crate::state::SessionServices;
@@ -949,7 +949,7 @@ impl Session {
         let environment_selections =
             TurnEnvironmentSelection::select_all(environment_requests, &selected_capability_roots);
         // Enforce snapshot-only instructions for both managed and inline isolated sessions.
-        let instructions = if isolation == codex_extension_api::SessionIsolation::Isolated {
+        let instructions = if isolation != codex_extension_api::SessionIsolation::Inherit {
             SessionInstructions {
                 user: instructions.user,
                 thread: instructions.thread,
@@ -959,7 +959,7 @@ impl Session {
         } else {
             instructions
         };
-        let exec_policy = if isolation == codex_extension_api::SessionIsolation::Isolated {
+        let exec_policy = if isolation != codex_extension_api::SessionIsolation::Inherit {
             let source_requirements = config
                 .config_layer_stack
                 .requirements()
@@ -1016,6 +1016,32 @@ impl Session {
             allow_provider_model_fallback,
         )
         .await?;
+        // A side fork can inherit Persistent from either the parent or the server config.
+        // Leave the effort unset so the resolved model supplies its default, if any.
+        if matches!(&conversation_history, InitialHistory::Forked(_))
+            && thread_source.as_ref().map(ThreadSource::as_str) == Some(ThreadSource::TUI_SIDE_CHAT)
+            && matches!(
+                config.model_reasoning_effort,
+                None | Some(ReasoningEffortConfig::Persistent)
+            )
+        {
+            let config = Arc::make_mut(&mut config);
+            config.model_reasoning_effort = None;
+            if model_info.default_reasoning_level == Some(ReasoningEffortConfig::Persistent) {
+                // Prefer Medium when available, otherwise follow the catalog's order.
+                let alternative = model_info
+                    .supported_reasoning_levels
+                    .iter()
+                    .filter(|preset| preset.effort != ReasoningEffortConfig::Persistent)
+                    .min_by_key(|preset| preset.effort != ReasoningEffortConfig::Medium)
+                    .ok_or_else(|| {
+                        CodexErr::InvalidRequest(format!(
+                            "Model {model} has no non-persistent reasoning effort for side chats."
+                        ))
+                    })?;
+                config.model_reasoning_effort = Some(alternative.effort.clone());
+            }
+        }
         let requested_approvals_reviewer = config
             .requested_approvals_reviewer
             .unwrap_or(config.approvals_reviewer);
@@ -1094,7 +1120,9 @@ impl Session {
             resolve_multi_agent_version(&conversation_history, inherited_multi_agent_version);
         // The feature selects the shared runtime. A fresh root's first turn selects
         // its tool version, which may differ from the startup model's preference.
-        let multi_agent_version = if inherited.is_none()
+        let multi_agent_version = if isolation == codex_extension_api::SessionIsolation::Explicit {
+            Some(MultiAgentVersion::Disabled)
+        } else if inherited.is_none()
             && !session_source.is_non_root_agent()
             && config.features.enabled(Feature::MultiAgentV2)
         {
@@ -1909,11 +1937,6 @@ impl Session {
         state.get_total_token_usage()
     }
 
-    pub(crate) async fn auto_compact_window_snapshot(&self) -> AutoCompactWindowSnapshot {
-        let state = self.state.lock().await;
-        state.auto_compact_window_snapshot()
-    }
-
     pub(crate) async fn estimated_tokens_since_last_usage(&self) -> i64 {
         let state = self.state.lock().await;
         state.history.estimated_tokens_since_last_usage()
@@ -1952,6 +1975,18 @@ impl Session {
         BaseInstructions {
             text: state.session_configuration.base_instructions.clone(),
             provenance: state.base_instructions_provenance.clone(),
+        }
+    }
+
+    /// Incremental windows carry both instructions and tool declarations in history.
+    pub(crate) async fn top_level_instructions(
+        &self,
+        step: &StepContext,
+    ) -> Option<BaseInstructions> {
+        if self.current_window_uses_incremental_tools(step).await {
+            None
+        } else {
+            Some(self.get_prompt_base_instructions().await)
         }
     }
 
@@ -2285,6 +2320,15 @@ impl Session {
                 HistoryReplacement::Reset,
             );
             state.history.restored_through_sequence = state.history.input_sequence();
+            if !self.services.executed_tool_calls.captures_result_bodies() {
+                // Partial output advances the history checkpoint even if the sample failed.
+                let hosted = turn_context.config.multi_agent_v2.disable_native_tools;
+                let recipient =
+                    (!hosted).then_some(turn_context.turn_metadata_state.agent_name.as_str());
+                let mut pending = Arc::<crate::turn_metadata::PendingReports>::default();
+                pending.record_unknown(state.history.annotated_items(), recipient);
+                state.pending_reports = pending;
+            }
             state
                 .history
                 .restore_rejected_audio_file_ids(rejected_audio_file_ids);
@@ -2788,11 +2832,16 @@ impl Session {
     }
 
     pub(crate) async fn refresh_hooks(&self, mut config: Arc<Config>) {
+        // Explicit sessions keep the managed hooks admitted at startup until shutdown.
+        if self.isolation == codex_extension_api::SessionIsolation::Explicit {
+            return;
+        }
         loop {
             let disabled_plugin_ids = self.state.lock().await.active_disabled_plugin_ids.clone();
             let environments = self.services.turn_environments.snapshot().await;
             let hooks_config = build_hooks_config(
                 config.as_ref(),
+                self.isolation,
                 self.services.plugins_manager.as_ref(),
                 environments.single_local_environment(),
                 &disabled_plugin_ids,
@@ -3181,11 +3230,19 @@ impl Session {
         };
         let host_outcome = if notify_native_parent {
             let host_outcome = reporter.is_some().then(|| outcome.clone());
+            let sampling = &turn_context.turn_metadata_state.sampling;
+            let completed_response_id = match (&outcome.status, turn_context.multi_agent_version) {
+                (AgentStatus::Completed(_), MultiAgentVersion::V2) => {
+                    sampling.completed_response_id()
+                }
+                _ => None,
+            };
             self.services
                 .agent_control
                 .turn_finished(
                     outcome,
                     turn_context.multi_agent_version,
+                    completed_response_id,
                     &self.services.rollout_thread_trace,
                 )
                 .await;
@@ -3290,9 +3347,14 @@ impl Session {
         metadata: Option<RolloutEventMetadata>,
         at_publication: impl FnOnce() -> T,
     ) -> T {
-        let flush_guardian_completion = persist
-            && matches!(event.msg, EventMsg::TurnComplete(_))
-            && self.is_private_guardian_reviewer().await;
+        let private_completion = match &event.msg {
+            EventMsg::TurnComplete(completion)
+                if persist && self.is_private_guardian_reviewer().await =>
+            {
+                Some(completion)
+            }
+            _ => None,
+        };
         // Keep realtime reduction, canonical append, and delivery in the same order.
         // This lock must not acquire SessionState or ActiveTurn: event producers can
         // already hold those locks. Host presentation policies are synchronous.
@@ -3320,13 +3382,13 @@ impl Session {
             warn!("failed to persist realtime history: {error}");
         }
         // Persist the event into rollout storage; the store applies its persistence policy.
-        if persist {
-            let rollout_items = vec![RolloutItem::EventMsg {
-                event: event.msg.clone(),
-                metadata,
-            }];
-            self.persist_rollout_items(&rollout_items).await;
-        }
+        let appended = persist
+            && self
+                .persist_rollout_items(&[RolloutItem::EventMsg {
+                    event: event.msg.clone(),
+                    metadata,
+                }])
+                .await;
         self.services
             .rollout_thread_trace
             .record_protocol_event(&event.msg);
@@ -3335,10 +3397,47 @@ impl Session {
         {
             warn!("failed to persist realtime history: {error}");
         }
-        // Save the completed review and its terminal event together before the parent sees
-        // the decision. Turn completion skips its separate before/after barriers for this case.
-        if flush_guardian_completion && let Err(err) = self.flush_rollout().await {
-            warn!("failed to flush completed Guardian review: {err}");
+        if let Some(completion) = private_completion
+            && let Some(thread) = self.live_thread()
+        {
+            let started = std::time::Instant::now();
+            // Bound the wait for queue space, including any deferred metadata. Dropping
+            // the request before flushing leaves accepted writes with the ordered writer.
+            const ADMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+            let (accepted, path) = if appended
+                && completion.error.is_none()
+                && !self.services.thread_store.as_any().is::<LocalThreadStore>()
+            {
+                match tokio::time::timeout(
+                    ADMISSION_TIMEOUT,
+                    thread.persist(PersistContext::PrivateGuardianCompletion),
+                )
+                .await
+                {
+                    Ok(Ok(())) => (true, "background_request_accepted"),
+                    Ok(Err(err)) => {
+                        warn!("failed to checkpoint completed Guardian review: {err}");
+                        (false, "fallback_flush")
+                    }
+                    Err(_) => (false, "timeout_flush"),
+                }
+            } else {
+                // A full local flush also applies deferred SQLite metadata on NFS.
+                (false, "flush")
+            };
+            if !accepted && let Err(err) = thread.flush().await {
+                warn!("failed to flush completed Guardian review: {err}");
+            }
+            let elapsed = started.elapsed();
+            tracing::Span::current().record("codex.turn.guardian_completion", path);
+            if let Some(metrics) = codex_otel::global() {
+                let _ = metrics.record_duration_seconds_with_description(
+                    "codex.guardian.completion_wait_seconds",
+                    "Time waiting for a private Guardian checkpoint or flush before delivery.",
+                    elapsed,
+                    &[("path", path)],
+                );
+            }
         }
         // Freeze timing after awaited preparation. Host predicates and observers
         // run in the caller, outside both the history and timing locks.
@@ -3686,8 +3785,8 @@ impl Session {
         // throughout the request. A proposed command only needs the prompt's pause.
         let proposing_command = command_approval.is_some();
         let _execution_pause = (!proposing_command).then(pause_timeouts);
-        //  command-level approvals use `call_id`.
-        // `approval_id` identifies subcommand callbacks and stdin writes.
+        // Retries, managed approvals, subcommands and stdin writes use a
+        // separate callback ID while retaining the command's call ID.
         let effective_approval_id = approval_id.clone().unwrap_or_else(|| call_id.clone());
         let parsed_cmd = parse_command(&command);
         let proposed_network_policy_amendments = network_approval_context.as_ref().map(|context| {
@@ -4385,38 +4484,22 @@ impl Session {
     fn response_item_from_user_input_with_image_positions(
         input: &[ResolvedUserInput],
     ) -> (ResponseItem, HashMap<usize, usize>) {
-        let (message, image_positions) =
+        let (message, mapping) =
             ResolvedUserInput::into_message(input, LocalImagePreparation::Defer);
         let mut item = ResponseItem::from(message);
         if let ResponseItem::Message {
-            content,
             internal_chat_message_metadata_passthrough,
             ..
         } = &mut item
         {
-            let content_item_kinds = content
-                .iter()
-                .map(|content| {
-                    ContentItemKind(
-                        match content {
-                            ContentItem::InputText { .. } | ContentItem::OutputText { .. } => {
-                                "user.text"
-                            }
-                            ContentItem::InputImage { .. } => "user.image",
-                            ContentItem::InputAudio { .. } => "user.audio",
-                        }
-                        .to_string(),
-                    )
-                })
-                .collect();
             *internal_chat_message_metadata_passthrough =
                 Some(InternalChatMessageMetadataPassthrough {
-                    content_item_kinds: Some(content_item_kinds),
-                    content_item_metadata: Some(vec![ContentItemMetadata::user(); content.len()]),
+                    content_item_kinds: Some(mapping.kinds),
+                    content_item_metadata: Some(mapping.sources),
                     ..Default::default()
                 });
         }
-        (item, image_positions)
+        (item, mapping.image_positions)
     }
 
     /// Appends to history, persists the prepared items, then notifies raw-item observers.
@@ -4597,6 +4680,15 @@ impl Session {
                 let ((), token) = self.record_review_evidence(&mut state.history, |history| {
                     history.record_annotated_items(&mut items, policy);
                 });
+                // Injected mail bypasses native delivery, so it has no source response ID.
+                let hosted = turn_context.config.multi_agent_v2.disable_native_tools;
+                if (hosted || turn_context.multi_agent_version.uses_v2_runtime())
+                    && !self.services.executed_tool_calls.captures_result_bodies()
+                {
+                    let recipient =
+                        (!hosted).then_some(turn_context.turn_metadata_state.agent_name.as_str());
+                    state.pending_reports.record_unknown(&items, recipient);
+                }
                 review_write = token;
             }
             if let Some(origin) = origin {
@@ -4933,6 +5025,20 @@ impl Session {
                 settings = Arc::new(inherited_settings);
             }
         }
+        if self.isolation == codex_extension_api::SessionIsolation::Explicit {
+            // Drop catalog prompts on the captured step without changing shared model or approval policy.
+            let step = Arc::make_mut(&mut settings);
+            let model = Arc::make_mut(&mut step.model_info);
+            model.model_messages = Some(ModelMessages {
+                instructions_template: turn_context
+                    .config
+                    .base_instructions
+                    .as_deref()
+                    .map(Into::into),
+                persistent_instructions: Some("".into()),
+                ..Default::default()
+            });
+        }
         let dynamic_tools = self.dynamic_tools().await;
         let token_budget = token_budget::resolve_token_budget(
             turn_context.configured_token_budget.as_ref(),
@@ -5095,7 +5201,9 @@ impl Session {
                     required_plugins,
                 )),
                 async {
-                    if tool_suggest_enabled(&turn_context) {
+                    if self.isolation != codex_extension_api::SessionIsolation::Explicit
+                        && tool_suggest_enabled(&turn_context)
+                    {
                         Some(PreparedToolRecommendations::load(self, &turn_context).await)
                     } else {
                         None
@@ -5229,6 +5337,7 @@ impl Session {
             sampled_through_sequence: None,
             native_realtime_origin: Default::default(),
             worker_self_stop: None,
+            source_response_id: Default::default(),
             serving_assessment: None,
             guardian_probe: None,
             hook_rewrote_input: false,
@@ -5345,6 +5454,12 @@ impl Session {
                 std::slice::from_mut(&mut response_item),
                 model_info.truncation_policy.into(),
             );
+            if !self.services.executed_tool_calls.captures_result_bodies()
+                && let Some(source) = &communication.predecessor
+            {
+                let sequence = state.history.input_sequence();
+                Arc::make_mut(&mut state.pending_reports).record(sequence, source.0.as_deref());
+            }
             // Both queued and batched agent mail can add instructions to a voice turn.
             InputOrigin::UNKNOWN.record(turn_context);
             // Record the item and its sender at the history write, before shutdown can cancel persistence.
@@ -5777,7 +5892,7 @@ impl Session {
                     reviewer_compaction_hash: metadata.reviewer_compaction_hash,
                 },
             );
-            state.reasoning_effort_pin = ReasoningEffortPin::Compacted;
+            state.reasoning_effort_pin = ReasoningEffortPin::UseFirstRequest;
             state
                 .history
                 .set_world_state_baseline(world_state_baseline.clone());
@@ -5994,7 +6109,9 @@ impl Session {
         }
         let step_candidates = step_context.extension_data.get::<ToolSuggestCandidates>();
         // Prompt-only recommendations have no install handler to capture candidates for the step.
-        let prompt_only_candidates = if !tool_suggest_enabled(turn_context)
+        let prompt_only_candidates = if self.isolation
+            != codex_extension_api::SessionIsolation::Explicit
+            && !tool_suggest_enabled(turn_context)
             && turn_context
                 .config
                 .features
@@ -7227,9 +7344,34 @@ pub(crate) fn emit_subagent_session_started(
     analytics_events_client.track_subagent_thread_started(input);
 }
 
+fn validate_hooks_for_fixed_tools(
+    hooks: &Hooks,
+    policy: &codex_extension_api::ToolPolicy,
+    tools: &[DynamicToolSpec],
+) -> anyhow::Result<()> {
+    let mut names = Vec::new();
+    for tool in tools {
+        let DynamicToolSpec::Function(tool) = tool else {
+            anyhow::bail!("a fixed dynamic tool catalog requires standalone functions");
+        };
+        let name = ToolName::plain(&tool.name);
+        if policy.allows(&name) {
+            names.push(crate::tools::registry::function_hook_tool_name(&name));
+        }
+    }
+    let inputs = names
+        .iter()
+        .flat_map(|name| {
+            std::iter::once(name.name()).chain(name.matcher_aliases().iter().map(String::as_str))
+        })
+        .collect::<Vec<_>>();
+    hooks.validate_explicit_session(Some(&inputs))
+}
+
 /// Builds hook configuration for one config snapshot, including any enabled plugin hooks.
 async fn build_hooks_config(
     config: &Config,
+    isolation: codex_extension_api::SessionIsolation,
     plugins_manager: &PluginsManager,
     environment: Option<&TurnEnvironment>,
     disabled_plugin_ids: &[String],
@@ -7244,23 +7386,26 @@ async fn build_hooks_config(
             (Some(program), argv)
         })
         .unwrap_or_default();
-    let plugins_input = config.plugins_config_input();
-    let plugin_outcome = plugins_manager
-        .plugins_for_config(&plugins_input)
-        .await
-        .without_plugins(disabled_plugin_ids);
-    let plugin_hook_sources = plugin_outcome.effective_plugin_hook_sources();
-    let plugin_hook_load_warnings = plugin_outcome.effective_plugin_hook_warnings();
-    HooksConfig {
-        legacy_notify_argv: config.notify.clone(),
+    let mut hooks = HooksConfig {
+        managed_only: isolation == codex_extension_api::SessionIsolation::Explicit,
         feature_enabled: config.features.enabled(Feature::CodexHooks),
         bypass_hook_trust: config.bypass_hook_trust,
         config_layer_stack: Some(config.config_layer_stack.clone()),
-        plugin_hook_sources,
-        plugin_hook_load_warnings,
         shell_program: hook_shell_program,
         shell_args: hook_shell_argv,
+        ..Default::default()
+    };
+    if !hooks.managed_only {
+        let plugins_input = config.plugins_config_input();
+        let plugin_outcome = plugins_manager
+            .plugins_for_config(&plugins_input)
+            .await
+            .without_plugins(disabled_plugin_ids);
+        hooks.legacy_notify_argv = config.notify.clone();
+        hooks.plugin_hook_sources = plugin_outcome.effective_plugin_hook_sources();
+        hooks.plugin_hook_load_warnings = plugin_outcome.effective_plugin_hook_warnings();
     }
+    hooks
 }
 
 #[cfg(test)]

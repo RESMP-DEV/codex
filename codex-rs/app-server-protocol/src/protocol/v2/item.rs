@@ -35,6 +35,7 @@ use codex_protocol::items::CollabAgentTool as CoreCollabAgentTool;
 use codex_protocol::items::CollabAgentToolCallStatus as CoreCollabAgentToolCallStatus;
 use codex_protocol::items::CommandExecutionStatus as CoreCommandExecutionStatus;
 use codex_protocol::items::DynamicToolCallStatus as CoreDynamicToolCallStatus;
+pub use codex_protocol::items::FunctionCallOutputKind;
 pub use codex_protocol::items::McpAppDisplayMode;
 pub use codex_protocol::items::McpAppUi;
 use codex_protocol::items::McpToolCallStatus as CoreMcpToolCallStatus;
@@ -64,6 +65,7 @@ use serde_with::serde_as;
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -356,6 +358,13 @@ pub enum ThreadItemPayload {
         id: String,
         name: String,
         namespace: Option<String>,
+        /// Sender-provided classification. Absent or null for unclassified outputs.
+        #[ts(optional = nullable)]
+        kind: Option<FunctionCallOutputKind>,
+        /// A delivery to an active turn can be a prompt, but cannot open its summary.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<_>", optional)]
+        is_steer: bool,
         output: FunctionCallOutputBody,
     },
     #[serde(rename_all = "camelCase")]
@@ -382,6 +391,10 @@ pub enum ThreadItemPayload {
         #[schemars(skip)]
         #[ts(skip)]
         sandbox_type: Option<codex_protocol::sandbox::SandboxType>,
+        #[serde(skip)]
+        #[schemars(skip)]
+        #[ts(skip)]
+        executor_environment_id: Option<String>,
         #[serde(skip)]
         #[schemars(skip)]
         #[ts(skip)]
@@ -999,6 +1012,8 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                 id: output.id,
                 name: output.name,
                 namespace: output.namespace,
+                kind: output.kind,
+                is_steer: output.is_steer,
                 output: output.output,
             },
             CoreTurnItem::Plan(plan) => Self::Plan {
@@ -1020,6 +1035,7 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                     id: command.id,
                     model_context: command.model_context,
                     sandbox_type: command.sandbox_type,
+                    executor_environment_id: command.executor_environment_id,
                     plugin_id: command.plugin_id,
                     script_path: command.script_path,
                     command: presentation.command,
@@ -1702,7 +1718,8 @@ pub struct CommandExecutionRequestApprovalParams {
     pub started_at_ms: i64,
     /// Unique identifier for this specific approval callback.
     ///
-    /// For regular shell/unified_exec approvals, this is null.
+    /// A regular initial command approval uses null. A sandbox retry keeps
+    /// the same `itemId` and gets its own opaque `approvalId`.
     ///
     /// For zsh-exec-bridge subcommand approvals, multiple callbacks can belong to
     /// one parent `itemId`, so `approvalId` is a distinct opaque callback id
@@ -1836,7 +1853,7 @@ pub enum DynamicToolCallOutputContentItem {
     #[serde(rename_all = "camelCase")]
     InputText { text: String },
     #[serde(rename_all = "camelCase")]
-    InputImage { image_url: String },
+    InputImage { image_url: Arc<str> },
     #[serde(rename_all = "camelCase")]
     InputAudio { audio_url: String },
 }

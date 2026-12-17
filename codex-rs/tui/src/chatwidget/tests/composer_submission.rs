@@ -789,7 +789,7 @@ async fn hidden_shell_paste_restored_after_image_rejection_submits_literal_promp
         .input_modalities
         .retain(|modality| *modality != InputModality::Image);
     set_test_model_catalog(&mut chat, models);
-    chat.set_remote_image_urls(vec!["https://example.com/image.png".to_string()]);
+    chat.set_remote_image_urls(vec![Arc::from("https://example.com/image.png")]);
     let payload = paste_hidden_shell_payload(&mut chat);
 
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
@@ -1456,8 +1456,8 @@ async fn submission_with_remote_and_local_images_keeps_local_placeholder_numberi
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
 
     let placeholder = "[Image #2]";
     let text = format!("{placeholder} submit mixed");
@@ -1481,7 +1481,7 @@ async fn submission_with_remote_and_local_images_keeps_local_placeholder_numberi
         items[0],
         UserInput::Image {
             image: ImageReference::Inline {
-                url: remote_url.clone(),
+                url: Arc::clone(&remote_url),
             },
             detail: None,
         }
@@ -1561,8 +1561,8 @@ async fn enter_with_only_remote_images_submits_user_turn() {
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote-only.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote-only.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
     assert_eq!(chat.bottom_pane.composer_text(), "");
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1575,7 +1575,7 @@ async fn enter_with_only_remote_images_submits_user_turn() {
         items,
         vec![UserInput::Image {
             image: ImageReference::Inline {
-                url: remote_url.clone(),
+                url: Arc::clone(&remote_url),
             },
             detail: None,
         }]
@@ -1638,8 +1638,8 @@ async fn shift_enter_with_only_remote_images_does_not_submit_user_turn() {
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote-only.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote-only.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
     assert_eq!(chat.bottom_pane.composer_text(), "");
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
@@ -1684,8 +1684,8 @@ async fn enter_with_only_remote_images_does_not_submit_when_modal_is_active() {
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote-only.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote-only.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
 
     chat.open_review_popup();
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1730,8 +1730,8 @@ async fn enter_with_only_remote_images_does_not_submit_when_input_disabled() {
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote-only.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote-only.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
     chat.bottom_pane.set_composer_input_enabled(
         /*enabled*/ false,
         Some("Input disabled for test.".to_string()),
@@ -1865,7 +1865,7 @@ async fn plugin_mention_does_not_suppress_same_name_skill() {
         text: "@foo $foo".to_string(),
         local_images: Vec::new(),
         remote_image_urls: Vec::new(),
-        text_elements: Vec::new(),
+        text_elements: vec![TextElement::new((0..4).into(), Some("@foo".into()))],
         mention_bindings: vec![MentionBinding {
             sigil: '@',
             mention: "foo".to_string(),
@@ -1876,23 +1876,60 @@ async fn plugin_mention_does_not_suppress_same_name_skill() {
     let Op::UserTurn { items, .. } = next_submit_op(&mut op_rx) else {
         panic!("expected Op::UserTurn");
     };
+    let plugin = "plugin://app-0123456789abcdef0123456789abcdef@test";
+    let link = format!("[@foo]({plugin})");
     assert_eq!(
         items,
         vec![
             UserInput::Text {
-                text: "@foo $foo".to_string(),
-                text_elements: Vec::new(),
+                text: format!("{link} $foo"),
+                text_elements: vec![
+                    TextElement::new((0..link.len()).into(), Some("@foo".into())).into(),
+                ],
             },
             UserInput::Skill {
                 name: "foo".to_string(),
                 path: skill_path.to_path_buf(),
             },
-            UserInput::Mention {
-                name: "foo".to_string(),
-                path: "plugin://app-0123456789abcdef0123456789abcdef@test".to_string(),
-            },
         ]
     );
+
+    // Surplus spans are ambiguous only when multiple native targets share the label.
+    let skill = skill_path.to_string_lossy();
+    for connector in [false, true] {
+        let mut repeated = items.clone();
+        repeated[0] = UserInput::Text {
+            text: format!("$foo $foo $foo $foo {link}"),
+            text_elements: [5..9, 10..14, 15..19, 20..20 + link.len()]
+                .map(|range| TextElement::new(range.into(), Some("$foo".into())).into())
+                .into(),
+        };
+        let mut expected = vec![(5, skill.as_ref())];
+        if connector {
+            repeated.push(UserInput::Mention {
+                name: "foo".into(),
+                path: "app://foo".into(),
+            });
+            expected.push((10, "app://foo"));
+        } else {
+            expected.extend([(10, skill.as_ref()), (15, skill.as_ref())]);
+        }
+        expected.push((20, plugin));
+        let (mut chat, _events, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.thread_id = Some(ThreadId::new());
+        let replay = ReplayKind::ResumeInitialMessages;
+        replay_user_message_inputs(&mut chat, "user-2", repeated, replay);
+        chat.handle_key_event(KeyCode::Up.into());
+        let draft = chat.bottom_pane.composer_draft_snapshot();
+        assert_eq!(draft.text_elements.len(), draft.mention_bindings.len());
+        let selected = draft
+            .text_elements
+            .iter()
+            .zip(&draft.mention_bindings)
+            .map(|(e, b)| (e.byte_range.start, b.path.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(selected, expected);
+    }
 }
 
 #[tokio::test]
@@ -1978,7 +2015,7 @@ async fn blocked_image_restore_with_remote_images_keeps_local_placeholder_mappin
             path: PathBuf::from("/tmp/blocked-second.png"),
         },
     ];
-    let remote_image_urls = vec!["https://example.com/blocked-remote.png".to_string()];
+    let remote_image_urls = vec![Arc::from("https://example.com/blocked-remote.png")];
 
     chat.restore_blocked_image_submission(
         text.clone(),
@@ -2358,7 +2395,7 @@ async fn queued_restore_with_remote_images_keeps_local_placeholder_mapping() {
             path: PathBuf::from("/tmp/queued-second.png"),
         },
     ];
-    let remote_image_urls = vec!["https://example.com/queued-remote.png".to_string()];
+    let remote_image_urls = vec![Arc::from("https://example.com/queued-remote.png")];
 
     chat.restore_user_message_to_composer(UserMessage {
         text: text.clone(),
@@ -2497,7 +2534,7 @@ async fn remap_placeholders_uses_attachment_labels() {
         text,
         text_elements: elements,
         local_images: attachments,
-        remote_image_urls: vec!["https://example.com/a.png".to_string()],
+        remote_image_urls: vec![Arc::from("https://example.com/a.png")],
         mention_bindings: Vec::new(),
     };
     let mut next_label = 3usize;
@@ -2532,7 +2569,7 @@ async fn remap_placeholders_uses_attachment_labels() {
     );
     assert_eq!(
         remapped.remote_image_urls,
-        vec!["https://example.com/a.png".to_string()]
+        vec![Arc::<str>::from("https://example.com/a.png")]
     );
 }
 
@@ -2908,6 +2945,7 @@ async fn cloud_follow_up_returns_to_draft_when_either_interrupt_succeeds() {
             ));
         }
         chat.queue_user_message("after both interrupts".to_owned().into());
+        chat.input_queue.recovered_queue = true;
         chat.replay_cloud_recovery(
             turns,
             Some("second"),
@@ -2917,6 +2955,7 @@ async fn cloud_follow_up_returns_to_draft_when_either_interrupt_succeeds() {
         );
         assert_eq!(chat.composer_text_with_pending(), "before both interrupts");
         assert_eq!(chat.queued_user_message_texts(), ["after both interrupts"]);
+        assert!(chat.input_queue.recovered_queue);
         assert_no_submit_op(&mut ops);
     }
 }
@@ -3348,7 +3387,7 @@ fn user_message_display_from_inputs_matches_flattened_user_message_shape() {
         },
         UserInput::Image {
             image: ImageReference::Inline {
-                url: "https://example.com/remote.png".to_string(),
+                url: Arc::from("https://example.com/remote.png"),
             },
             detail: None,
         },
@@ -3379,7 +3418,7 @@ fn user_message_display_from_inputs_matches_flattened_user_message_shape() {
                 TextElement::new((6..11).into(), Some("planet".to_string())),
             ],
             vec![local_image],
-            vec!["https://example.com/remote.png".to_string()],
+            vec![Arc::from("https://example.com/remote.png")],
         )
     );
 }
@@ -3452,6 +3491,29 @@ fn task_and_plugin_mentions_with_same_name_keep_prompt_order() {
     assert_eq!(
         mention_bindings_from_user_inputs(&split_items),
         mention_bindings_from_user_inputs(&items)
+    );
+
+    // Either old selection could have lost its ID. Only the explicit link is unambiguous.
+    let linked = "[@same](plugin://other@test)";
+    let ambiguous = [
+        UserInput::Text {
+            text: format!("@same @same {linked}"),
+            text_elements: [0..5, 6..11, 12..12 + linked.len()]
+                .map(|range| TextElement::new(range.into(), Some("@same".into())).into())
+                .into(),
+        },
+        items[1].clone(),
+    ];
+    assert_eq!(
+        recalled_mentions(&ambiguous),
+        (
+            vec![MentionBinding {
+                sigil: '@',
+                mention: "same".into(),
+                path: "plugin://other@test".into(),
+            }],
+            vec![TextElement::new((12..17).into(), Some("@same".into()))],
+        )
     );
 
     let prefix = "Context mentions @second.\n## My request for Codex:\n";

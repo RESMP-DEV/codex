@@ -122,7 +122,7 @@ fi
 
 evidence_root="${HOME}/.local/share/alphaheng/evidence/codex-upstream-sync/$(date +%Y%m%d)"
 mkdir -p "$evidence_root"
-workflow_paths="$(git diff --name-only --diff-filter=ACM resmp/main -- .github/workflows | tr '\n' ' ')"
+workflow_paths="$(git diff --name-only --diff-filter=ACMD resmp/main -- .github/workflows | tr '\n' ' ')"
 if [[ -n "${workflow_paths// /}" ]]; then
   git diff resmp/main -- .github/workflows >"$evidence_root/upstream-workflows-excluded.patch"
   # shellcheck disable=SC2086

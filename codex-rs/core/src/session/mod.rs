@@ -5880,10 +5880,15 @@ impl Session {
                     .features
                     .enabled(codex_features::Feature::RetainedOperatorContext)
                 && retained_context_applies(&state.session_configuration.session_source)
-                && !items
-                    .iter()
-                    .any(crate::context::is_carried_standing_constraints_block)
             {
+                // Always rebuild the carried block. Skipping this once a
+                // carried block exists meant a later retirement could never
+                // remove a constraint across a second compaction window.
+                // The extraction still reads the previous block back from
+                // history, so dropping it here does not lose its constraints.
+                items.retain(|envelope| {
+                    !crate::context::is_carried_standing_constraints_block(envelope)
+                });
                 let (extracted_constraints, retired_constraints) =
                     extract_from_history_with_retired(
                         state.history.annotated_items(),

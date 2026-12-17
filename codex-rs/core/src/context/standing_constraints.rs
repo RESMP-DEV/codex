@@ -19,6 +19,11 @@ use std::collections::HashSet;
 /// bound applies to the configured value at config load.
 pub(crate) const MAX_CONSTRAINT_BYTES: usize = 4_096;
 
+/// Scan bound before retirement is applied. A retired constraint must not
+/// consume the carried budget and starve an older active constraint, so the
+/// scan keeps a wider set and the final bound is applied after retirement.
+const MAX_SCAN_CONSTRAINT_BYTES: usize = MAX_CONSTRAINT_BYTES * 4;
+
 /// Longest one constraint line that is carried.
 const MAX_CONSTRAINT_LINE_BYTES: usize = 240;
 
@@ -35,6 +40,33 @@ const CONSTRAINT_MARKERS: [&str; 8] = [
     "ensure",
     "always",
 ];
+
+/// Operational invariants the operator states without a marker prefix. A
+/// clause that contains one of these is a standing constraint even when it
+/// starts with a subject: "The Tetra machine cannot sit idle."
+const INVARIANT_PATTERNS: [&str; 8] = [
+    "cannot sit idle",
+    "can't sit idle",
+    "must not sit idle",
+    "do not let",
+    "cannot be idle",
+    "must stay busy",
+    "keep it running",
+    "keep them running",
+];
+
+fn is_operational_invariant(line: &str) -> bool {
+    let lowercase = line.to_ascii_lowercase();
+    if INVARIANT_PATTERNS
+        .iter()
+        .any(|pattern| lowercase.contains(pattern))
+    {
+        return true;
+    }
+    // "Keep <subject> running." is a standing operational invariant even when
+    // the subject is long ("Keep the B550 queue running.").
+    lowercase.starts_with("keep ") && lowercase.contains(" running")
+}
 
 /// Punctuation that ends a clause. A constraint the operator states after a
 /// sentence of their own is still a constraint: "Yes. Staging only; never
@@ -164,14 +196,14 @@ pub(crate) fn extract_from_history_with_retired(
         if candidate.is_empty() || candidate.len() > MAX_CONSTRAINT_LINE_BYTES {
             return;
         }
-        if !starts_with_constraint_marker(&candidate) {
+        if !starts_with_constraint_marker(&candidate) && !is_operational_invariant(&candidate) {
             return;
         }
         let key = candidate.to_lowercase();
         if constraints.iter().any(|(kept, _, _)| *kept == key) {
             return;
         }
-        if total_bytes.saturating_add(candidate.len() + 2) > MAX_CONSTRAINT_BYTES {
+        if total_bytes.saturating_add(candidate.len() + 2) > MAX_SCAN_CONSTRAINT_BYTES {
             return;
         }
         *total_bytes += candidate.len() + 2;
@@ -179,7 +211,7 @@ pub(crate) fn extract_from_history_with_retired(
     }
 
     for (message_index, envelope) in items.iter().enumerate().rev() {
-        if total_bytes >= MAX_CONSTRAINT_BYTES {
+        if total_bytes >= MAX_SCAN_CONSTRAINT_BYTES {
             // The budget is spent: no line can fit, so the rest of a long
             // history is not scanned.
             break;
@@ -273,6 +305,18 @@ pub(crate) fn extract_from_history_with_retired(
         }
     }
     constraints.retain(|(key, _, _)| !retired_keys.contains(key));
+
+    // The final carried budget is applied after retirement. `constraints` is
+    // newest first, so keeping from the front preserves the newest constraints
+    // and never lets a retired entry evict an older active one.
+    let mut final_bytes = 0_usize;
+    constraints.retain(|(_, constraint, _)| {
+        if final_bytes.saturating_add(constraint.len() + 2) > MAX_CONSTRAINT_BYTES {
+            return false;
+        }
+        final_bytes += constraint.len() + 2;
+        true
+    });
 
     constraints.reverse();
     let constraints = constraints
@@ -472,6 +516,22 @@ mod tests {
                 "Yes. Staging only; never production.".to_string(),
                 "Never force-push the main branch.".to_string(),
                 "Make sure the branch stays green.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_operational_invariant_without_a_marker_prefix_is_extracted() {
+        let items = vec![
+            message("user", "The Tetra machine cannot sit idle."),
+            message("user", "Keep the B550 queue running."),
+        ];
+
+        assert_eq!(
+            extract_from_history(&items),
+            vec![
+                "The Tetra machine cannot sit idle.".to_string(),
+                "Keep the B550 queue running.".to_string(),
             ]
         );
     }

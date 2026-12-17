@@ -11243,7 +11243,17 @@ async fn a_second_compaction_keeps_one_carried_block_with_its_constraints() {
         (role == "user" && text.contains("<standing_constraints>")).then_some(text)
     }
 
-    let (session, turn_context) = make_session_and_context().await;
+    let (session, turn_context, _rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config
+                .features
+                .enable(Feature::RetainedOperatorContext)
+                .expect("enable retained operator context");
+        },
+    )
+    .await;
     session
         .replace_history(
             vec![user_message("Never delete user data.")],
@@ -11292,7 +11302,17 @@ async fn a_configured_block_in_the_replacement_items_does_not_suppress_the_carri
     // carry the same markers as a carried block, so only a block this module
     // wrote may count as "already carried"; otherwise the operator's own
     // constraints are dropped at that boundary.
-    let (session, turn_context) = make_session_and_context().await;
+    let (session, turn_context, _rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config
+                .features
+                .enable(Feature::RetainedOperatorContext)
+                .expect("enable retained operator context");
+        },
+    )
+    .await;
     session
         .replace_history(
             vec![user_message("Never delete user data.")],

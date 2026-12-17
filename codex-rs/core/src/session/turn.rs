@@ -705,6 +705,27 @@ pub(crate) async fn run_turn(
             break;
         }
 
+        // A mid-turn steer is a real operator turn, not just more input. The
+        // anchor was recorded at turn start and does not see this message
+        // until the next turn, so the model can keep working the superseded
+        // ask for the rest of this one. Re-anchor immediately after the steer
+        // is recorded, replacing the earlier block exactly as the next turn
+        // would.
+        if !pending_input.is_empty() && retained_blocks {
+            sess.record_operator_intent_anchor(
+                &turn_context,
+                &turn_context.capture_current_model_info(),
+            )
+            .await;
+            // Keep the documented block order: anchor first, then the plan
+            // and open-work blocks. Replacing the anchor alone would leave
+            // the turn-start plan ahead of the newest operator ask.
+            sess.record_plan_context(&turn_context, &turn_context.capture_current_model_info())
+                .await;
+            sess.record_open_work_view(&turn_context, &turn_context.capture_current_model_info())
+                .await;
+        }
+
         // The retried request follows only if the operator did not stop the
         // turn while it waited. A normal end declines on a stop; so does this.
         if let Some((wait, attempts, unfinished)) = retry_after_input.take() {

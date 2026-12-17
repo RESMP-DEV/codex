@@ -53,7 +53,33 @@ pub struct IntentDocument {
     /// compaction drops the message that retired it.
     #[serde(default)]
     pub retired: Vec<String>,
+    /// Standing-constraint keys the operator has explicitly retired. Kept
+    /// beside the asks so a retired constraint cannot come back from a carried
+    /// block after the message that retired it is compacted away.
+    #[serde(default)]
+    pub retired_constraints: Vec<String>,
     pub updated_at: String,
+}
+
+/// Bounds the persisted retirement sets so a long-running thread cannot grow
+/// the intent document without limit. The most recent entries are kept.
+const MAX_RETIRED_BYTES: usize = 8_000;
+
+fn bound_retired(mut values: Vec<String>) -> Vec<String> {
+    values.sort();
+    values.dedup();
+    let mut total = 0_usize;
+    let mut kept = Vec::new();
+    for value in values.into_iter().rev() {
+        let size = value.len() + 1;
+        if total.saturating_add(size) > MAX_RETIRED_BYTES {
+            break;
+        }
+        total += size;
+        kept.push(value);
+    }
+    kept.reverse();
+    kept
 }
 
 pub fn intent_file_path(codex_home: &Path, thread_id: ThreadId) -> PathBuf {
@@ -70,6 +96,7 @@ pub fn save_intent(
     thread_id: ThreadId,
     asks: &[IntentAsk],
     retired: &[String],
+    retired_constraints: &[String],
 ) -> std::io::Result<()> {
     let path = intent_file_path(codex_home, thread_id);
     let parent = path
@@ -77,13 +104,13 @@ pub fn save_intent(
         .ok_or_else(|| std::io::Error::other("intent file path missing parent directory"))?;
     std::fs::create_dir_all(parent)?;
 
-    let mut retired = retired.to_vec();
-    retired.sort();
-    retired.dedup();
+    let retired = bound_retired(retired.to_vec());
+    let retired_constraints = bound_retired(retired_constraints.to_vec());
 
     let doc = IntentDocument {
         asks: asks.to_vec(),
         retired,
+        retired_constraints,
         updated_at: Utc::now().to_rfc3339(),
     };
     let bytes = serde_json::to_vec_pretty(&doc).map_err(std::io::Error::other)?;
@@ -143,6 +170,7 @@ mod tests {
             thread_id,
             &asks,
             &["Retired ask".to_string(), "Retired ask".to_string()],
+            &["Retired constraint".to_string()],
         )
         .expect("save intent");
 
@@ -151,6 +179,10 @@ mod tests {
             .expect("intent should exist");
         assert_eq!(loaded.asks, asks);
         assert_eq!(loaded.retired, vec!["Retired ask".to_string()]);
+        assert_eq!(
+            loaded.retired_constraints,
+            vec!["Retired constraint".to_string()]
+        );
         assert!(!loaded.updated_at.is_empty());
     }
 
@@ -166,7 +198,7 @@ mod tests {
             .expect_err("a corrupt file is an error, not an empty document");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 
-        save_intent(dir.path(), thread_id, &[], &[]).expect("save over the corrupt file");
+        save_intent(dir.path(), thread_id, &[], &[], &[]).expect("save over the corrupt file");
         assert_eq!(
             load_intent(dir.path(), thread_id)
                 .expect("load")
@@ -179,6 +211,13 @@ mod tests {
                 .expect("load")
                 .expect("document")
                 .retired,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            load_intent(dir.path(), thread_id)
+                .expect("load")
+                .expect("document")
+                .retired_constraints,
             Vec::<String>::new()
         );
     }

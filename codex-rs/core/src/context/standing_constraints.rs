@@ -1,9 +1,11 @@
 use super::ContextualUserFragment;
 use super::contextual_user_message::is_contextual_user_fragment;
+use super::intent_context::is_forwarded_line;
 use super::intent_context::is_forwarded_message;
 use super::intent_context::is_pivot_message;
 use super::intent_context::is_retirement_message;
 use super::intent_context::retirement_topics;
+use super::intent_context::strip_forwarded_content;
 use super::intent_context::tokens_conflict;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::models::ContentItem;
@@ -138,7 +140,17 @@ fn is_compaction_summary(envelope: &ResponseItemEnvelope) -> bool {
 /// message that mixes a harness fragment with real text keeps its real text.
 /// The configured value is skipped: it is re-injected on every turn and stays
 /// a developer instruction.
+#[cfg(test)]
 pub(crate) fn extract_from_history(items: &[ResponseItemEnvelope]) -> Vec<String> {
+    extract_from_history_with_retired(items, &[]).0
+}
+
+/// Extracts the carried constraints and returns the full retired-key set,
+/// seeded with retirements persisted from earlier compactions.
+pub(crate) fn extract_from_history_with_retired(
+    items: &[ResponseItemEnvelope],
+    retired_constraints: &[String],
+) -> (Vec<String>, Vec<String>) {
     let mut constraints: Vec<(String, String, usize)> = Vec::new();
     let mut total_bytes = 0_usize;
 
@@ -218,7 +230,14 @@ pub(crate) fn extract_from_history(items: &[ResponseItemEnvelope]) -> Vec<String
             if is_forwarded_message(text) {
                 continue;
             }
+            let text = strip_forwarded_content(text);
+            if text.trim().is_empty() {
+                continue;
+            }
             for line in text.lines().rev() {
+                if is_forwarded_line(line) {
+                    continue;
+                }
                 consider(&mut constraints, &mut total_bytes, line, message_index);
             }
         }
@@ -227,7 +246,7 @@ pub(crate) fn extract_from_history(items: &[ResponseItemEnvelope]) -> Vec<String
     // A later explicit retirement or pivot removes the earlier constraints it
     // conflicts with. A retirement with no topic retires the whole earlier
     // task; a pivot stays topic-scoped so unrelated safety constraints survive.
-    let mut retired_keys: HashSet<String> = HashSet::new();
+    let mut retired_keys: HashSet<String> = retired_constraints.iter().cloned().collect();
     for (retirement_index, envelope) in items.iter().enumerate() {
         if is_standing_constraints_block(envelope) || is_compaction_summary(envelope) {
             continue;
@@ -256,10 +275,13 @@ pub(crate) fn extract_from_history(items: &[ResponseItemEnvelope]) -> Vec<String
     constraints.retain(|(key, _, _)| !retired_keys.contains(key));
 
     constraints.reverse();
-    constraints
+    let constraints = constraints
         .into_iter()
         .map(|(_, constraint, _)| constraint)
-        .collect()
+        .collect();
+    let mut retired = retired_keys.into_iter().collect::<Vec<_>>();
+    retired.sort();
+    (constraints, retired)
 }
 
 /// The operator-authored text of one user message, with harness fragments and
@@ -279,7 +301,11 @@ fn user_message_text(envelope: &ResponseItemEnvelope) -> Option<String> {
         let ContentItem::InputText { text: part_text } = part else {
             continue;
         };
-        text.push_str(part_text);
+        let part_text = strip_forwarded_content(part_text);
+        if part_text.trim().is_empty() {
+            continue;
+        }
+        text.push_str(&part_text);
         text.push('\n');
     }
     (!text.is_empty()).then_some(text)
@@ -597,6 +623,42 @@ mod tests {
             extract_from_history(&items),
             vec!["Never delete user data.".to_string()]
         );
+    }
+
+    #[test]
+    fn a_constraint_beside_a_code_fence_is_kept_without_the_code() {
+        let items = vec![message(
+            "user",
+            "Never delete user data.\n```rust\nfn main() {}\n```",
+        )];
+
+        assert_eq!(
+            extract_from_history(&items),
+            vec!["Never delete user data.".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_constraint_beside_a_blockquote_is_kept_without_the_quote() {
+        let items = vec![message("user", "Never force-push.\n> error: rejected")];
+
+        assert_eq!(
+            extract_from_history(&items),
+            vec!["Never force-push.".to_string()]
+        );
+    }
+
+    #[test]
+    fn persisted_retirements_survive_when_the_retiring_message_is_gone() {
+        let items = vec![
+            message("user", "Never delete user data."),
+            message("user", "Never touch the Neon migration."),
+        ];
+        let persisted = vec!["never touch the neon migration.".to_string()];
+
+        let (constraints, _) = extract_from_history_with_retired(&items, &persisted);
+
+        assert_eq!(constraints, vec!["Never delete user data.".to_string()]);
     }
 
     #[test]

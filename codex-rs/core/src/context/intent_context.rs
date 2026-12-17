@@ -81,14 +81,47 @@ pub(crate) fn is_operator_message(item: &ResponseItem) -> bool {
     })
 }
 
+/// Whether one line is quoted, fenced, or transcript-prefixed rather than the
+/// operator's own prose.
+pub(crate) fn is_forwarded_line(line: &str) -> bool {
+    let line = line.trim_start().to_ascii_lowercase();
+    line.starts_with("> ")
+        || line.starts_with(">_")
+        || line.starts_with("```")
+        || line.starts_with("human:")
+        || line.starts_with("assistant:")
+        || line.starts_with("user:")
+}
+
+/// Removes fenced code blocks, blockquotes, and transcript-prefixed lines,
+/// leaving the operator-authored prose. A message may carry a code fence or a
+/// quoted error beside a real instruction; only the forwarded lines are data.
+pub(crate) fn strip_forwarded_content(text: &str) -> String {
+    let mut kept = Vec::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || is_forwarded_line(line) {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
+}
+
 /// Whether a user message is forwarded or pasted content rather than the
 /// operator's own instruction.
 ///
-/// The anchor must never promote quoted transcript text, an old assistant
-/// message, a tool paste, or a blockquote to a standing operator ask. The
-/// operator's actual instruction remains in the conversation history; the
-/// anchor simply does not duplicate the forwarded message.
+/// A transcript header or a transcript separator marks the whole message as
+/// forwarded. Otherwise the message is forwarded only when stripping quoted,
+/// fenced, and role-prefixed lines leaves no operator-authored prose.
 pub(crate) fn is_forwarded_message(text: &str) -> bool {
+    if text.trim_start().starts_with(">_") {
+        return true;
+    }
     let lowered = text.to_ascii_lowercase();
     if lowered.contains("■ conversation interrupted")
         || lowered.contains("<turn_aborted>")
@@ -97,24 +130,33 @@ pub(crate) fn is_forwarded_message(text: &str) -> bool {
     {
         return true;
     }
-    for line in text.lines() {
-        let line = line.trim_start().to_ascii_lowercase();
-        if line.starts_with(">_ ")
-            || line.starts_with("human:")
-            || line.starts_with("assistant:")
-            || line.starts_with("user:")
-            || line.starts_with("```")
-            || line.starts_with("> ")
-        {
-            return true;
-        }
-    }
-    false
+    strip_forwarded_content(text).trim().is_empty()
 }
 
-/// Explicit phrases that retire an earlier task rather than add a new ask.
-pub(crate) fn is_retirement_message(text: &str) -> bool {
-    let lowered = text.to_ascii_lowercase();
+/// Splits text into clause-sized pieces so a retirement or pivot phrase is
+/// matched at a clause boundary rather than as a substring of an unrelated
+/// instruction.
+fn clauses(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['.', '!', '?', ';', '\n', ','])
+        .map(str::trim)
+        .filter(|clause| !clause.is_empty())
+}
+
+fn clause_start(clause: &str) -> &str {
+    clause
+        .trim_start_matches(['"', '\'', '(', '[', '`'])
+        .trim_start()
+}
+
+/// Whether one clause explicitly retires earlier work.
+fn is_retirement_clause(clause: &str) -> bool {
+    let clause = clause_start(clause).to_ascii_lowercase();
+    if clause.starts_with("don't ") || clause.starts_with("do not ") {
+        return clause.starts_with("don't do that")
+            || clause.starts_with("do not do that")
+            || clause.starts_with("don't get distracted")
+            || clause.starts_with("do not get distracted");
+    }
     [
         "not your task",
         "not at all your task",
@@ -128,31 +170,55 @@ pub(crate) fn is_retirement_message(text: &str) -> bool {
         "ignore that",
         "forget it",
         "never mind",
-        "don't do that",
-        "do not do that",
-        "don't get distracted",
-        "do not get distracted",
     ]
     .iter()
-    .any(|phrase| lowered.contains(phrase))
+    .any(|phrase| clause.starts_with(phrase))
+        || clause.contains(" is not at all your task")
+        || clause.contains(" is not your task")
+        || clause.contains(" is not my task")
+        || clause.contains(" are not your task")
+        || clause.contains(" are not my task")
 }
 
-/// Explicit phrases that change the task rather than merely correct a detail.
-pub(crate) fn is_pivot_message(text: &str) -> bool {
-    let lowered = text.to_ascii_lowercase();
+/// Explicit phrases that retire an earlier task rather than add a new ask.
+pub(crate) fn is_retirement_message(text: &str) -> bool {
+    clauses(text).any(is_retirement_clause)
+}
+
+/// Whether one clause changes the task rather than merely correcting a detail.
+fn is_pivot_clause(clause: &str) -> bool {
+    let clause = clause_start(clause).to_ascii_lowercase();
     [
         "rather than",
         "move us to another",
         "move to another",
         "switch to",
         "change the harness",
+        "change the harnesses",
         "changing the harness",
-        "not fixing the bug",
-        "we're changing",
+        "changing the harnesses",
         "pivot to",
     ]
     .iter()
-    .any(|phrase| lowered.contains(phrase))
+    .any(|phrase| clause.starts_with(phrase))
+        || clause.starts_with("we're not fixing the bug")
+        || clause.starts_with("we are not fixing the bug")
+        || clause.starts_with("we're changing")
+        || clause.starts_with("we are changing")
+}
+
+/// Explicit phrases that change the task rather than merely correct a detail.
+pub(crate) fn is_pivot_message(text: &str) -> bool {
+    clauses(text).any(is_pivot_clause)
+}
+
+/// Removes the clauses that carry a retirement so the rest of the message can
+/// still be recorded as a new ask.
+fn strip_retirement_clauses(text: &str) -> String {
+    clauses(text)
+        .filter(|clause| !is_retirement_clause(clause))
+        .collect::<Vec<_>>()
+        .join(". ")
 }
 
 /// Words that carry the grammar of a retirement but not its topic.
@@ -161,31 +227,49 @@ const RETIREMENT_STOPWORDS: [&str; 18] = [
     "anymore", "please", "forget", "never", "mind", "get",
 ];
 
-/// Significant topic tokens of a retirement or pivot message.
+/// Significant topic tokens of the retirement or pivot clauses only, so an
+/// unrelated instruction in the same message cannot widen the retirement.
 pub(crate) fn retirement_topics(text: &str) -> Vec<String> {
-    significant_tokens(text)
-        .into_iter()
+    clauses(text)
+        .filter(|clause| is_retirement_clause(clause) || is_pivot_clause(clause))
+        .flat_map(significant_tokens)
         .filter(|token| !RETIREMENT_STOPWORDS.contains(&token.as_str()))
         .collect()
 }
 
+/// Reduces a token to a shared stem so "harness" and "harnesses" or "fix" and
+/// "fixing" compare equal without letting "fix" match "fixtures".
+fn stem(token: &str) -> String {
+    let mut token = token.to_ascii_lowercase();
+    for suffix in ["ing", "ed", "er", "es"] {
+        if token.len() > suffix.len() + 2 && token.ends_with(suffix) {
+            token.truncate(token.len() - suffix.len());
+            break;
+        }
+    }
+    if token.ends_with('s') && !token.ends_with("ss") && token.len() > 3 {
+        token.truncate(token.len() - 1);
+    }
+    if token.len() > 3 && token.ends_with('e') {
+        token.truncate(token.len() - 1);
+    }
+    token
+}
+
 /// Whether an earlier ask conflicts with the topics of a retirement or pivot.
 ///
-/// A prefix match in either direction keeps "harness" and "harnesses", or
-/// "fix" and "fixing", in the same topic. An empty topic list means the
+/// Tokens compare by stem, not raw prefix, so "fix" does not retire "fixtures"
+/// while "harness" still matches "harnesses". An empty topic list means the
 /// operator retired the whole earlier task.
 pub(crate) fn tokens_conflict(ask: &str, topics: &[String]) -> bool {
     if topics.is_empty() {
         return true;
     }
-    let ask_tokens = significant_tokens(ask);
-    topics.iter().any(|topic| {
-        ask_tokens.iter().any(|token| {
-            token == topic
-                || (token.len() >= 4 && topic.starts_with(token.as_str()))
-                || (topic.len() >= 4 && token.starts_with(topic.as_str()))
-        })
-    })
+    let ask_stems: HashSet<String> = significant_tokens(ask)
+        .iter()
+        .map(|token| stem(token))
+        .collect();
+    topics.iter().any(|topic| ask_stems.contains(&stem(topic)))
 }
 
 /// Retires every earlier ask that conflicts with a later retirement or pivot.
@@ -194,13 +278,8 @@ fn retire_conflicting_asks(
     pending: &mut Vec<String>,
     retired: &mut HashSet<String>,
     message: &str,
-    global: bool,
 ) {
-    let topics = if global {
-        Vec::new()
-    } else {
-        retirement_topics(message)
-    };
+    let topics = retirement_topics(message);
     collected.retain(|ask| {
         if tokens_conflict(ask, &topics) {
             retired.insert(ask.clone());
@@ -313,13 +392,29 @@ fn scan_operator_asks(
             if contains_anchor_marker(text) || is_forwarded_message(text) {
                 continue;
             }
-            let ask = bound_ask(&normalize_ask(text));
-            if is_retirement_message(&ask) {
-                retire_conflicting_asks(&mut collected, &mut pending, retired, &ask, false);
+            let text = strip_forwarded_content(text);
+            if text.trim().is_empty() {
                 continue;
             }
+            let mut ask = bound_ask(&normalize_ask(&text));
+            if is_retirement_message(&ask) {
+                retire_conflicting_asks(&mut collected, &mut pending, retired, &ask);
+                // A retirement can carry replacement work in the same message.
+                let remainder = strip_retirement_clauses(&ask);
+                if remainder.trim().is_empty() {
+                    continue;
+                }
+                ask = bound_ask(&normalize_ask(&remainder));
+            }
             if is_pivot_message(&ask) {
-                retire_conflicting_asks(&mut collected, &mut pending, retired, &ask, true);
+                retire_conflicting_asks(&mut collected, &mut pending, retired, &ask);
+            }
+            // A retired ask that the operator re-issues is active again. Its
+            // old dedupe hash must go too, or the repeat is dropped.
+            let key = ask_hash_key(&ask);
+            if retired.contains(&ask) {
+                retired.remove(&ask);
+                seen.remove(&key);
             }
             if is_pure_acknowledgment(&ask)
                 || is_machine_originated(&ask)
@@ -329,7 +424,6 @@ fn scan_operator_asks(
             {
                 continue;
             }
-            let key = ask_hash_key(&ask);
             if !seen.contains(&key) {
                 seen.insert(key);
                 pending.push(ask);
@@ -364,7 +458,7 @@ fn scan_operator_asks(
     collected.splice(collected.len()..collected.len(), pending.drain(..));
 
     // A plan step completed after an ask was stored retires that stored ask too.
-    // The root stays pinned.
+    // The latest ask stays.
     if plan.is_some() {
         let mut kept: Vec<String> = Vec::with_capacity(collected.len());
         for (index, ask) in collected.iter().enumerate() {
@@ -1215,6 +1309,140 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("Trace how the Pi/Neon"), "{rendered}");
+    }
+
+    #[test]
+    fn an_operator_message_with_a_code_fence_keeps_its_instruction() {
+        let text = "Fix this:\n```rust\nfn main() {}\n```\nand add a test.";
+        let items = vec![user_message(Some("u-1"), text)];
+
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
+
+        assert_eq!(extracted.len(), 1, "{extracted:?}");
+        assert!(extracted[0].text.contains("Fix this:"), "{extracted:?}");
+        assert!(
+            extracted[0].text.contains("and add a test"),
+            "{extracted:?}"
+        );
+        assert!(!extracted[0].text.contains("fn main"), "{extracted:?}");
+    }
+
+    #[test]
+    fn an_operator_message_with_a_blockquote_keeps_its_instruction() {
+        let text = "Never force-push.\n> error: rejected";
+        let items = vec![user_message(Some("u-1"), text)];
+
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
+
+        assert_eq!(extracted.len(), 1, "{extracted:?}");
+        assert!(
+            extracted[0].text.contains("Never force-push."),
+            "{extracted:?}"
+        );
+        assert!(
+            !extracted[0].text.contains("error: rejected"),
+            "{extracted:?}"
+        );
+    }
+
+    #[test]
+    fn a_pure_code_fence_is_forwarded_but_code_beside_an_ask_is_not() {
+        assert!(is_forwarded_message("```rust\nfn main() {}\n```"));
+        assert!(!is_forwarded_message(
+            "Fix this:\n```rust\nfn main() {}\n```"
+        ));
+    }
+
+    #[test]
+    fn retirement_phrases_are_clause_scoped_and_not_negated() {
+        assert!(is_retirement_message(
+            "The Neon migration is not at all your task."
+        ));
+        assert!(!is_retirement_message(
+            "Please don't drop it, keep the Neon migration task."
+        ));
+        assert!(!is_retirement_message(
+            "Please ignore that file's lint warning."
+        ));
+        assert!(!is_retirement_message("handle never mind errors"));
+    }
+
+    #[test]
+    fn pivot_phrases_are_clause_scoped() {
+        assert!(is_pivot_message(
+            "We're not fixing the bug, we're changing the harnesses."
+        ));
+        assert!(!is_pivot_message(
+            "Use the local model rather than the cloud one."
+        ));
+    }
+
+    #[test]
+    fn a_pivot_keeps_unrelated_asks() {
+        let items = vec![
+            user_message(Some("u-1"), "Write the rollout notes."),
+            user_message(Some("u-2"), "Trace the harness wiring."),
+            user_message(
+                Some("u-3"),
+                "We're not fixing the bug, we're changing the harnesses.",
+            ),
+        ];
+
+        let (extracted, retired) = extract_operator_asks(&items, None, &[], &[]);
+        let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
+
+        assert!(texts.contains(&"Write the rollout notes."), "{texts:?}");
+        assert!(!texts.contains(&"Trace the harness wiring."), "{texts:?}");
+        assert_eq!(retired, vec!["Trace the harness wiring."]);
+    }
+
+    #[test]
+    fn a_reissued_ask_is_active_again() {
+        let items = vec![
+            user_message(Some("u-1"), "Write the rollout notes."),
+            user_message(Some("u-2"), "drop it"),
+            user_message(Some("u-3"), "Write the rollout notes."),
+        ];
+
+        let (extracted, retired) = extract_operator_asks(&items, None, &[], &[]);
+        let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
+
+        assert!(texts.contains(&"Write the rollout notes."), "{texts:?}");
+        assert!(retired.is_empty(), "{retired:?}");
+    }
+
+    #[test]
+    fn a_retirement_can_carry_a_new_ask() {
+        let items = vec![
+            user_message(Some("u-1"), "Trace the Neon migration."),
+            user_message(
+                Some("u-2"),
+                "The Neon migration is not at all your task. Instead fix the failing unit test.",
+            ),
+        ];
+
+        let (extracted, retired) = extract_operator_asks(&items, None, &[], &[]);
+        let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
+
+        assert_eq!(retired, vec!["Trace the Neon migration."]);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("fix the failing unit test")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn stem_matching_does_not_retire_fixtures_for_fix() {
+        assert!(!tokens_conflict(
+            "Update the test fixtures.",
+            &["fix".to_string()]
+        ));
+        assert!(tokens_conflict(
+            "Trace the harness wiring.",
+            &["harnesses".to_string()]
+        ));
     }
 
     #[test]

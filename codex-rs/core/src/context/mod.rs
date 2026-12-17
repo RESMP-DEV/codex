@@ -134,7 +134,7 @@ pub(crate) use recommended_plugins_instructions::RecommendedPluginsInstructions;
 pub(crate) use rollout_budget::RolloutBudgetContext;
 pub(crate) use standing_constraints::MAX_CONSTRAINT_BYTES;
 pub use standing_constraints::StandingConstraints;
-pub(crate) use standing_constraints::extract_from_history;
+pub(crate) use standing_constraints::extract_from_history_with_retired;
 pub(crate) use standing_constraints::is_carried_standing_constraints_block;
 pub(crate) use subagent_notification::SubagentNotification;
 pub(crate) use token_budget_context::AutoCompactFallbackPrompt;

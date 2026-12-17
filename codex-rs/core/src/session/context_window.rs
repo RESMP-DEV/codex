@@ -377,7 +377,7 @@ mod tests {
             .await
             .expect("record spiked usage");
 
-        let snapshot = sess.auto_compact_window_snapshot().await;
+        let snapshot = sess.state.lock().await.auto_compact_window_snapshot();
         assert_eq!(snapshot.prefill_input_tokens, Some(local_estimate));
         let status = context_window_token_status(&sess, &turn).await;
         assert!(!status.token_limit_reached);
@@ -410,8 +410,10 @@ mod tests {
         assert_eq!(info.last_token_usage.total_tokens, 40_000);
         assert_eq!(info.last_usage_includes_reasoning, Some(false));
         assert_eq!(
-            sess.auto_compact_window_snapshot()
+            sess.state
+                .lock()
                 .await
+                .auto_compact_window_snapshot()
                 .prefill_input_tokens,
             Some(25_000)
         );

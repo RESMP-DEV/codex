@@ -48,6 +48,11 @@ pub struct IntentAsk {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntentDocument {
     pub asks: Vec<IntentAsk>,
+    /// Ask text the operator has explicitly retired, such as "not your task"
+    /// or "drop it". A retired ask must not come back after a summary
+    /// compaction drops the message that retired it.
+    #[serde(default)]
+    pub retired: Vec<String>,
     pub updated_at: String,
 }
 
@@ -56,10 +61,15 @@ pub fn intent_file_path(codex_home: &Path, thread_id: ThreadId) -> PathBuf {
 }
 
 /// Atomically replaces the thread's intent document.
+///
+/// `retired` is persisted beside the live asks so a later correction survives
+/// a summary compaction that drops the message carrying it. The list is
+/// normalized to a sorted, deduplicated vector so the file is stable.
 pub fn save_intent(
     codex_home: &Path,
     thread_id: ThreadId,
     asks: &[IntentAsk],
+    retired: &[String],
 ) -> std::io::Result<()> {
     let path = intent_file_path(codex_home, thread_id);
     let parent = path
@@ -67,8 +77,13 @@ pub fn save_intent(
         .ok_or_else(|| std::io::Error::other("intent file path missing parent directory"))?;
     std::fs::create_dir_all(parent)?;
 
+    let mut retired = retired.to_vec();
+    retired.sort();
+    retired.dedup();
+
     let doc = IntentDocument {
         asks: asks.to_vec(),
+        retired,
         updated_at: Utc::now().to_rfc3339(),
     };
     let bytes = serde_json::to_vec_pretty(&doc).map_err(std::io::Error::other)?;
@@ -123,12 +138,19 @@ mod tests {
                 text: "Wire intent context".to_string(),
             },
         ];
-        save_intent(dir.path(), thread_id, &asks).expect("save intent");
+        save_intent(
+            dir.path(),
+            thread_id,
+            &asks,
+            &["Retired ask".to_string(), "Retired ask".to_string()],
+        )
+        .expect("save intent");
 
         let loaded = load_intent(dir.path(), thread_id)
             .expect("load saved")
             .expect("intent should exist");
         assert_eq!(loaded.asks, asks);
+        assert_eq!(loaded.retired, vec!["Retired ask".to_string()]);
         assert!(!loaded.updated_at.is_empty());
     }
 
@@ -144,13 +166,20 @@ mod tests {
             .expect_err("a corrupt file is an error, not an empty document");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 
-        save_intent(dir.path(), thread_id, &[]).expect("save over the corrupt file");
+        save_intent(dir.path(), thread_id, &[], &[]).expect("save over the corrupt file");
         assert_eq!(
             load_intent(dir.path(), thread_id)
                 .expect("load")
                 .expect("document")
                 .asks,
             Vec::<IntentAsk>::new()
+        );
+        assert_eq!(
+            load_intent(dir.path(), thread_id)
+                .expect("load")
+                .expect("document")
+                .retired,
+            Vec::<String>::new()
         );
     }
 }

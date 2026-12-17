@@ -5633,7 +5633,7 @@ impl Session {
                 )
             };
             retained.then(|| {
-                let (stored, may_save) =
+                let (stored, stored_retired, may_save) =
                     intent_context::stored_asks(codex_home.as_path(), self.thread_id).into_parts();
                 // Same plan the per-turn path reads, so an ask whose step
                 // completed does not come back in the block written below.
@@ -5649,13 +5649,13 @@ impl Session {
                             None
                         }
                     };
-                (codex_home, stored, may_save, stored_plan)
+                (codex_home, stored, stored_retired, may_save, stored_plan)
             })
         } else {
             None
         };
-        // The merged asks, saved once the state lock is released.
-        let mut intent_to_save: Option<Vec<crate::intent_store::IntentAsk>> = None;
+        // The merged asks and retired set, saved once the state lock is released.
+        let mut intent_to_save: Option<(Vec<crate::intent_store::IntentAsk>, Vec<String>)> = None;
         let (compacted_item, world_state_baseline, started_item) = {
             let mut state = self.state.lock().await;
             let complete_replacement =
@@ -5760,11 +5760,12 @@ impl Session {
             // The intent file keeps asks a summary compaction is about to drop.
             // The asks are merged from the pre-compaction history here, under
             // the lock, and saved after it is released.
-            if let Some((_, stored, may_save, stored_plan)) = &intent_inputs {
-                let asks = crate::context::extract_operator_asks(
+            if let Some((_, stored, stored_retired, may_save, stored_plan)) = &intent_inputs {
+                let (asks, retired) = crate::context::extract_operator_asks(
                     state.history.annotated_items(),
                     stored_plan.as_ref(),
                     stored,
+                    stored_retired,
                 );
                 // A block an earlier pass retained was rendered before the
                 // asks recorded during this turn: the refreshed anchor takes
@@ -5773,8 +5774,8 @@ impl Session {
                 // An ask recorded during the compacting turn is in this merge
                 // and not in the file; the compaction is about to drop the
                 // message that held it, so nothing else could recover it.
-                if *may_save && asks != *stored {
-                    intent_to_save = Some(asks.clone());
+                if *may_save && (asks != *stored || retired != *stored_retired) {
+                    intent_to_save = Some((asks.clone(), retired));
                 }
                 let anchor =
                     crate::context::OperatorIntentAnchor::new(self.thread_id.to_string(), asks);
@@ -5919,10 +5920,14 @@ impl Session {
 
         // Before the compaction is persisted: once it is, the message that held
         // a mid-turn ask is gone from every durable record but this file.
-        if let Some((codex_home, _, _, _)) = &intent_inputs
-            && let Some(asks) = &intent_to_save
-            && let Err(err) =
-                crate::intent_store::save_intent(codex_home.as_path(), self.thread_id, asks)
+        if let Some((codex_home, _, _, _, _)) = &intent_inputs
+            && let Some((asks, retired)) = &intent_to_save
+            && let Err(err) = crate::intent_store::save_intent(
+                codex_home.as_path(),
+                self.thread_id,
+                asks,
+                retired,
+            )
         {
             tracing::warn!(
                 thread_id = %self.thread_id,

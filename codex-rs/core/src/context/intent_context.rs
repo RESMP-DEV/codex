@@ -1,8 +1,11 @@
-//! Restates the thread's outstanding operator asks so the newest message cannot displace them.
+//! Restates the thread's outstanding operator asks so the newest message leads.
 //!
 //! The anchor is rebuilt each turn from the thread's user messages, injected as
-//! one bounded developer block, and a later turn replaces the earlier block
-//! instead of adding a second one.
+//! one bounded user block, and a later turn replaces the earlier block instead
+//! of adding a second one. Forwarded or pasted transcript text is data, not an
+//! operator ask. A later explicit retirement or pivot supersedes the earlier
+//! asks it conflicts with, and the retired text is persisted so it cannot come
+//! back after a summary compaction drops the message that retired it.
 
 use std::collections::HashSet;
 
@@ -20,7 +23,7 @@ use codex_protocol::models::input_text;
 
 /// The reminder that closes every injected intent anchor block.
 pub(crate) const INTENT_REMINDER: &str =
-    "Do not drop earlier asks when addressing the latest message.";
+    "The latest operator ask leads; earlier asks are context, not active work.";
 
 /// Maximum byte size of one normalized operator ask as it is stored, compared,
 /// and rendered.
@@ -78,6 +81,144 @@ pub(crate) fn is_operator_message(item: &ResponseItem) -> bool {
     })
 }
 
+/// Whether a user message is forwarded or pasted content rather than the
+/// operator's own instruction.
+///
+/// The anchor must never promote quoted transcript text, an old assistant
+/// message, a tool paste, or a blockquote to a standing operator ask. The
+/// operator's actual instruction remains in the conversation history; the
+/// anchor simply does not duplicate the forwarded message.
+pub(crate) fn is_forwarded_message(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    if lowered.contains("■ conversation interrupted")
+        || lowered.contains("<turn_aborted>")
+        || lowered.contains("<operator_intent_anchor")
+        || lowered.contains("<standing_constraints")
+    {
+        return true;
+    }
+    for line in text.lines() {
+        let line = line.trim_start().to_ascii_lowercase();
+        if line.starts_with(">_ ")
+            || line.starts_with("human:")
+            || line.starts_with("assistant:")
+            || line.starts_with("user:")
+            || line.starts_with("```")
+            || line.starts_with("> ")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Explicit phrases that retire an earlier task rather than add a new ask.
+pub(crate) fn is_retirement_message(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    [
+        "not your task",
+        "not at all your task",
+        "not my task",
+        "not your job",
+        "not my job",
+        "no longer your task",
+        "no longer my task",
+        "no longer the task",
+        "drop it",
+        "ignore that",
+        "forget it",
+        "never mind",
+        "don't do that",
+        "do not do that",
+        "don't get distracted",
+        "do not get distracted",
+    ]
+    .iter()
+    .any(|phrase| lowered.contains(phrase))
+}
+
+/// Explicit phrases that change the task rather than merely correct a detail.
+pub(crate) fn is_pivot_message(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    [
+        "rather than",
+        "move us to another",
+        "move to another",
+        "switch to",
+        "change the harness",
+        "changing the harness",
+        "not fixing the bug",
+        "we're changing",
+        "pivot to",
+    ]
+    .iter()
+    .any(|phrase| lowered.contains(phrase))
+}
+
+/// Words that carry the grammar of a retirement but not its topic.
+const RETIREMENT_STOPWORDS: [&str; 18] = [
+    "not", "all", "your", "task", "drop", "it", "ignore", "that", "stop", "don", "do", "doing",
+    "anymore", "please", "forget", "never", "mind", "get",
+];
+
+/// Significant topic tokens of a retirement or pivot message.
+pub(crate) fn retirement_topics(text: &str) -> Vec<String> {
+    significant_tokens(text)
+        .into_iter()
+        .filter(|token| !RETIREMENT_STOPWORDS.contains(&token.as_str()))
+        .collect()
+}
+
+/// Whether an earlier ask conflicts with the topics of a retirement or pivot.
+///
+/// A prefix match in either direction keeps "harness" and "harnesses", or
+/// "fix" and "fixing", in the same topic. An empty topic list means the
+/// operator retired the whole earlier task.
+pub(crate) fn tokens_conflict(ask: &str, topics: &[String]) -> bool {
+    if topics.is_empty() {
+        return true;
+    }
+    let ask_tokens = significant_tokens(ask);
+    topics.iter().any(|topic| {
+        ask_tokens.iter().any(|token| {
+            token == topic
+                || (token.len() >= 4 && topic.starts_with(token.as_str()))
+                || (topic.len() >= 4 && token.starts_with(topic.as_str()))
+        })
+    })
+}
+
+/// Retires every earlier ask that conflicts with a later retirement or pivot.
+fn retire_conflicting_asks(
+    collected: &mut Vec<String>,
+    pending: &mut Vec<String>,
+    retired: &mut HashSet<String>,
+    message: &str,
+    global: bool,
+) {
+    let topics = if global {
+        Vec::new()
+    } else {
+        retirement_topics(message)
+    };
+    collected.retain(|ask| {
+        if tokens_conflict(ask, &topics) {
+            retired.insert(ask.clone());
+            false
+        } else {
+            true
+        }
+    });
+    pending.retain(|ask| {
+        if tokens_conflict(ask, &topics) {
+            retired.insert(ask.clone());
+            false
+        } else {
+            true
+        }
+    });
+}
+
 /// Whether text carries the anchor's own marker in any form or case. Such text
 /// must never become an ask: rendered inside the block it would close the
 /// fragment early and break how the block is found and replaced.
@@ -116,8 +257,14 @@ pub(crate) fn extract_operator_asks(
     items: &[ResponseItemEnvelope],
     plan: Option<&PlanDocument>,
     stored: &[IntentAsk],
-) -> Vec<IntentAsk> {
-    select_asks(scan_operator_asks(items, plan, stored))
+    retired: &[String],
+) -> (Vec<IntentAsk>, Vec<String>) {
+    let mut retired_set: HashSet<String> = retired.iter().cloned().collect();
+    let collected = scan_operator_asks(items, plan, stored, &mut retired_set);
+    let active = select_asks(collected, &retired_set);
+    let mut retired = retired_set.into_iter().collect::<Vec<_>>();
+    retired.sort();
+    (active, retired)
 }
 
 /// Scans the thread and returns every distinct outstanding ask, oldest first.
@@ -131,6 +278,7 @@ fn scan_operator_asks(
     items: &[ResponseItemEnvelope],
     plan: Option<&PlanDocument>,
     stored: &[IntentAsk],
+    retired: &mut HashSet<String>,
 ) -> Vec<String> {
     let mut collected: Vec<String> = Vec::new();
     // Hash pair of every ask in `collected` or `pending`, so a repeated
@@ -138,7 +286,7 @@ fn scan_operator_asks(
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     for ask in stored {
         let ask = bound_ask(&normalize_ask(&ask.text));
-        if ask.is_empty() || contains_anchor_marker(&ask) {
+        if ask.is_empty() || contains_anchor_marker(&ask) || retired.contains(&ask) {
             continue;
         }
         if !seen.insert(ask_hash_key(&ask)) {
@@ -162,10 +310,17 @@ fn scan_operator_asks(
             let ContentItem::InputText { text } = part else {
                 continue;
             };
-            if contains_anchor_marker(text) {
+            if contains_anchor_marker(text) || is_forwarded_message(text) {
                 continue;
             }
             let ask = bound_ask(&normalize_ask(text));
+            if is_retirement_message(&ask) {
+                retire_conflicting_asks(&mut collected, &mut pending, retired, &ask, false);
+                continue;
+            }
+            if is_pivot_message(&ask) {
+                retire_conflicting_asks(&mut collected, &mut pending, retired, &ask, true);
+            }
             if is_pure_acknowledgment(&ask)
                 || is_machine_originated(&ask)
                 || ask.chars().count() < MIN_ASK_CHARS
@@ -178,7 +333,7 @@ fn scan_operator_asks(
             if !seen.contains(&key) {
                 seen.insert(key);
                 pending.push(ask);
-                retained_bytes += pending.last().map(|ask| ask.len()).unwrap_or(0);
+                retained_bytes += pending.last().map(String::len).unwrap_or(0);
                 // Bound the scan's memory: drop the oldest non-root ask once
                 // the retained bytes pass the working cap. The hashes stay in
                 // `seen`, so a dropped ask is not added again on a repeat.
@@ -222,24 +377,60 @@ fn scan_operator_asks(
     collected
 }
 
-/// Chooses the asks that fit the anchor's byte and token budgets.
+/// Chooses the active asks that fit the anchor's byte and token budgets.
 ///
-/// The root is pinned. The other asks are chosen newest first, so the caps
-/// drop the oldest asks and never the latest. An ask that does not fit is
-/// skipped rather than ending the loop: a smaller older ask can still fit in
-/// the remaining budget.
-fn select_asks(collected: Vec<String>) -> Vec<IntentAsk> {
-    let Some(root) = collected.first() else {
+/// The latest active ask is always included and rendered first. The remaining
+/// active asks are chosen smallest first, so a large follow-up cannot starve a
+/// small older correction. An ask that does not fit is skipped rather than
+/// ending the loop: a smaller older ask can still fit in the remaining budget.
+fn select_asks(collected: Vec<String>, retired: &HashSet<String>) -> Vec<IntentAsk> {
+    let active: Vec<String> = collected
+        .into_iter()
+        .filter(|ask| !retired.contains(ask))
+        .collect();
+    let Some(latest) = active.last().cloned() else {
         return Vec::new();
     };
-    // The root is pinned. The recent asks are chosen newest first, so the byte
-    // cap drops the oldest asks and never the latest.
-    let mut total_bytes = root.len();
-    let mut total_tokens = estimate_ask_tokens(root);
-    let mut chosen: Vec<usize> = Vec::new();
-    for index in (1..collected.len()).rev() {
-        let size = collected[index].len();
-        let tokens = estimate_ask_tokens(&collected[index]);
+    let mut total_bytes = 0_usize;
+    let mut total_tokens = 0_usize;
+    let mut chosen: Vec<(String, usize)> = Vec::new();
+    // The latest active ask is always included and rendered first.
+    total_bytes += latest.len();
+    total_tokens += estimate_ask_tokens(&latest);
+    chosen.push((latest, active.len() - 1));
+
+    // Keep the still-active root objective as context when it fits. It is not
+    // pinned above the latest ask; the renderer still puts the latest first.
+    if active.len() > 1 {
+        let root = active[0].clone();
+        let size = root.len();
+        let tokens = estimate_ask_tokens(&root);
+        if total_bytes.saturating_add(size) <= MAX_INTENT_ANCHOR_BYTES
+            && total_tokens.saturating_add(tokens) <= MAX_INTENT_ANCHOR_TOKENS
+        {
+            total_bytes += size;
+            total_tokens += tokens;
+            chosen.push((root, 0));
+        }
+    }
+
+    // Fill the remaining budget with the smaller earlier asks first. A large
+    // follow-up must not starve a small older correction; among equal sizes,
+    // the newer ask wins.
+    let mut rest: Vec<(String, usize)> = if active.len() > 2 {
+        active[1..active.len() - 1]
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, ask)| (ask, index + 1))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    rest.sort_by_key(|(ask, index)| (ask.len(), std::cmp::Reverse(*index)));
+    for (ask, index) in rest {
+        let size = ask.len();
+        let tokens = estimate_ask_tokens(&ask);
         if total_bytes.saturating_add(size) > MAX_INTENT_ANCHOR_BYTES
             || total_tokens.saturating_add(tokens) > MAX_INTENT_ANCHOR_TOKENS
         {
@@ -247,15 +438,12 @@ fn select_asks(collected: Vec<String>) -> Vec<IntentAsk> {
         }
         total_bytes += size;
         total_tokens += tokens;
-        chosen.push(index);
+        chosen.push((ask, index));
     }
-    chosen.reverse();
-    chosen.insert(0, 0);
+    chosen.sort_by_key(|(_, index)| *index);
     chosen
         .into_iter()
-        .map(|index| IntentAsk {
-            text: collected[index].clone(),
-        })
+        .map(|(text, _)| IntentAsk { text })
         .collect()
 }
 
@@ -519,12 +707,12 @@ impl OperatorIntentAnchor {
     /// Renders the model-visible text of the block.
     pub(crate) fn render_text(&self) -> String {
         let mut text = format!("Outstanding operator asks for thread {}:\n", self.thread_id);
-        for (index, ask) in self.asks.iter().enumerate() {
+        for (index, ask) in self.asks.iter().rev().enumerate() {
             // Verbatim: an excerpt elides the constraints that make an ask
             // what it is, which is the drift the anchor exists to stop.
             let rendered = &ask.text;
             if index == 0 {
-                text.push_str(&format!("1. [root] {rendered}\n"));
+                text.push_str(&format!("1. [latest] {rendered}\n"));
             } else {
                 text.push_str(&format!("{}. {rendered}\n", index + 1));
             }
@@ -537,7 +725,7 @@ impl OperatorIntentAnchor {
 
 impl ContextualUserFragment for OperatorIntentAnchor {
     fn role(&self) -> &'static str {
-        "developer"
+        "user"
     }
 
     fn content_kind(&self) -> ContentItemKind {
@@ -612,7 +800,7 @@ mod tests {
             user_message(Some("u-2"), "Verify the failing unit test."),
         ];
 
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -633,7 +821,7 @@ mod tests {
             ));
         }
 
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
         assert_eq!(texts.len(), 7, "{texts:?}");
         assert_eq!(texts[0], "Ship the release to production.");
@@ -673,7 +861,7 @@ mod tests {
             ));
         }
 
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         assert!(
             extracted
                 .iter()
@@ -696,7 +884,7 @@ mod tests {
             ));
         }
 
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         // The root ask is stored whole.
         assert_eq!(extracted[0].text, normalize_ask(&long_ask));
         let total_bytes: usize = extracted.iter().map(|ask| ask.text.len()).sum();
@@ -735,7 +923,7 @@ mod tests {
             user_message(Some("u-1"), &format!("{shared} deploy to staging")),
             user_message(Some("u-2"), &format!("{shared} deploy to production")),
         ];
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
         assert_eq!(texts.len(), 2, "{texts:?}");
         assert!(texts[1].ends_with("deploy to production"), "{texts:?}");
@@ -750,7 +938,7 @@ mod tests {
                 &format!("Handle follow-up task number {i} now."),
             ));
         }
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
         assert_eq!(texts.len(), 501, "{}", texts.len());
         assert_eq!(texts[0], "Ship the release to production.");
@@ -783,12 +971,12 @@ mod tests {
             })
             .collect();
 
-        let extracted = extract_operator_asks(&items, None, &stored);
+        let extracted = extract_operator_asks(&items, None, &stored, &[]).0;
 
         let result: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
         assert_eq!(result, texts.to_vec());
         // Rebuilding from that result is a fixed point: no flapping next turn.
-        let again = extract_operator_asks(&items, None, &extracted);
+        let again = extract_operator_asks(&items, None, &extracted, &[]).0;
         assert_eq!(
             again
                 .iter()
@@ -813,7 +1001,8 @@ mod tests {
             ("Deploy the service to staging", StepStatus::Completed),
         ]);
 
-        let texts: Vec<String> = extract_operator_asks(&items, Some(&plan_document), &[])
+        let texts: Vec<String> = extract_operator_asks(&items, Some(&plan_document), &[], &[])
+            .0
             .into_iter()
             .map(|ask| ask.text)
             .collect();
@@ -845,7 +1034,8 @@ mod tests {
             ),
             user_message(Some("u-6"), "NOTE TO SELF: rerun the migration on staging."),
         ];
-        let texts: Vec<String> = extract_operator_asks(&items, None, &[])
+        let texts: Vec<String> = extract_operator_asks(&items, None, &[], &[])
+            .0
             .into_iter()
             .map(|ask| ask.text)
             .collect();
@@ -888,7 +1078,7 @@ mod tests {
             },
         ];
 
-        let extracted = extract_operator_asks(&items, None, &stored);
+        let extracted = extract_operator_asks(&items, None, &stored, &[]).0;
 
         let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
         assert_eq!(
@@ -906,7 +1096,7 @@ mod tests {
             user_message(Some("u-1"), "Fix the bug"),
             user_message(Some("u-2"), "Ship it now"),
         ];
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         assert_eq!(
             extracted
                 .iter()
@@ -928,7 +1118,7 @@ mod tests {
             ("Write the rollout notes", StepStatus::Pending),
         ]);
 
-        let extracted = extract_operator_asks(&items, Some(&plan_document), &[]);
+        let extracted = extract_operator_asks(&items, Some(&plan_document), &[], &[]).0;
         let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -942,7 +1132,7 @@ mod tests {
             user_message(Some("u-1"), "Fix the build error in core."),
             user_message(Some("u-2"), "Fix the build error in core."),
         ];
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         assert_eq!(extracted.len(), 1);
     }
 
@@ -954,8 +1144,77 @@ mod tests {
             user_message(Some("u-3"), "got it"),
             user_message(Some("u-4"), "ok, continue"),
         ];
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         assert_eq!(extracted.len(), 1, "{extracted:?}");
+    }
+
+    #[test]
+    fn a_forwarded_transcript_is_not_an_operator_ask() {
+        let forwarded = ">_ OpenAI Codex (v0.0.0)\n\
+             Okay, I went ahead and set up the Pi Worker Harness for Neon.\n\
+             ■ Conversation interrupted - use /feedback if something went wrong\n\
+             It is simply Pi itself breaking. Don't try to fix it, move us to another harness.\n\
+             Assistant: I'll trace how the Pi/Neon worker harness is wired.\n\
+             Go ahead and take a look at this travesty of a rollout.";
+        let items = vec![user_message(Some("u-forwarded"), forwarded)];
+
+        let (extracted, retired) = extract_operator_asks(&items, None, &[], &[]);
+
+        assert!(extracted.is_empty(), "{extracted:?}");
+        assert!(retired.is_empty(), "{retired:?}");
+    }
+
+    #[test]
+    fn a_later_retirement_removes_the_conflicting_earlier_ask() {
+        let earlier =
+            "Trace how the Pi/Neon worker harness is wired and where cache hits are being lost.";
+        let items = vec![
+            user_message(Some("u-1"), earlier),
+            user_message(Some("u-2"), "The Neon migration is not at all your task."),
+        ];
+
+        let (extracted, retired) = extract_operator_asks(&items, None, &[], &[]);
+
+        assert!(extracted.is_empty(), "{extracted:?}");
+        assert_eq!(retired, vec![normalize_ask(earlier)]);
+    }
+
+    #[test]
+    fn a_later_retirement_keeps_unrelated_asks() {
+        let items = vec![
+            user_message(Some("u-1"), "Write the rollout notes."),
+            user_message(Some("u-2"), "Never touch the Neon migration."),
+            user_message(Some("u-3"), "The Neon migration is not at all your task."),
+        ];
+
+        let (extracted, retired) = extract_operator_asks(&items, None, &[], &[]);
+        let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
+
+        assert_eq!(texts, vec!["Write the rollout notes."]);
+        assert_eq!(retired, vec!["Never touch the Neon migration."]);
+    }
+
+    #[test]
+    fn a_pivot_retires_the_conflicting_earlier_ask_and_leads() {
+        let earlier =
+            "Trace how the Pi/Neon worker harness is wired and where cache hits are being lost.";
+        let pivot = "We're not fixing the bug, we're changing the harnesses.";
+        let items = vec![
+            user_message(Some("u-1"), earlier),
+            user_message(Some("u-2"), pivot),
+        ];
+
+        let (extracted, retired) = extract_operator_asks(&items, None, &[], &[]);
+        let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
+
+        assert_eq!(texts, vec![pivot]);
+        assert_eq!(retired, vec![normalize_ask(earlier)]);
+        let rendered = OperatorIntentAnchor::new("thread-1", extracted).render_text();
+        assert!(
+            rendered.contains("1. [latest] We're not fixing the bug"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Trace how the Pi/Neon"), "{rendered}");
     }
 
     #[test]
@@ -973,7 +1232,7 @@ mod tests {
             "Verify the install on the compute host.",
         )];
 
-        let extracted = extract_operator_asks(&items, None, &stored);
+        let extracted = extract_operator_asks(&items, None, &stored, &[]).0;
         let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -1000,7 +1259,8 @@ mod tests {
             StepStatus::Completed,
         )]);
 
-        let texts: Vec<String> = extract_operator_asks(&[], Some(&plan_document), &stored)
+        let texts: Vec<String> = extract_operator_asks(&[], Some(&plan_document), &stored, &[])
+            .0
             .into_iter()
             .map(|ask| ask.text)
             .collect();
@@ -1015,7 +1275,8 @@ mod tests {
         ];
         let plan_document = plan(vec![("Fix the build error in core", StepStatus::Completed)]);
 
-        let texts: Vec<String> = extract_operator_asks(&items, Some(&plan_document), &[])
+        let texts: Vec<String> = extract_operator_asks(&items, Some(&plan_document), &[], &[])
+            .0
             .into_iter()
             .map(|ask| ask.text)
             .collect();
@@ -1049,7 +1310,7 @@ mod tests {
                 "<turn_aborted>The user interrupted the turn.</turn_aborted>",
             ),
         ];
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         assert_eq!(extracted.len(), 1, "{extracted:?}");
         assert_eq!(extracted[0].text, "Fix the build error in core.");
     }
@@ -1066,7 +1327,7 @@ mod tests {
                 "Use SSH config: keep the ZeroTier aliases first in the file.",
             ),
         ];
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         assert_eq!(extracted.len(), 2, "{extracted:?}");
     }
 
@@ -1085,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_root_tag_and_reminder() {
+    fn renders_latest_tag_and_reminder() {
         let anchor = OperatorIntentAnchor::new(
             "thread-1",
             vec![
@@ -1098,13 +1359,21 @@ mod tests {
             ],
         );
         let text = anchor.render_text();
-        assert!(
-            text.contains("1. [root] Fix the failing unit test"),
-            "{text}"
-        );
-        assert!(text.contains("2. Verify the rollout"), "{text}");
+        assert!(text.contains("1. [latest] Verify the rollout"), "{text}");
+        assert!(text.contains("2. Fix the failing unit test"), "{text}");
         assert!(text.contains(INTENT_REMINDER), "{text}");
         assert!(anchor.has_open_asks());
+    }
+
+    #[test]
+    fn anchor_is_user_role_so_forwarded_text_is_not_a_developer_instruction() {
+        let anchor = OperatorIntentAnchor::new(
+            "thread-1",
+            vec![IntentAsk {
+                text: "Fix the failing unit test".to_string(),
+            }],
+        );
+        assert_eq!(anchor.role(), "user");
     }
 
     #[test]
@@ -1130,7 +1399,7 @@ mod tests {
             user_message(Some("u-2"), "Verify the rollout on the compute host."),
         ];
 
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
 
         let total_bytes: usize = extracted.iter().map(|ask| ask.text.len()).sum();
         assert!(total_bytes <= MAX_INTENT_ANCHOR_BYTES, "{total_bytes}");
@@ -1155,7 +1424,7 @@ mod tests {
         let multi_items: Vec<_> = (0..5)
             .map(|i| user_message(Some(&format!("m-{i}")), &format!("{cjk_chunk} #{i}")))
             .collect();
-        let multi_extracted = extract_operator_asks(&multi_items, None, &[]);
+        let multi_extracted = extract_operator_asks(&multi_items, None, &[], &[]).0;
         let multi_tokens: usize = multi_extracted
             .iter()
             .map(|ask| estimate_ask_tokens(&ask.text))
@@ -1196,7 +1465,7 @@ mod tests {
             &format!("{} and the newest ask", "x".repeat(100_000)),
         ));
 
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
 
         assert_eq!(texts[0], "Ship the release to production.");
@@ -1222,7 +1491,7 @@ mod tests {
             ));
         }
 
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
 
         assert!(
@@ -1243,11 +1512,11 @@ mod tests {
             ));
         }
 
-        let scanned = scan_operator_asks(&items, None, &[]);
+        let scanned = scan_operator_asks(&items, None, &[], &mut HashSet::new());
         let scanned_bytes: usize = scanned.iter().map(String::len).sum();
         assert!(scanned_bytes <= MAX_SCAN_RETAINED_BYTES, "{scanned_bytes}");
 
-        let extracted = extract_operator_asks(&items, None, &[]);
+        let extracted = extract_operator_asks(&items, None, &[], &[]).0;
         let total_bytes: usize = extracted.iter().map(|ask| ask.text.len()).sum();
         assert!(total_bytes <= MAX_INTENT_ANCHOR_BYTES, "{total_bytes}");
     }

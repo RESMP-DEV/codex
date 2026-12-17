@@ -24,7 +24,7 @@ use codex_protocol::openai_models::ModelInfo;
 #[derive(Debug)]
 pub(super) enum StoredAsks {
     /// Read, or absent. A corrupt file is rebuilt from history.
-    Loaded(Vec<IntentAsk>),
+    Loaded(Vec<IntentAsk>, Vec<String>),
     /// Could not be read for a reason other than corruption. The anchor is
     /// built from history alone and the file is left alone: saving over it
     /// would turn a transient read failure into the loss of the stored root
@@ -33,26 +33,27 @@ pub(super) enum StoredAsks {
 }
 
 impl StoredAsks {
-    pub(super) fn into_parts(self) -> (Vec<IntentAsk>, bool) {
+    pub(super) fn into_parts(self) -> (Vec<IntentAsk>, Vec<String>, bool) {
         match self {
-            Self::Loaded(asks) => (asks, true),
-            Self::Unreadable => (Vec::new(), false),
+            Self::Loaded(asks, retired) => (asks, retired, true),
+            Self::Unreadable => (Vec::new(), Vec::new(), false),
         }
     }
 }
 
 pub(super) fn stored_asks(codex_home: &Path, thread_id: ThreadId) -> StoredAsks {
     match crate::intent_store::load_intent(codex_home, thread_id) {
-        Ok(document) => {
-            StoredAsks::Loaded(document.map(|document| document.asks).unwrap_or_default())
-        }
+        Ok(document) => match document {
+            Some(document) => StoredAsks::Loaded(document.asks, document.retired),
+            None => StoredAsks::Loaded(Vec::new(), Vec::new()),
+        },
         Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
             tracing::warn!(
                 thread_id = %thread_id,
                 error = %err,
                 "the intent document is corrupt; rebuilding it from history"
             );
-            StoredAsks::Loaded(Vec::new())
+            StoredAsks::Loaded(Vec::new(), Vec::new())
         }
         Err(err) => {
             tracing::warn!(
@@ -77,7 +78,8 @@ impl Session {
         model_info: &ModelInfo,
     ) {
         let codex_home = &turn_context.config.codex_home;
-        let (stored, may_save) = stored_asks(codex_home, self.thread_id).into_parts();
+        let (stored, stored_retired, may_save) =
+            stored_asks(codex_home, self.thread_id).into_parts();
         let stored_plan = match crate::plan_store::load_plan(codex_home, self.thread_id) {
             Ok(plan) => plan,
             Err(err) => {
@@ -104,11 +106,17 @@ impl Session {
                 .cloned()
                 .collect()
         };
-        let asks = extract_operator_asks(&operator_messages, stored_plan.as_ref(), &stored);
+        let (asks, retired) = extract_operator_asks(
+            &operator_messages,
+            stored_plan.as_ref(),
+            &stored,
+            &stored_retired,
+        );
 
         if may_save
-            && asks != stored
-            && let Err(err) = crate::intent_store::save_intent(codex_home, self.thread_id, &asks)
+            && (asks != stored || retired != stored_retired)
+            && let Err(err) =
+                crate::intent_store::save_intent(codex_home, self.thread_id, &asks, &retired)
         {
             tracing::warn!(
                 thread_id = %self.thread_id,

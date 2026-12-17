@@ -24,7 +24,7 @@ sqlx-macros = { workspace = true }
 sqlx-sqlite = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }

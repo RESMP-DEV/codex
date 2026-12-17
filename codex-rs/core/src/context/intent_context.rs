@@ -121,19 +121,24 @@ pub(crate) fn is_forwarded_message(text: &str) -> bool {
     if text.trim_start().starts_with(">_") {
         return true;
     }
-    let lowered = text.to_ascii_lowercase();
-    if lowered.contains("■ conversation interrupted")
-        || lowered.contains("• model interrupted to submit steer instructions")
-        || lowered.contains("<turn_aborted>")
-        || lowered.contains("<operator_intent_anchor")
-        || lowered.contains("<standing_constraints")
-        || text
-            .lines()
-            .any(|line| line.trim().eq_ignore_ascii_case("## tldr"))
+    let lowered_raw = text.to_ascii_lowercase();
+    if lowered_raw.contains("<turn_aborted>")
+        || lowered_raw.contains("<operator_intent_anchor")
+        || lowered_raw.contains("<standing_constraints")
     {
         return true;
     }
-    strip_forwarded_content(text).trim().is_empty()
+    let stripped = strip_forwarded_content(text);
+    if stripped.trim().is_empty() {
+        return true;
+    }
+    let lowered = stripped.to_ascii_lowercase();
+    lowered.contains("■ conversation interrupted")
+        || lowered.contains("• model interrupted to submit steer instructions")
+        || lowered.contains("## tldr task:")
+        || stripped
+            .lines()
+            .any(|line| line.trim().eq_ignore_ascii_case("## tldr"))
 }
 
 /// Splits text into clause-sized pieces so a retirement or pivot phrase is
@@ -367,6 +372,9 @@ fn scan_operator_asks(
     // message is one lookup instead of a scan of everything seen so far.
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     for ask in stored {
+        if contains_anchor_marker(&ask.text) || is_forwarded_message(&ask.text) {
+            continue;
+        }
         let ask = bound_ask(&normalize_ask(&ask.text));
         if ask.is_empty() || contains_anchor_marker(&ask) || retired.contains(&ask) {
             continue;
@@ -1619,9 +1627,23 @@ mod tests {
                 Some("u-prose"),
                 "Check that the ## TLDR rule in AGENTS.md is clear.",
             ),
+            user_message(
+                Some("u-fenced"),
+                "Update the formatter:\n```markdown\n## TLDR\nTask: example\n```",
+            ),
+        ];
+        // Legacy stored transcripts saved before this filter must also be dropped on resume.
+        let legacy_stored = vec![
+            IntentAsk {
+                text: "Wouldn't that fail? • Model interrupted to submit steer instructions. No."
+                    .to_string(),
+            },
+            IntentAsk {
+                text: "Summary text. ## TLDR Task: audit. Outcome: done.".to_string(),
+            },
         ];
 
-        let (extracted, retired) = extract_operator_asks(&items, None, &[], &[]);
+        let (extracted, retired) = extract_operator_asks(&items, None, &legacy_stored, &[]);
         let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
 
         assert_eq!(
@@ -1629,6 +1651,7 @@ mod tests {
             vec![
                 "Fix the failing unit test.",
                 "Check that the ## TLDR rule in AGENTS.md is clear.",
+                "Update the formatter:",
             ]
         );
         assert!(retired.is_empty(), "{retired:?}");

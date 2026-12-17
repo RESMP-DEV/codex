@@ -1521,6 +1521,7 @@ pub const FEATURES: &[FeatureSpec] = &[
     },
     FeatureSpec {
         id: Feature::RetainedOperatorContext,
+        audience: Audience::General,
         key: "retained_operator_context",
         stage: Stage::Experimental {
             name: "Retained operator context",
@@ -1972,6 +1973,7 @@ pub const FEATURES: &[FeatureSpec] = &[
     },
     FeatureSpec {
         id: Feature::UnboundedUnavailableRetries,
+        audience: Audience::General,
         key: "unbounded_unavailable_retries",
         stage: Stage::UnderDevelopment,
         default_enabled: false,

@@ -41,6 +41,10 @@ code-mode-host *args:
 assemble-codex-package *args:
     {{ python }} {{ justfile_directory() }}/scripts/build_codex_package.py {args}
 
+# Sync upstream openai/codex main into a fresh worktree and branch.
+sync-upstream *args:
+    {{ justfile_directory() }}/scripts/sync_upstream_codex.sh {args}
+
 # Build the CLI and run the app-server test client
 app-server-test-client *args:
     cargo build -p codex-cli

@@ -260,6 +260,11 @@ impl TurnDetails {
         let mut searches = std::collections::HashSet::new();
         for (index, cell) in cells.iter().enumerate().rev() {
             if crate::thread_transcript::is_hidden_activity_detail(cell) {
+                // Transcript-only reasoning is still a work boundary between
+                // progress and the answer, even though it stays hidden.
+                if cell.as_any().is::<ReasoningSummaryCell>() {
+                    boundary = true;
+                }
                 continue;
             }
             // Keep older calls outside the group whose disclosure is pinned on screen.

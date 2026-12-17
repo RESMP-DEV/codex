@@ -2165,6 +2165,32 @@ fn unphased_progress_before_a_tool_boundary_still_folds() {
 }
 
 #[test]
+fn transcript_only_reasoning_is_a_boundary_for_unphased_progress() {
+    use crate::history_cell::ReasoningSummaryCell;
+    use std::path::Path;
+
+    let cells = vec![
+        prompt("Check the fixture"),
+        assistant_message("Intermediate progress", /*phase*/ None),
+        Arc::new(ReasoningSummaryCell::new(
+            "Reasoning".into(),
+            "hidden detail".into(),
+            Path::new("."),
+            /*transcript_only*/ true,
+        )),
+        assistant_message("Final answer", /*phase*/ None),
+        Arc::new(crate::history_cell::FinalMessageSeparator::new(
+            /*elapsed_seconds*/ None, /*runtime_metrics*/ None,
+        )),
+    ];
+    let mut view = TranscriptView::default();
+    view.sync_turn_details(&cells, /*enabled*/ true, /*active*/ None);
+    let screen = turn_screen(&mut view, &cells);
+    assert!(!screen.contains("Intermediate progress"), "{screen}");
+    assert!(screen.contains("Final answer"), "{screen}");
+}
+
+#[test]
 fn live_search_group_keeps_its_summary_in_the_parked_pane() {
     use codex_app_server_protocol::CommandExecutionSource;
     use codex_shell_command::parse_command::parse_command;

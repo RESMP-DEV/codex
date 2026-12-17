@@ -37,7 +37,7 @@ use crate::context::MultiAgentRoleInstructions;
 use crate::context::NetworkRuleSaved;
 use crate::context::RecommendedPluginsInstructions;
 use crate::context::StandingConstraints;
-use crate::context::extract_from_history;
+use crate::context::extract_from_history_with_retired;
 use crate::context::world_state::Placement;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSnapshot;
@@ -5633,7 +5633,7 @@ impl Session {
                 )
             };
             retained.then(|| {
-                let (stored, may_save) =
+                let (stored, stored_retired, stored_retired_constraints, may_save) =
                     intent_context::stored_asks(codex_home.as_path(), self.thread_id).into_parts();
                 // Same plan the per-turn path reads, so an ask whose step
                 // completed does not come back in the block written below.
@@ -5649,13 +5649,28 @@ impl Session {
                             None
                         }
                     };
-                (codex_home, stored, may_save, stored_plan)
+                (
+                    codex_home,
+                    stored,
+                    stored_retired,
+                    stored_retired_constraints,
+                    may_save,
+                    stored_plan,
+                )
             })
         } else {
             None
         };
-        // The merged asks, saved once the state lock is released.
-        let mut intent_to_save: Option<Vec<crate::intent_store::IntentAsk>> = None;
+        // The merged asks and retired sets, saved once the state lock is released.
+        let mut intent_to_save: Option<(
+            Vec<crate::intent_store::IntentAsk>,
+            Vec<String>,
+            Vec<String>,
+        )> = None;
+        let mut retired_constraints_for_save: Vec<String> = intent_inputs
+            .as_ref()
+            .map(|(_, _, _, retired_constraints, _, _)| retired_constraints.clone())
+            .unwrap_or_default();
         let (compacted_item, world_state_baseline, started_item) = {
             let mut state = self.state.lock().await;
             let complete_replacement =
@@ -5760,11 +5775,20 @@ impl Session {
             // The intent file keeps asks a summary compaction is about to drop.
             // The asks are merged from the pre-compaction history here, under
             // the lock, and saved after it is released.
-            if let Some((_, stored, may_save, stored_plan)) = &intent_inputs {
-                let asks = crate::context::extract_operator_asks(
+            if let Some((
+                _,
+                stored,
+                stored_retired,
+                stored_retired_constraints,
+                may_save,
+                stored_plan,
+            )) = &intent_inputs
+            {
+                let (asks, retired) = crate::context::extract_operator_asks(
                     state.history.annotated_items(),
                     stored_plan.as_ref(),
                     stored,
+                    stored_retired,
                 );
                 // A block an earlier pass retained was rendered before the
                 // asks recorded during this turn: the refreshed anchor takes
@@ -5773,8 +5797,9 @@ impl Session {
                 // An ask recorded during the compacting turn is in this merge
                 // and not in the file; the compaction is about to drop the
                 // message that held it, so nothing else could recover it.
-                if *may_save && asks != *stored {
-                    intent_to_save = Some(asks.clone());
+                if *may_save && (asks != *stored || retired != *stored_retired) {
+                    intent_to_save =
+                        Some((asks.clone(), retired, stored_retired_constraints.clone()));
                 }
                 let anchor =
                     crate::context::OperatorIntentAnchor::new(self.thread_id.to_string(), asks);
@@ -5826,9 +5851,7 @@ impl Session {
                 // under the session lock. The block the last probe recorded is
                 // carried over as it was, so the rest of this turn still sees
                 // what is open; the next turn's probe replaces it.
-                if !items
-                    .iter()
-                    .any(|item| crate::context::is_open_work_item(item))
+                if !items.iter().any(crate::context::is_open_work_item)
                     && let Some(previous) = state
                         .history
                         .annotated_items()
@@ -5859,9 +5882,14 @@ impl Session {
                 && retained_context_applies(&state.session_configuration.session_source)
                 && !items
                     .iter()
-                    .any(|item| crate::context::is_carried_standing_constraints_block(item))
+                    .any(crate::context::is_carried_standing_constraints_block)
             {
-                let extracted_constraints = extract_from_history(state.history.annotated_items());
+                let (extracted_constraints, retired_constraints) =
+                    extract_from_history_with_retired(
+                        state.history.annotated_items(),
+                        &retired_constraints_for_save,
+                    );
+                retired_constraints_for_save = retired_constraints;
                 if !extracted_constraints.is_empty() {
                     let bullets = extracted_constraints
                         .iter()
@@ -5879,6 +5907,17 @@ impl Session {
                         .retain_across_windows = Some(true);
                     items.push(envelope);
                 }
+            }
+            if let Some((_, stored, stored_retired, stored_retired_constraints, may_save, _)) =
+                &intent_inputs
+                && *may_save
+                && retired_constraints_for_save != *stored_retired_constraints
+            {
+                let (asks, retired) = match intent_to_save.take() {
+                    Some((asks, retired, _)) => (asks, retired),
+                    None => (stored.clone(), stored_retired.clone()),
+                };
+                intent_to_save = Some((asks, retired, retired_constraints_for_save.clone()));
             }
             state.history.checkpoint_sampling(&mut items);
             let replacement_history = items.clone();
@@ -5919,10 +5958,15 @@ impl Session {
 
         // Before the compaction is persisted: once it is, the message that held
         // a mid-turn ask is gone from every durable record but this file.
-        if let Some((codex_home, _, _, _)) = &intent_inputs
-            && let Some(asks) = &intent_to_save
-            && let Err(err) =
-                crate::intent_store::save_intent(codex_home.as_path(), self.thread_id, asks)
+        if let Some((codex_home, _, _, _, _, _)) = &intent_inputs
+            && let Some((asks, retired, retired_constraints)) = &intent_to_save
+            && let Err(err) = crate::intent_store::save_intent(
+                codex_home.as_path(),
+                self.thread_id,
+                asks,
+                retired,
+                retired_constraints,
+            )
         {
             tracing::warn!(
                 thread_id = %self.thread_id,

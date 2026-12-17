@@ -32,7 +32,7 @@ fn intent_blocks(items: &[ResponseItemEnvelope]) -> Vec<String> {
             else {
                 return None;
             };
-            if role != "developer" {
+            if role != "user" {
                 return None;
             }
             let kinds = metadata.content_item_kinds.as_ref()?;
@@ -175,7 +175,7 @@ async fn anchor_is_built_from_user_messages_and_excludes_injected_and_assistant_
     let blocks = intent_blocks(history.annotated_items());
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     assert!(
-        blocks[0].contains("1. [root] Fix the failing test."),
+        blocks[0].contains("1. [latest] Fix the failing test."),
         "{blocks:?}"
     );
     assert!(!blocks[0].contains("assistant ask"), "{blocks:?}");
@@ -225,13 +225,10 @@ async fn a_later_turn_replaces_the_earlier_intent_block() {
     let blocks = intent_blocks(history.annotated_items());
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     assert!(
-        blocks[0].contains("1. [root] Fix the first bug."),
+        blocks[0].contains("1. [latest] Verify the second fix."),
         "{blocks:?}"
     );
-    assert!(
-        blocks[0].contains("2. Verify the second fix."),
-        "{blocks:?}"
-    );
+    assert!(blocks[0].contains("2. Fix the first bug."), "{blocks:?}");
 }
 
 fn user_item(id: &str, text: &str) -> ResponseItemEnvelope {
@@ -340,7 +337,7 @@ async fn the_turn_after_summary_compaction_keeps_the_root_ask_from_the_intent_fi
     let blocks = intent_blocks(history.annotated_items());
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     assert!(
-        blocks[0].contains("1. [root] Ensure compaction keeps asks."),
+        blocks[0].contains("1. [latest] Continue with the third operator ask."),
         "{blocks:?}"
     );
     assert!(
@@ -351,7 +348,7 @@ async fn the_turn_after_summary_compaction_keeps_the_root_ask_from_the_intent_fi
         blocks[0].contains("Continue with the third operator ask."),
         "{blocks:?}"
     );
-    assert_eq!(blocks[0].matches("[root]").count(), 1, "{blocks:?}");
+    assert_eq!(blocks[0].matches("[latest]").count(), 1, "{blocks:?}");
     assert_eq!(
         intent_block_kinds(history.annotated_items()),
         vec![ContentItemKind(OperatorIntentAnchor::KIND.to_string())]

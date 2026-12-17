@@ -166,6 +166,7 @@ impl ChatWidget {
     }
 
     /// Effective IDE-context state of this widget.
+    #[cfg(test)]
     pub(crate) fn ide_context_enabled(&self) -> bool {
         self.ide_context.is_enabled()
     }

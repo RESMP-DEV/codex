@@ -247,6 +247,17 @@ fn decline_count(unfinished: Option<usize>, reason: &str) -> Option<String> {
     }
 }
 
+/// The cwd recorded with a continuation decision: the selected turn
+/// environment when one is ready, else the session cwd.
+fn decision_cwd(turn_context: &TurnContext) -> String {
+    turn_context
+        .initial_environments
+        .local_environment_cwd()
+        .unwrap_or_else(|| turn_context.config.cwd.clone())
+        .display()
+        .to_string()
+}
+
 /// Record a provider-error wait that completed, so the line describes what
 /// happened rather than what was intended.
 pub(super) async fn record_error_retry(
@@ -264,7 +275,7 @@ pub(super) async fn record_error_retry(
             u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
             turn_context.sub_id
         ),
-        turn_context.cwd.display().to_string(),
+        decision_cwd(turn_context),
     )
     .await;
 }
@@ -284,7 +295,7 @@ pub(super) async fn record_decline_with(
         unfinished,
         error,
         &turn_context.sub_id,
-        turn_context.cwd.display().to_string(),
+        decision_cwd(turn_context),
     )
     .await;
 }
@@ -526,7 +537,7 @@ pub(super) async fn continuation_item(
         state.reminders(),
         unfinished.unwrap_or(0),
         &turn_context.sub_id,
-        turn_context.cwd.display().to_string(),
+        decision_cwd(turn_context),
     )
     .await;
     let fragment = crate::context::InternalModelContextFragment::new(

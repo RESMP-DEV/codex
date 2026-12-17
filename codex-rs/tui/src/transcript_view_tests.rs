@@ -2123,6 +2123,48 @@ fn legacy_progress_stays_visible_until_a_final_answer() {
 }
 
 #[test]
+fn consecutive_unphased_answers_stay_visible() {
+    let cells = vec![
+        prompt("Report the result"),
+        assistant_message("Long report paragraph one.", /*phase*/ None),
+        assistant_message("Long report paragraph two.", /*phase*/ None),
+        Arc::new(crate::history_cell::FinalMessageSeparator::new(
+            /*elapsed_seconds*/ None, /*runtime_metrics*/ None,
+        )),
+    ];
+    let mut view = TranscriptView::default();
+    view.sync_turn_details(&cells, /*enabled*/ true, /*active*/ None);
+    let screen = turn_screen(&mut view, &cells);
+    assert!(screen.contains("Long report paragraph one."), "{screen}");
+    assert!(screen.contains("Long report paragraph two."), "{screen}");
+    assert!(!screen.contains("previous messages"), "{screen}");
+}
+
+#[test]
+fn unphased_progress_before_a_tool_boundary_still_folds() {
+    let cells = vec![
+        prompt("Check the fixture"),
+        assistant_message("Intermediate progress", /*phase*/ None),
+        Arc::new(crate::history_cell::new_web_search_call(
+            "search".into(),
+            "fixture".into(),
+            codex_app_server_protocol::WebSearchAction::Other,
+        )),
+        assistant_message("Final part one.", /*phase*/ None),
+        assistant_message("Final part two.", /*phase*/ None),
+        Arc::new(crate::history_cell::FinalMessageSeparator::new(
+            /*elapsed_seconds*/ None, /*runtime_metrics*/ None,
+        )),
+    ];
+    let mut view = TranscriptView::default();
+    view.sync_turn_details(&cells, /*enabled*/ true, /*active*/ None);
+    let screen = turn_screen(&mut view, &cells);
+    assert!(!screen.contains("Intermediate progress"), "{screen}");
+    assert!(screen.contains("Final part one."), "{screen}");
+    assert!(screen.contains("Final part two."), "{screen}");
+}
+
+#[test]
 fn live_search_group_keeps_its_summary_in_the_parked_pane() {
     use codex_app_server_protocol::CommandExecutionSource;
     use codex_shell_command::parse_command::parse_command;

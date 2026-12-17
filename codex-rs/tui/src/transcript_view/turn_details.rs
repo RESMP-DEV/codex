@@ -251,10 +251,20 @@ impl TurnDetails {
         let mut completion = None;
         let mut separator = None;
         let mut fold = false;
+        // A turn can emit several unphased assistant messages in a row. They
+        // are one continuous answer until an actual work boundary (tool call,
+        // reasoning, or commentary) appears, so keep them visible instead of
+        // folding every earlier message behind the prompt disclosure.
+        let mut boundary = false;
         let mut hidden_count = 0;
         let mut searches = std::collections::HashSet::new();
         for (index, cell) in cells.iter().enumerate().rev() {
             if crate::thread_transcript::is_hidden_activity_detail(cell) {
+                // Transcript-only reasoning is still a work boundary between
+                // progress and the answer, even though it stays hidden.
+                if cell.as_any().is::<ReasoningSummaryCell>() {
+                    boundary = true;
+                }
                 continue;
             }
             // Keep older calls outside the group whose disclosure is pinned on screen.
@@ -276,6 +286,11 @@ impl TurnDetails {
             let markdown = any.downcast_ref::<AgentMarkdownCell>();
             let phase = markdown.and_then(|message| message.phase.as_ref());
             let calls = cell.tool_call_labels();
+            let is_unphased_agent =
+                (markdown.is_some() && phase.is_none()) || any.is::<AgentMessageCell>();
+            let is_boundary = !calls.is_empty()
+                || any.is::<ReasoningSummaryCell>()
+                || phase == Some(&MessagePhase::Commentary);
             if let Some(done) = any.downcast_ref::<FinalMessageSeparator>() {
                 // /review can complete another turn under the same prompt.
                 // A live timestamp can arrive immediately after an untimed replay marker.
@@ -285,6 +300,7 @@ impl TurnDetails {
                     separator = Some((index, done));
                 }
                 fold = false;
+                boundary = false;
             } else if phase == Some(&MessagePhase::FinalAnswer)
                 || (!fold
                     && separator.is_some()
@@ -296,10 +312,7 @@ impl TurnDetails {
             } else if fold
                 && phase != Some(&MessagePhase::PartialAnswer)
                 && has_prompt
-                && (!calls.is_empty()
-                    || markdown.is_some()
-                    || any.is::<AgentMessageCell>()
-                    || any.is::<ReasoningSummaryCell>())
+                && (is_boundary || (is_unphased_agent && boundary))
             {
                 rows[index].parent = Some(start);
                 hidden_count += calls.len().max(1);
@@ -307,6 +320,9 @@ impl TurnDetails {
                     rows[at].row = Some(TurnRow::Hidden);
                     completion.get_or_insert(done);
                 }
+            }
+            if is_boundary {
+                boundary = true;
             }
             if let Some(tool) = any.downcast_ref::<DynamicToolCallCell>()
                 && tool.is_active()

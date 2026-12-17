@@ -22,8 +22,7 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::models::input_text;
 
 /// The reminder that closes every injected intent anchor block.
-pub(crate) const INTENT_REMINDER: &str =
-    "The latest operator ask leads; earlier asks are context, not active work.";
+pub(crate) const INTENT_REMINDER: &str = "The latest operator ask leads. Earlier asks remain active until the operator explicitly completes, defers, cancels, or replaces them; a clarification or question is a bump, not a pivot.";
 
 /// Maximum byte size of one normalized operator ask as it is stored, compared,
 /// and rendered.
@@ -124,9 +123,13 @@ pub(crate) fn is_forwarded_message(text: &str) -> bool {
     }
     let lowered = text.to_ascii_lowercase();
     if lowered.contains("■ conversation interrupted")
+        || lowered.contains("• model interrupted to submit steer instructions")
         || lowered.contains("<turn_aborted>")
         || lowered.contains("<operator_intent_anchor")
         || lowered.contains("<standing_constraints")
+        || text
+            .lines()
+            .any(|line| line.trim().eq_ignore_ascii_case("## tldr"))
     {
         return true;
     }
@@ -1590,7 +1593,45 @@ mod tests {
         assert!(text.contains("1. [latest] Verify the rollout"), "{text}");
         assert!(text.contains("2. Fix the failing unit test"), "{text}");
         assert!(text.contains(INTENT_REMINDER), "{text}");
+        assert!(
+            text.contains("clarification or question is a bump, not a pivot"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("not active work"),
+            "the reminder must not retire earlier asks: {text}"
+        );
         assert!(anchor.has_open_asks());
+    }
+
+    #[test]
+    fn a_pasted_tui_steer_or_tldr_transcript_is_not_an_operator_ask() {
+        let steer_paste = "Wouldn't that largely fail?\n\
+             You're right, let me check.\n\
+             • Model interrupted to submit steer instructions.\n\
+             It sounds like it didn't know what you were asking.";
+        let tldr_paste = "Here is the summary.\n\n## TLDR\nTask: audit the thing.\nOutcome: done.\nVerification: run and passed.\nRemainder: nothing outstanding.";
+        let items = vec![
+            user_message(Some("u-1"), "Fix the failing unit test."),
+            user_message(Some("u-steer"), steer_paste),
+            user_message(Some("u-tldr"), tldr_paste),
+            user_message(
+                Some("u-prose"),
+                "Check that the ## TLDR rule in AGENTS.md is clear.",
+            ),
+        ];
+
+        let (extracted, retired) = extract_operator_asks(&items, None, &[], &[]);
+        let texts: Vec<&str> = extracted.iter().map(|ask| ask.text.as_str()).collect();
+
+        assert_eq!(
+            texts,
+            vec![
+                "Fix the failing unit test.",
+                "Check that the ## TLDR rule in AGENTS.md is clear.",
+            ]
+        );
+        assert!(retired.is_empty(), "{retired:?}");
     }
 
     #[test]

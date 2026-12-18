@@ -920,22 +920,24 @@ fn compact_output_pointer(
     )
 }
 
-fn pointer_field<'a>(pointer: &'a str, key: &str) -> Option<&'a str> {
-    let marker = format!("{key}=");
-    let start = pointer.find(&marker)? + marker.len();
-    if start >= pointer.len() {
-        return None;
-    }
-    let rest = &pointer[start..];
-    let end = rest.find([';', ']']).unwrap_or(rest.len());
-    let value = &rest[..end];
-    (!value.is_empty()).then_some(value)
-}
-
+/// The epoch of a local compaction pointer.
+///
+/// The pointer is `[compacted locally: tool=..; head=..; tail=..; epoch=N;
+/// error=..]`, and the preview fields carry arbitrary text that can contain
+/// `epoch=` itself. The metadata fields are written after the previews, so
+/// the epoch is read from the end of the pointer: the trailing error field is
+/// skipped first, and the last `epoch=` before it is the field.
 fn pointer_epoch(pointer: &str) -> u64 {
-    pointer_field(pointer, "epoch")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0)
+    let body = pointer.strip_suffix(']').unwrap_or(pointer);
+    let body = match body.rfind("; error=") {
+        Some(index) => &body[..index],
+        None => body,
+    };
+    let Some((_, value)) = body.rsplit_once("epoch=") else {
+        return 0;
+    };
+    let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().unwrap_or(0)
 }
 
 fn next_compaction_epoch(items: &[ResponseItemEnvelope]) -> u64 {
@@ -2611,6 +2613,16 @@ spool_outputs = false
         assert!(pointer.contains("epoch=3;"), "{pointer}");
         assert!(!pointer.contains("Chunk ID"), "{pointer}");
         assert!(!pointer.contains("Wall time"), "{pointer}");
+    }
+
+    #[test]
+    fn pointer_epoch_ignores_a_preview_that_mentions_the_epoch() {
+        // The preview fields carry arbitrary text, so a preview that mentions
+        // "epoch=" must not be read as the metadata field.
+        let pointer = format!(
+            "{LOCAL_COMPACT_POINTER_PREFIX} tool=exec_command lines=1 bytes=10 spool=none; head=epoch=99; tail=none; epoch=7; error=none]"
+        );
+        assert_eq!(pointer_epoch(&pointer), 7);
     }
 
     #[test]

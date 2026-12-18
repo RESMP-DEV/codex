@@ -91,6 +91,7 @@ pub(crate) struct TurnLoopGuard {
     last_steer_step: Option<usize>,
     steered_for_identical: bool,
     steered_for_polls: bool,
+    steering_delivered: bool,
 }
 
 impl TurnLoopGuard {
@@ -177,6 +178,10 @@ impl TurnLoopGuard {
             });
             if !cooling_down {
                 self.last_steer_step = Some(self.steps_observed);
+                // The guidance reached the model, so a later stop can rely on
+                // it having been given a chance to act on the guidance. A
+                // candidate the cooldown suppressed is not delivered.
+                self.steering_delivered = true;
                 return Some(LoopGuardAction::Steer(msg));
             }
         }
@@ -226,9 +231,19 @@ impl TurnLoopGuard {
             self.last_completed = None;
             self.steered_for_identical = false;
             self.steered_for_polls = false;
+            self.steering_delivered = false;
         } else if normalized.is_poll {
             self.poll_streak = self.poll_streak.saturating_add(1);
             if self.poll_streak >= STOP_POLL_STEPS {
+                if !self.steering_delivered {
+                    // The polling guidance has to reach the model before the
+                    // turn ends, the same rule as the identical-result stop.
+                    self.steered_for_polls = true;
+                    return Some(LoopGuardAction::Steer(format!(
+                        "Polling spiral detected: {} consecutive sleep/status/write_stdin poll steps without progress. Stop the polling loop, wait for the pending result with a blocking or event-driven wait, and advance to the next unfinished step.",
+                        self.poll_streak
+                    )));
+                }
                 return Some(LoopGuardAction::Stop(format!(
                     "Stopped an intra-turn polling spiral: {} consecutive sleep/status/write_stdin poll steps without progress.",
                     self.poll_streak
@@ -283,6 +298,17 @@ impl TurnLoopGuard {
             self.last_completed = Some(completed);
         }
         if self.identical_repeats >= STOP_IDENTICAL_TOOL_RESULTS {
+            if !self.steering_delivered {
+                // The redundancy guidance was detected but never delivered, so
+                // stopping here would end the turn before the model can act
+                // on it. Deliver the guidance first; the repetition after the
+                // guidance stops the turn.
+                self.steered_for_identical = true;
+                return Some(LoopGuardAction::Steer(format!(
+                    "Redundant verification detected: {} returned the same normalized result {} times in a row. Do not re-run identical read-only commands when nothing changed; use the recorded findings, batch independent checks in parallel, and advance to the next unfinished step or synthesize the final answer.",
+                    call.name, self.identical_repeats
+                )));
+            }
             return Some(LoopGuardAction::Stop(format!(
                 "Stopped an intra-turn verification loop: {} returned the same normalized result {} times in a row.",
                 call.name, self.identical_repeats
@@ -326,6 +352,16 @@ fn classify_call(name: &str, args: &str) -> NormalizedCall {
         let is_mutating = is_mutating_shell_cmd(&cmd);
         let is_poll = !is_mutating && is_polling_shell_cmd(&cmd);
         let normalized_args = normalize_shell_cmd(&cmd);
+        // The execution context belongs to the call identity: the same
+        // command in two different directories is two different calls, and
+        // collapsing them would stop a turn that is inspecting independent
+        // trees.
+        let normalized_args = match extract_exec_workdir(args) {
+            Some(workdir) if !workdir.trim().is_empty() => {
+                format!("{normalized_args} @ {}", workdir.trim())
+            }
+            _ => normalized_args,
+        };
         return NormalizedCall {
             name: name.to_string(),
             normalized_args,
@@ -350,6 +386,17 @@ fn is_empty_write_stdin_args(args: &str) -> bool {
         Some(serde_json::Value::String(chars)) => chars.trim().is_empty(),
         Some(_) => false,
     }
+}
+
+fn extract_exec_workdir(raw_args: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(raw_args)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .get("workdir")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        })
 }
 
 fn extract_exec_cmd(raw_args: &str) -> String {
@@ -661,5 +708,42 @@ mod tests {
             let o = output(&format!("c{index}"), &format!("output {index}"));
             assert_eq!(guard.observe([&c, &o]), None);
         }
+    }
+
+    #[test]
+    fn exec_command_identity_includes_the_working_directory() {
+        // The same command in two different directories is two different
+        // calls, and collapsing them would stop a turn that is inspecting
+        // independent trees.
+        let first = classify_call(
+            "exec_command",
+            r#"{"cmd":"git status --short","workdir":"/repo/one"}"#,
+        );
+        let second = classify_call(
+            "exec_command",
+            r#"{"cmd":"git status --short","workdir":"/repo/two"}"#,
+        );
+        assert_ne!(first.normalized_args, second.normalized_args);
+    }
+
+    #[test]
+    fn the_guard_delivers_guidance_before_it_stops_the_turn() {
+        // A turn must not end before the redundancy guidance reaches the
+        // model, so the first stop threshold delivers the guidance.
+        let mut guard = TurnLoopGuard::default();
+        let mut items = Vec::new();
+        for index in 0..STOP_IDENTICAL_TOOL_RESULTS {
+            items.push(call(
+                &format!("c{index}"),
+                "exec_command",
+                r#"{"cmd":"git status --short"}"#,
+            ));
+            items.push(output(&format!("c{index}"), "the same result"));
+        }
+        let action = guard.observe(items.iter());
+        assert!(
+            matches!(action, Some(LoopGuardAction::Steer(_))),
+            "expected steering before the stop, got {action:?}"
+        );
     }
 }

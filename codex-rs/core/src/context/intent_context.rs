@@ -379,6 +379,14 @@ fn scan_operator_asks(
         if ask.is_empty() || contains_anchor_marker(&ask) || retired.contains(&ask) {
             continue;
         }
+        // A stored ask can be completed after the message that carried it was
+        // compacted away. The plan is the only remaining evidence of that, so
+        // prune it here rather than letting the first stored slot pin it. The
+        // first prompt seen in history is kept by the final pass below; a
+        // completed stored root is not the same thing.
+        if is_covered_by_completed_step(&ask, plan) {
+            continue;
+        }
         if !seen.insert(ask_hash_key(&ask)) {
             continue;
         }
@@ -1504,6 +1512,29 @@ mod tests {
             .map(|ask| ask.text)
             .collect();
         assert_eq!(texts, vec!["Ship the release to production."]);
+    }
+
+    #[test]
+    fn a_completed_stored_root_ask_is_pruned() {
+        let stored = vec![
+            IntentAsk {
+                text: "Ship the release to production.".to_string(),
+            },
+            IntentAsk {
+                text: "Write the rollout notes.".to_string(),
+            },
+        ];
+        let plan_document = plan(vec![
+            ("Ship the release to production", StepStatus::Completed),
+            ("Write the rollout notes", StepStatus::Pending),
+        ]);
+
+        let texts: Vec<String> = extract_operator_asks(&[], Some(&plan_document), &stored, &[])
+            .0
+            .into_iter()
+            .map(|ask| ask.text)
+            .collect();
+        assert_eq!(texts, vec!["Write the rollout notes."]);
     }
 
     #[test]

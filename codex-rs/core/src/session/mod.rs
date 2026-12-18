@@ -286,6 +286,7 @@ mod cloud_plugins;
 mod input_origin;
 mod input_queue;
 mod intent_context;
+mod loop_guard;
 mod mcp;
 mod mcp_prewarm;
 mod mcp_refresh;

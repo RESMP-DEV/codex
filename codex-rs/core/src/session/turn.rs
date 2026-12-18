@@ -55,6 +55,8 @@ use crate::session::SubmittedAdditionalContext;
 use crate::session::TurnInput;
 use crate::session::daemon_recovery::RecordedTurnInput;
 use crate::session::input_queue::PendingInputInFlight;
+use crate::session::loop_guard::LoopGuardAction;
+use crate::session::loop_guard::TurnLoopGuard;
 use crate::session::sampling_interrupt::SamplingInterrupt;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -639,6 +641,8 @@ pub(crate) async fn run_turn(
         &turn_context.sub_id,
         &turn_context.session_source,
     );
+    let mut loop_guard = TurnLoopGuard::default();
+    let mut loop_guard_cursor = sess.clone_history().await.annotated_items().len();
     let mut completion_hooks = TurnCompletionHooks::default();
     // A turn that starts from a Stop hook block continues that chain, so its
     // Stop hook observes the block as active.
@@ -741,6 +745,52 @@ pub(crate) async fn run_turn(
             }
             super::plan_continuation::record_error_retry(&turn_context, wait, attempts, unfinished)
                 .await;
+        }
+
+        // Observe only the items this turn appended. A compaction can shrink
+        // history, which resets the guard and advances the cursor to the end
+        // of the replacement history so pre-compaction items are never rescanned.
+        let history = sess.clone_history().await;
+        let annotated_items = history.annotated_items();
+        if annotated_items.len() < loop_guard_cursor {
+            loop_guard = TurnLoopGuard::default();
+            loop_guard_cursor = annotated_items.len();
+        }
+        if annotated_items.len() > loop_guard_cursor {
+            let new_items = &annotated_items[loop_guard_cursor..];
+            let action = loop_guard.observe(new_items.iter().map(|envelope| &envelope.item));
+            loop_guard_cursor = annotated_items.len();
+            match action {
+                Some(LoopGuardAction::Steer(guidance)) => {
+                    tracing::warn!(
+                        thread_id = %sess.thread_id,
+                        turn_id = %turn_context.sub_id,
+                        guidance = %guidance,
+                        "turn loop guard injected steering guidance"
+                    );
+                    let item = LoopGuardAction::steering_item(&guidance);
+                    sess.record_conversation_items(
+                        &turn_context,
+                        &turn_context.capture_current_model_info(),
+                        &[item],
+                    )
+                    .await;
+                    loop_guard_cursor = sess.clone_history().await.annotated_items().len();
+                }
+                Some(LoopGuardAction::Stop(message)) => {
+                    tracing::warn!(
+                        thread_id = %sess.thread_id,
+                        turn_id = %turn_context.sub_id,
+                        reason = %message,
+                        "turn loop guard stopped the turn"
+                    );
+                    sess.send_event(&turn_context, EventMsg::Warning(WarningEvent { message }))
+                        .await;
+                    last_agent_message.clone_from(&completion_hooks.last_assistant_message);
+                    break;
+                }
+                None => {}
+            }
         }
 
         // A continuation can sample without any input to carry instructions.

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -53,7 +54,7 @@ use codex_protocol::models::ReasoningItemReasoningSummary;
 use codex_protocol::models::ResponseItem;
 use codex_utils_output_truncation::approx_tokens_from_byte_count;
 
-const MAX_POINTER_LINE_CHARS: usize = 100;
+const MAX_PREVIEW_LINE_CHARS: usize = 120;
 const GIT_DIFF_PROTECT_MAX_BYTES: usize = 4_096;
 const ESTIMATED_POINTER_BYTES: usize = 160;
 const LOCAL_COMPACT_POINTER_PREFIX: &str = "[compacted locally:";
@@ -103,6 +104,7 @@ pub(crate) struct LocalEpochResult {
     pub(crate) post_tokens: usize,
     pub(crate) evicted_tokens: usize,
     pub(crate) evicted_outputs: usize,
+    pub(crate) folded_outputs: usize,
     pub(crate) evicted_reasoning: usize,
     pub(crate) evicted_nudges: usize,
     pub(crate) spooled_outputs: usize,
@@ -857,25 +859,236 @@ fn count_lines_fast(raw_text: &str) -> usize {
     lines
 }
 
-fn compact_output_pointer(tool_name: &str, raw_text: &str, spool_path: Option<&Path>) -> String {
+fn is_output_wrapper_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with("Chunk ID:")
+        || trimmed.starts_with("Wall time:")
+        || trimmed.starts_with("Process exited with code")
+        || trimmed.starts_with("Process running with code")
+        || trimmed.starts_with("Original token count:")
+        || trimmed == "Output:"
+        || trimmed == "Final output:"
+}
+
+fn first_meaningful_line(raw_text: &str) -> Option<&str> {
+    raw_text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .find(|line| !is_output_wrapper_line(line))
+}
+
+fn last_meaningful_line(raw_text: &str) -> Option<&str> {
+    // The tail preview only needs the last few lines. Scanning backwards with
+    // a small bound keeps a 20 KB output from being walked twice in the debug
+    // build, where the 350K-token throughput test is intentionally tight.
+    raw_text
+        .rsplit('\n')
+        .take(32)
+        .map(|line| line.trim_end_matches('\r'))
+        .find(|line| !is_output_wrapper_line(line))
+}
+
+fn compact_output_pointer(
+    tool_name: &str,
+    raw_text: &str,
+    spool_path: Option<&Path>,
+    epoch: u64,
+) -> String {
     let lines = count_lines_fast(raw_text);
-    let head = raw_text.lines().find(|line| !line.trim().is_empty());
+    let head = first_meaningful_line(raw_text);
+    let tail = last_meaningful_line(raw_text);
     let first_error = find_first_error_line(raw_text);
     let head_str = head
-        .map(|l| truncate_single_line(l, MAX_POINTER_LINE_CHARS))
+        .map(|line| truncate_single_line(line, MAX_PREVIEW_LINE_CHARS))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "empty".to_string());
+    let tail_str = tail
+        .map(|line| truncate_single_line(line, MAX_PREVIEW_LINE_CHARS))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "empty".to_string());
     let error_str = first_error
-        .map(|l| truncate_single_line(l, MAX_POINTER_LINE_CHARS))
+        .map(|line| truncate_single_line(line, MAX_PREVIEW_LINE_CHARS))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "none".to_string());
     let spool_str = spool_path
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "none".to_string());
     format!(
-        "{LOCAL_COMPACT_POINTER_PREFIX} tool={tool_name} lines={lines} bytes={} spool={spool_str}; head={head_str}; error={error_str}]",
+        "{LOCAL_COMPACT_POINTER_PREFIX} tool={tool_name} lines={lines} bytes={} spool={spool_str}; head={head_str}; tail={tail_str}; epoch={epoch}; error={error_str}]",
         raw_text.len()
     )
+}
+
+fn pointer_field<'a>(pointer: &'a str, key: &str) -> Option<&'a str> {
+    let marker = format!("{key}=");
+    let start = pointer.find(&marker)? + marker.len();
+    let rest = &pointer[start..];
+    let end = rest.find(';').unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+fn pointer_epoch(pointer: &str) -> u64 {
+    pointer_field(pointer, "epoch")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+fn next_compaction_epoch(items: &[ResponseItemEnvelope]) -> u64 {
+    items
+        .iter()
+        .filter_map(|envelope| match &envelope.item {
+            ResponseItem::FunctionCallOutput { output, .. }
+            | ResponseItem::CustomToolCallOutput { output, .. } => output.text_content(),
+            _ => None,
+        })
+        .filter(|text| text.starts_with(LOCAL_COMPACT_POINTER_PREFIX))
+        .map(pointer_epoch)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
+fn fold_pointer(pointer: &str, folded: usize) -> String {
+    let Some(body) = pointer.strip_suffix(']') else {
+        return pointer.to_string();
+    };
+    // A representative can itself be an earlier fold; replace its old count
+    // instead of appending a second `folded=` field.
+    let body = body
+        .rfind("; folded=")
+        .map_or(body, |at| &body[..at])
+        .trim_end();
+    format!("{body}; folded={folded}]")
+}
+
+#[derive(Default)]
+struct EpochFoldPlan {
+    drop_indices: std::collections::HashSet<usize>,
+    replacements: HashMap<usize, ResponseItemEnvelope>,
+    folded_outputs: usize,
+}
+
+impl EpochFoldPlan {
+    fn build(items: &[ResponseItemEnvelope], keep_from_idx: usize) -> Self {
+        let mut calls: HashMap<&str, usize> = HashMap::new();
+        for (idx, envelope) in items.iter().enumerate() {
+            match &envelope.item {
+                ResponseItem::FunctionCall { call_id, .. }
+                | ResponseItem::CustomToolCall { call_id, .. } => {
+                    calls.insert(call_id.as_str(), idx);
+                }
+                _ => {}
+            }
+        }
+
+        let mut groups: BTreeMap<u64, Vec<(usize, usize, String)>> = BTreeMap::new();
+        for (idx, envelope) in items.iter().enumerate() {
+            if idx >= keep_from_idx {
+                continue;
+            }
+            let (call_id, pointer) = match &envelope.item {
+                ResponseItem::FunctionCallOutput {
+                    call_id: Some(call_id),
+                    output,
+                    ..
+                } => (call_id.as_str(), output.text_content()),
+                ResponseItem::CustomToolCallOutput {
+                    call_id, output, ..
+                } => (call_id.as_str(), output.text_content()),
+                _ => continue,
+            };
+            let Some(pointer) =
+                pointer.filter(|text| text.starts_with(LOCAL_COMPACT_POINTER_PREFIX))
+            else {
+                continue;
+            };
+            let Some(&call_idx) = calls.get(call_id) else {
+                continue;
+            };
+            if call_idx >= keep_from_idx {
+                continue;
+            }
+            groups.entry(pointer_epoch(pointer)).or_default().push((
+                call_idx,
+                idx,
+                pointer.to_string(),
+            ));
+        }
+
+        let mut plan = Self::default();
+        for (_, mut group) in groups {
+            if group.len() < 2 {
+                continue;
+            }
+            group.sort_by_key(|(call_idx, output_idx, _)| (*call_idx, *output_idx));
+            let representative_at = group.len() - 1;
+            for (position, (call_idx, output_idx, _)) in group.iter().enumerate() {
+                if position != representative_at {
+                    plan.drop_indices.insert(*call_idx);
+                    plan.drop_indices.insert(*output_idx);
+                }
+            }
+            let (call_idx, output_idx, pointer) = group[representative_at].clone();
+            if let Some(envelope) = items.get(output_idx) {
+                let folded = fold_pointer(&pointer, group.len());
+                plan.replacements
+                    .insert(output_idx, replace_output_text(envelope, folded));
+            }
+            // The representative call stays paired with the folded output.
+            plan.drop_indices.remove(&call_idx);
+            plan.folded_outputs += group.len() - 1;
+        }
+        plan
+    }
+}
+
+fn replace_output_text(envelope: &ResponseItemEnvelope, text: String) -> ResponseItemEnvelope {
+    match &envelope.item {
+        ResponseItem::FunctionCallOutput {
+            id,
+            call_id,
+            name,
+            namespace,
+            output,
+            internal_chat_message_metadata_passthrough,
+        } => ResponseItemEnvelope {
+            item: ResponseItem::FunctionCallOutput {
+                id: id.clone(),
+                call_id: call_id.clone(),
+                name: name.clone(),
+                namespace: namespace.clone(),
+                output: FunctionCallOutputPayload {
+                    body: FunctionCallOutputBody::Text(text),
+                    success: output.success,
+                },
+                internal_chat_message_metadata_passthrough:
+                    internal_chat_message_metadata_passthrough.clone(),
+            },
+            metadata: envelope.metadata.clone(),
+        },
+        ResponseItem::CustomToolCallOutput {
+            id,
+            call_id,
+            name,
+            output,
+            internal_chat_message_metadata_passthrough,
+        } => ResponseItemEnvelope {
+            item: ResponseItem::CustomToolCallOutput {
+                id: id.clone(),
+                call_id: call_id.clone(),
+                name: name.clone(),
+                output: FunctionCallOutputPayload {
+                    body: FunctionCallOutputBody::Text(text),
+                    success: output.success,
+                },
+                internal_chat_message_metadata_passthrough:
+                    internal_chat_message_metadata_passthrough.clone(),
+            },
+            metadata: envelope.metadata.clone(),
+        },
+        _ => envelope.clone(),
+    }
 }
 
 fn strip_superseded_message_parts(
@@ -948,6 +1161,7 @@ fn try_compact_output_text(
     raw_text: &str,
     cfg: &LocalEpochCompactionConfig,
     spool_dir: Option<&Path>,
+    epoch: u64,
 ) -> OutputCompactionOutcome {
     let spool_path = if cfg.spool_outputs {
         if let Some(dir) = spool_dir {
@@ -971,7 +1185,7 @@ fn try_compact_output_text(
         None
     };
     let spooled = spool_path.is_some();
-    let pointer = compact_output_pointer(tool_name, raw_text, spool_path.as_deref());
+    let pointer = compact_output_pointer(tool_name, raw_text, spool_path.as_deref(), epoch);
     OutputCompactionOutcome::Compacted { pointer, spooled }
 }
 
@@ -984,6 +1198,8 @@ pub(crate) fn compact_history_locally(
     let keep_from_idx = compute_keep_from_idx(items, cfg.keep_recent_steps);
     let call_map = build_call_info_map(items);
     let latest_agents_md_idx = find_latest_agents_md_idx(items);
+    let epoch = next_compaction_epoch(items);
+    let fold_plan = EpochFoldPlan::build(items, keep_from_idx);
 
     let mut compacted_items = Vec::with_capacity(items.len());
     let mut pre_tokens = 0usize;
@@ -996,6 +1212,14 @@ pub(crate) fn compact_history_locally(
     for (idx, envelope) in items.iter().enumerate() {
         let item_tokens = estimate_envelope_tokens(envelope);
         pre_tokens = pre_tokens.saturating_add(item_tokens);
+        if let Some(folded) = fold_plan.replacements.get(&idx) {
+            post_tokens = post_tokens.saturating_add(estimate_envelope_tokens(folded));
+            compacted_items.push(folded.clone());
+            continue;
+        }
+        if fold_plan.drop_indices.contains(&idx) {
+            continue;
+        }
 
         match classify_item(
             idx,
@@ -1048,7 +1272,9 @@ pub(crate) fn compact_history_locally(
                         .unwrap_or("tool");
                     let cid = call_id.as_deref().unwrap_or("unknown");
                     let OutputCompactionOutcome::Compacted { pointer, spooled } =
-                        try_compact_output_text(tool_name, cid, idx, &raw_text, cfg, spool_dir)
+                        try_compact_output_text(
+                            tool_name, cid, idx, &raw_text, cfg, spool_dir, epoch,
+                        )
                     else {
                         post_tokens = post_tokens.saturating_add(item_tokens);
                         compacted_items.push(envelope.clone());
@@ -1093,7 +1319,9 @@ pub(crate) fn compact_history_locally(
                         .or_else(|| call_map.get(call_id.as_str()).map(|info| info.tool_name))
                         .unwrap_or("custom_tool");
                     let OutputCompactionOutcome::Compacted { pointer, spooled } =
-                        try_compact_output_text(tool_name, call_id, idx, &raw_text, cfg, spool_dir)
+                        try_compact_output_text(
+                            tool_name, call_id, idx, &raw_text, cfg, spool_dir, epoch,
+                        )
                     else {
                         post_tokens = post_tokens.saturating_add(item_tokens);
                         compacted_items.push(envelope.clone());
@@ -1134,6 +1362,7 @@ pub(crate) fn compact_history_locally(
         post_tokens,
         evicted_tokens: pre_tokens.saturating_sub(post_tokens),
         evicted_outputs,
+        folded_outputs: fold_plan.folded_outputs,
         evicted_reasoning,
         evicted_nudges,
         spooled_outputs,
@@ -1355,8 +1584,12 @@ pub(crate) async fn run_local_epoch_compact_task(
     let installation = CompactedHistoryMetadata {
         input_goal_ids,
         message: format!(
-            "Local epoch compaction evicted {} tokens (rho={:.3}, k*={:.2}, spooled={})",
-            result.evicted_tokens, decision.rho, decision.k_star, result.spooled_outputs
+            "Local epoch compaction evicted {} tokens (rho={:.3}, k*={:.2}, spooled={}, folded={})",
+            result.evicted_tokens,
+            decision.rho,
+            decision.k_star,
+            result.spooled_outputs,
+            result.folded_outputs
         ),
         window_number,
         window_ids,
@@ -1391,6 +1624,7 @@ pub(crate) async fn run_local_epoch_compact_task(
         evictable_tokens = decision.evictable_tokens,
         evicted_tokens = result.evicted_tokens,
         evicted_outputs = result.evicted_outputs,
+        folded_outputs = result.folded_outputs,
         evicted_reasoning = result.evicted_reasoning,
         evicted_nudges = result.evicted_nudges,
         rho = decision.rho,
@@ -2356,6 +2590,72 @@ spool_outputs = false
         let f_long = spool_filename(&long_id, 42);
         assert!(f_long.len() <= 255);
         assert!(f_long.starts_with(&format!("{}_42_", "x".repeat(80))));
+    }
+
+    #[test]
+    fn pointer_previews_skip_exec_wrapper_lines() {
+        let raw = "Chunk ID: 37ef3d\n\
+                   Wall time: 0.1 seconds\n\
+                   Process exited with code 0\n\
+                   Output:\n\
+                   meaningful first line\n\
+                   middle line\n\
+                   meaningful last line\n";
+        let pointer = compact_output_pointer("exec_command", raw, None, 3);
+        assert!(pointer.contains("head=meaningful first line;"), "{pointer}");
+        assert!(pointer.contains("tail=meaningful last line;"), "{pointer}");
+        assert!(pointer.contains("epoch=3;"), "{pointer}");
+        assert!(!pointer.contains("Chunk ID"), "{pointer}");
+        assert!(!pointer.contains("Wall time"), "{pointer}");
+    }
+
+    #[test]
+    fn prior_epoch_pointers_fold_into_one_representative() {
+        let cfg = LocalEpochCompactionConfig {
+            enabled: true,
+            keep_recent_steps: 1,
+            min_output_bytes: 16,
+            spool_outputs: false,
+            ..Default::default()
+        };
+        let old_pointer = |text: &str| compact_output_pointer("exec_command", text, None, 1);
+        let items = vec![
+            fn_call("old-1", "exec_command", r#"{"cmd":"one"}"#),
+            fn_output("old-1", None, &old_pointer("first output")),
+            fn_call("old-2", "exec_command", r#"{"cmd":"two"}"#),
+            fn_output("old-2", None, &old_pointer("second output")),
+            fn_call("old-3", "exec_command", r#"{"cmd":"three"}"#),
+            fn_output("old-3", None, &old_pointer("third output")),
+            fn_call("recent", "exec_command", r#"{"cmd":"recent"}"#),
+            fn_output("recent", None, "recent output"),
+        ];
+
+        let result = compact_history_locally(&items, &cfg, None);
+        assert_eq!(result.folded_outputs, 2);
+        assert_eq!(result.evicted_outputs, 0);
+        assert_eq!(result.compacted_items.len(), 4);
+        let mut call_ids = Vec::new();
+        let mut output_ids = Vec::new();
+        for envelope in &result.compacted_items {
+            match &envelope.item {
+                ResponseItem::FunctionCall { call_id, .. } => call_ids.push(call_id.clone()),
+                ResponseItem::FunctionCallOutput {
+                    call_id: Some(call_id),
+                    output,
+                    ..
+                } => {
+                    output_ids.push(call_id.clone());
+                    if call_id == "old-3" {
+                        let pointer = output.text_content().expect("folded pointer");
+                        assert!(pointer.contains("folded=3"), "{pointer}");
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(call_ids, output_ids);
+        assert!(!call_ids.iter().any(|call_id| call_id == "old-1"));
+        assert!(!call_ids.iter().any(|call_id| call_id == "old-2"));
     }
 
     #[test]

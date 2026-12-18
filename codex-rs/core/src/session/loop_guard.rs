@@ -35,6 +35,14 @@ pub(crate) const STEER_POLL_STEPS: usize = 4;
 /// Consecutive polling steps before hard-stopping.
 pub(crate) const STOP_POLL_STEPS: usize = 10;
 
+/// How many polling steps past the threshold may pass without a result.
+///
+/// The stop for a polling spiral waits for the result of the poll that
+/// crossed the threshold, because a poll that returns payload is progress.
+/// A spiral that produces no result at all still has to stop, so the streak
+/// may pass the threshold by this many steps before the guard ends the turn.
+const POLL_RESULT_GRACE: usize = 2;
+
 /// Consecutive assistant preambles with the same normalized opening clause
 /// before injecting a steering nudge.
 pub(crate) const STEER_REPEATED_PREAMBLES: usize = 4;
@@ -233,29 +241,27 @@ impl TurnLoopGuard {
             self.steered_for_polls = false;
             self.steering_delivered = false;
         } else if normalized.is_poll {
+            // The call is tracked before the streak is judged, because the
+            // result decides whether the poll made progress: a poll that
+            // returns payload restarts the streak instead of ending the turn.
+            if let Some(call_id) = call_id {
+                self.pending.insert(call_id.to_string(), normalized.clone());
+            }
             self.poll_streak = self.poll_streak.saturating_add(1);
-            if self.poll_streak >= STOP_POLL_STEPS {
-                if !self.steering_delivered {
-                    // The polling guidance has to reach the model before the
-                    // turn ends, the same rule as the identical-result stop.
-                    self.steered_for_polls = true;
-                    return Some(LoopGuardAction::Steer(format!(
-                        "Polling spiral detected: {} consecutive sleep/status/write_stdin poll steps without progress. Stop the polling loop, wait for the pending result with a blocking or event-driven wait, and advance to the next unfinished step.",
-                        self.poll_streak
-                    )));
-                }
-                return Some(LoopGuardAction::Stop(format!(
-                    "Stopped an intra-turn polling spiral: {} consecutive sleep/status/write_stdin poll steps without progress.",
+            if self.poll_streak >= STEER_POLL_STEPS && !self.steered_for_polls {
+                self.steered_for_polls = true;
+                return Some(LoopGuardAction::Steer(format!(
+                    "Polling spiral detected ({} consecutive poll/sleep steps). Stop hand-rolling sleep + status or empty write_stdin loops. Use blocking/event-driven wait primitives (`gh-pr-wait`, `summon wait`, `gh event listen`) once, or batch independent checks in parallel and advance to the next step.",
                     self.poll_streak
                 )));
             }
-            if self.poll_streak >= STEER_POLL_STEPS && !self.steered_for_polls {
-                self.steered_for_polls = true;
-                if let Some(call_id) = call_id {
-                    self.pending.insert(call_id.to_string(), normalized);
-                }
-                return Some(LoopGuardAction::Steer(format!(
-                    "Polling spiral detected ({} consecutive poll/sleep steps). Stop hand-rolling sleep + status or empty write_stdin loops. Use blocking/event-driven wait primitives (`gh-pr-wait`, `summon wait`, `gh event listen`) once, or batch independent checks in parallel and advance to the next step.",
+            // The stop waits for the result of the poll that crossed the
+            // threshold, because a poll that returns payload is progress. A
+            // spiral that produces no result at all still stops, one grace
+            // step past the threshold.
+            if self.poll_streak >= STOP_POLL_STEPS + POLL_RESULT_GRACE && self.steering_delivered {
+                return Some(LoopGuardAction::Stop(format!(
+                    "Stopped an intra-turn polling spiral: {} consecutive sleep/status/write_stdin poll steps without progress.",
                     self.poll_streak
                 )));
             }
@@ -279,14 +285,52 @@ impl TurnLoopGuard {
             return None;
         };
         if call.name == "write_stdin" && call.is_poll {
-            // An empty poll that returns new output is progress: a command
-            // that is still producing output is not an empty polling loop, so
-            // the streak restarts instead of reaching the stop threshold.
-            if poll_output_has_content(output) {
+            // An empty poll that returns payload is progress: a command that
+            // is still producing output is not an empty polling loop, so the
+            // streak restarts instead of reaching the stop threshold. An empty
+            // poll contributes no completed result to compare.
+            if poll_output_has_payload(output) {
                 self.poll_streak = 0;
                 self.steered_for_polls = false;
+                self.steering_delivered = false;
+            } else if self.poll_streak >= STOP_POLL_STEPS {
+                if !self.steering_delivered {
+                    // The polling guidance has to reach the model before the
+                    // turn ends, the same rule as the identical-result stop.
+                    self.steered_for_polls = true;
+                    return Some(LoopGuardAction::Steer(format!(
+                        "Polling spiral detected: {} consecutive sleep/status/write_stdin poll steps without progress. Stop the polling loop, wait for the pending result with a blocking or event-driven wait, and advance to the next unfinished step.",
+                        self.poll_streak
+                    )));
+                }
+                return Some(LoopGuardAction::Stop(format!(
+                    "Stopped an intra-turn polling spiral: {} consecutive sleep/status/write_stdin poll steps without progress.",
+                    self.poll_streak
+                )));
             }
             return None;
+        }
+        if call.is_poll {
+            // A poll that returns payload made progress, so the streak
+            // restarts. The identical-result detection below still runs: a
+            // repeated poll command is the repetition this guard is for.
+            if poll_output_has_payload(output) {
+                self.poll_streak = 0;
+                self.steered_for_polls = false;
+                self.steering_delivered = false;
+            } else if self.poll_streak >= STOP_POLL_STEPS {
+                if !self.steering_delivered {
+                    self.steered_for_polls = true;
+                    return Some(LoopGuardAction::Steer(format!(
+                        "Polling spiral detected: {} consecutive sleep/status/write_stdin poll steps without progress. Stop the polling loop, wait for the pending result with a blocking or event-driven wait, and advance to the next unfinished step.",
+                        self.poll_streak
+                    )));
+                }
+                return Some(LoopGuardAction::Stop(format!(
+                    "Stopped an intra-turn polling spiral: {} consecutive sleep/status/write_stdin poll steps without progress.",
+                    self.poll_streak
+                )));
+            }
         }
         if call.is_mutating {
             return None;
@@ -302,6 +346,9 @@ impl TurnLoopGuard {
         } else {
             self.identical_repeats = 1;
             self.steered_for_identical = false;
+            // A changed result starts a new streak, so guidance delivered for
+            // the previous streak does not carry over.
+            self.steering_delivered = false;
             self.last_completed = Some(completed);
         }
         if self.identical_repeats >= STOP_IDENTICAL_TOOL_RESULTS {
@@ -513,15 +560,52 @@ fn is_volatile_exec_header_line(line: &str) -> bool {
         || trimmed.starts_with("Original token count:")
 }
 
-fn poll_output_has_content(output: &FunctionCallOutputBody) -> bool {
+/// The execution wrapper lines a tool result carries.
+///
+/// A successful result carries the chunk id, the wall time and the process
+/// state even when the command produced no output, so those lines are not
+/// payload. Only the lines in front of the `Output:` marker are wrapper
+/// lines: a payload line that reads like a header is payload.
+fn is_exec_wrapper_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("Chunk ID:")
+        || trimmed.starts_with("Wall time:")
+        || trimmed.starts_with("Process exited with code")
+        || trimmed.starts_with("Process running with session ID")
+        || trimmed.starts_with("Original token count:")
+}
+
+fn text_has_payload(text: &str) -> bool {
+    let mut in_payload = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("Output:") {
+            in_payload = true;
+            continue;
+        }
+        if !in_payload && is_exec_wrapper_line(trimmed) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Whether a poll returned payload, which means the command is still
+/// producing output rather than sitting in an empty polling loop.
+fn poll_output_has_payload(output: &FunctionCallOutputBody) -> bool {
     match output {
-        FunctionCallOutputBody::Text(text) => !text.trim().is_empty(),
+        FunctionCallOutputBody::Text(text) => text_has_payload(text),
         FunctionCallOutputBody::ContentItems(items) => items.iter().any(|item| {
-            !matches!(
-                item,
-                codex_protocol::models::FunctionCallOutputContentItem::InputText { text }
-                    if text.trim().is_empty()
-            )
+            match item {
+                codex_protocol::models::FunctionCallOutputContentItem::InputText { text } => {
+                    text_has_payload(text)
+                }
+                _ => true,
+            }
         }),
     }
 }

@@ -463,7 +463,12 @@ fn classify_item(
             if is_local_compact_pointer(&output.body) {
                 return ItemClassification::Protected;
             }
-            let call_info = call_map.get(&(CallKind::Function, call_id)).copied();
+            // A local-shell call reports its result through the function
+            // output namespace, so its metadata is looked up there too.
+            let call_info = call_map
+                .get(&(CallKind::Function, call_id))
+                .or_else(|| call_map.get(&(CallKind::LocalShell, call_id)))
+                .copied();
             let tool_name = name.as_deref().or(call_info.map(|info| info.tool_name));
             if is_protected_tool_name(tool_name) {
                 return ItemClassification::Protected;
@@ -930,8 +935,13 @@ fn compact_output_pointer(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "none".to_string());
     format!(
-        "{LOCAL_COMPACT_POINTER_PREFIX} tool={tool_name} lines={lines} bytes={} spool={spool_str}; head={head_str}; tail={tail_str}; epoch={epoch}; error={error_str}]",
-        raw_text.len()
+        "{LOCAL_COMPACT_POINTER_PREFIX} tool={} lines={lines} bytes={} spool={}; head={}; tail={}; epoch={epoch}; error={}]",
+        escape_pointer_value(tool_name),
+        raw_text.len(),
+        escape_pointer_value(&spool_str),
+        escape_pointer_value(&head_str),
+        escape_pointer_value(&tail_str),
+        escape_pointer_value(&error_str),
     )
 }
 
@@ -970,6 +980,15 @@ fn next_compaction_epoch(items: &[ResponseItemEnvelope]) -> u64 {
         .saturating_add(1)
 }
 
+/// Escape the metadata delimiters in a value written into the pointer.
+///
+/// The preview and error fields carry arbitrary text, and the metadata fields
+/// are separated by a semicolon and an equals sign, so a value that contains
+/// one of them would be read as metadata. The delimiters are escaped instead.
+fn escape_pointer_value(value: &str) -> String {
+    value.replace(';', "%3B").replace('=', "%3D")
+}
+
 fn fold_pointer(pointer: &str, folded: usize) -> String {
     let Some(body) = pointer.strip_suffix(']') else {
         return pointer.to_string();
@@ -996,12 +1015,14 @@ struct EpochFoldPlan {
 
 impl EpochFoldPlan {
     fn build(items: &[ResponseItemEnvelope], keep_from_idx: usize) -> Self {
-        let mut calls: HashMap<&str, usize> = HashMap::new();
+        let mut calls: HashMap<(CallKind, &str), usize> = HashMap::new();
         for (idx, envelope) in items.iter().enumerate() {
             match &envelope.item {
-                ResponseItem::FunctionCall { call_id, .. }
-                | ResponseItem::CustomToolCall { call_id, .. } => {
-                    calls.insert(call_id.as_str(), idx);
+                ResponseItem::FunctionCall { call_id, .. } => {
+                    calls.insert((CallKind::Function, call_id.as_str()), idx);
+                }
+                ResponseItem::CustomToolCall { call_id, .. } => {
+                    calls.insert((CallKind::Custom, call_id.as_str()), idx);
                 }
                 _ => {}
             }
@@ -1012,15 +1033,21 @@ impl EpochFoldPlan {
             if idx >= keep_from_idx {
                 continue;
             }
-            let (call_id, pointer) = match &envelope.item {
+            // A protected item is not folded: an injected pair with a
+            // pointer-shaped output must not take its call and its result
+            // with it.
+            if is_protected_metadata(envelope) {
+                continue;
+            }
+            let (call_id, kind, pointer) = match &envelope.item {
                 ResponseItem::FunctionCallOutput {
                     call_id: Some(call_id),
                     output,
                     ..
-                } => (call_id.as_str(), output.text_content()),
+                } => (call_id.as_str(), CallKind::Function, output.text_content()),
                 ResponseItem::CustomToolCallOutput {
                     call_id, output, ..
-                } => (call_id.as_str(), output.text_content()),
+                } => (call_id.as_str(), CallKind::Custom, output.text_content()),
                 _ => continue,
             };
             let Some(pointer) =
@@ -1028,7 +1055,7 @@ impl EpochFoldPlan {
             else {
                 continue;
             };
-            let Some(&call_idx) = calls.get(call_id) else {
+            let Some(&call_idx) = calls.get(&(kind, call_id)) else {
                 continue;
             };
             if call_idx >= keep_from_idx {

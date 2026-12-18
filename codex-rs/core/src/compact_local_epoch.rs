@@ -1024,6 +1024,12 @@ impl EpochFoldPlan {
                 ResponseItem::CustomToolCall { call_id, .. } => {
                     calls.insert((CallKind::Custom, call_id.as_str()), idx);
                 }
+                ResponseItem::LocalShellCall {
+                    call_id: Some(call_id),
+                    ..
+                } => {
+                    calls.insert((CallKind::LocalShell, call_id.as_str()), idx);
+                }
                 _ => {}
             }
         }
@@ -1055,7 +1061,12 @@ impl EpochFoldPlan {
             else {
                 continue;
             };
-            let Some(&call_idx) = calls.get(&(kind, call_id)) else {
+            // A local shell call reports its result through the function
+            // output namespace, so its call is found under that kind too.
+            let Some(&call_idx) = calls
+                .get(&(kind, call_id))
+                .or_else(|| calls.get(&(CallKind::LocalShell, call_id)))
+            else {
                 continue;
             };
             if call_idx >= keep_from_idx {

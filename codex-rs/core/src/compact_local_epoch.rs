@@ -125,6 +125,21 @@ struct CallInfo<'a> {
     args_or_input: Option<&'a str>,
 }
 
+/// The kind of call a call id belongs to.
+///
+/// Call ids are scoped by output kind, not globally, so an id on its own does
+/// not identify a call: the same id can name a function call and a custom
+/// tool call in one epoch, and a map keyed by the id alone resolves both of
+/// them to the same call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CallKind {
+    Function,
+    Custom,
+    LocalShell,
+}
+
+type CallInfoMap<'a> = HashMap<(CallKind, &'a str), CallInfo<'a>>;
+
 fn compute_keep_from_idx(items: &[ResponseItemEnvelope], keep_recent_steps: usize) -> usize {
     if keep_recent_steps == 0 {
         return items.len();
@@ -158,8 +173,8 @@ fn compute_keep_from_idx(items: &[ResponseItemEnvelope], keep_recent_steps: usiz
     boundary
 }
 
-fn build_call_info_map(items: &[ResponseItemEnvelope]) -> HashMap<&str, CallInfo<'_>> {
-    let mut map = HashMap::with_capacity(items.len() / 2);
+fn build_call_info_map(items: &[ResponseItemEnvelope]) -> CallInfoMap<'_> {
+    let mut map: CallInfoMap<'_> = HashMap::with_capacity(items.len() / 2);
     for envelope in items {
         match &envelope.item {
             ResponseItem::FunctionCall {
@@ -169,7 +184,7 @@ fn build_call_info_map(items: &[ResponseItemEnvelope]) -> HashMap<&str, CallInfo
                 ..
             } => {
                 map.insert(
-                    call_id.as_str(),
+                    (CallKind::Function, call_id.as_str()),
                     CallInfo {
                         tool_name: name.as_str(),
                         args_or_input: Some(arguments.as_str()),
@@ -183,7 +198,7 @@ fn build_call_info_map(items: &[ResponseItemEnvelope]) -> HashMap<&str, CallInfo
                 ..
             } => {
                 map.insert(
-                    call_id.as_str(),
+                    (CallKind::Custom, call_id.as_str()),
                     CallInfo {
                         tool_name: name.as_str(),
                         args_or_input: Some(input.as_str()),
@@ -195,7 +210,7 @@ fn build_call_info_map(items: &[ResponseItemEnvelope]) -> HashMap<&str, CallInfo
                 ..
             } => {
                 map.insert(
-                    call_id.as_str(),
+                    (CallKind::LocalShell, call_id.as_str()),
                     CallInfo {
                         tool_name: "local_shell",
                         args_or_input: None,
@@ -419,7 +434,7 @@ fn classify_item(
     idx: usize,
     envelope: &ResponseItemEnvelope,
     keep_from_idx: usize,
-    call_map: &HashMap<&str, CallInfo<'_>>,
+    call_map: &CallInfoMap<'_>,
     latest_agents_md_idx: Option<usize>,
     cfg: &LocalEpochCompactionConfig,
 ) -> ItemClassification {
@@ -448,7 +463,7 @@ fn classify_item(
             if is_local_compact_pointer(&output.body) {
                 return ItemClassification::Protected;
             }
-            let call_info = call_map.get(call_id).copied();
+            let call_info = call_map.get(&(CallKind::Function, call_id)).copied();
             let tool_name = name.as_deref().or(call_info.map(|info| info.tool_name));
             if is_protected_tool_name(tool_name) {
                 return ItemClassification::Protected;
@@ -476,7 +491,7 @@ fn classify_item(
             if is_local_compact_pointer(&output.body) {
                 return ItemClassification::Protected;
             }
-            let call_info = call_map.get(call_id.as_str()).copied();
+            let call_info = call_map.get(&(CallKind::Custom, call_id.as_str())).copied();
             let tool_name = name.as_deref().or(call_info.map(|info| info.tool_name));
             if is_protected_tool_name(tool_name) {
                 return ItemClassification::Protected;
@@ -960,11 +975,15 @@ fn fold_pointer(pointer: &str, folded: usize) -> String {
         return pointer.to_string();
     };
     // A representative can itself be an earlier fold; replace its old count
-    // instead of appending a second `folded=` field.
-    let body = body
+    // instead of appending a second `folded=` field. The fold field is
+    // written after the metadata fields, so a preview that happens to contain
+    // `; folded=` must not be read as fold metadata and truncate the
+    // pointer.
+    let body = body.trim_end();
+    let metadata_start = body.rfind("; epoch=").unwrap_or(0);
+    let body = body[metadata_start..]
         .rfind("; folded=")
-        .map_or(body, |at| &body[..at])
-        .trim_end();
+        .map_or(body, |at| body[..metadata_start + at].trim_end());
     format!("{body}; folded={folded}]")
 }
 
@@ -1271,9 +1290,11 @@ pub(crate) fn compact_history_locally(
                     let tool_name = name
                         .as_deref()
                         .or_else(|| {
-                            call_id
-                                .as_deref()
-                                .and_then(|cid| call_map.get(cid).map(|info| info.tool_name))
+                            call_id.as_deref().and_then(|cid| {
+                                call_map
+                                    .get(&(CallKind::Function, cid))
+                                    .map(|info| info.tool_name)
+                            })
                         })
                         .unwrap_or("tool");
                     let cid = call_id.as_deref().unwrap_or("unknown");
@@ -1322,7 +1343,11 @@ pub(crate) fn compact_history_locally(
                     };
                     let tool_name = name
                         .as_deref()
-                        .or_else(|| call_map.get(call_id.as_str()).map(|info| info.tool_name))
+                        .or_else(|| {
+                            call_map
+                                .get(&(CallKind::Custom, call_id.as_str()))
+                                .map(|info| info.tool_name)
+                        })
                         .unwrap_or("custom_tool");
                     let OutputCompactionOutcome::Compacted { pointer, spooled } =
                         try_compact_output_text(

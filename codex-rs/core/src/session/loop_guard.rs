@@ -279,6 +279,13 @@ impl TurnLoopGuard {
             return None;
         };
         if call.name == "write_stdin" && call.is_poll {
+            // An empty poll that returns new output is progress: a command
+            // that is still producing output is not an empty polling loop, so
+            // the streak restarts instead of reaching the stop threshold.
+            if poll_output_has_content(output) {
+                self.poll_streak = 0;
+                self.steered_for_polls = false;
+            }
             return None;
         }
         if call.is_mutating {
@@ -504,6 +511,19 @@ fn is_volatile_exec_header_line(line: &str) -> bool {
         || trimmed.starts_with("Wall time:")
         || trimmed.starts_with("Process running with session ID")
         || trimmed.starts_with("Original token count:")
+}
+
+fn poll_output_has_content(output: &FunctionCallOutputBody) -> bool {
+    match output {
+        FunctionCallOutputBody::Text(text) => !text.trim().is_empty(),
+        FunctionCallOutputBody::ContentItems(items) => items.iter().any(|item| {
+            !matches!(
+                item,
+                codex_protocol::models::FunctionCallOutputContentItem::InputText { text }
+                    if text.trim().is_empty()
+            )
+        }),
+    }
 }
 
 fn hash_normalized_output(output: &FunctionCallOutputBody) -> u64 {

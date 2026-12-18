@@ -923,9 +923,13 @@ fn compact_output_pointer(
 fn pointer_field<'a>(pointer: &'a str, key: &str) -> Option<&'a str> {
     let marker = format!("{key}=");
     let start = pointer.find(&marker)? + marker.len();
+    if start >= pointer.len() {
+        return None;
+    }
     let rest = &pointer[start..];
-    let end = rest.find(';').unwrap_or(rest.len());
-    Some(&rest[..end])
+    let end = rest.find([';', ']']).unwrap_or(rest.len());
+    let value = &rest[..end];
+    (!value.is_empty()).then_some(value)
 }
 
 fn pointer_epoch(pointer: &str) -> u64 {

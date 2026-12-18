@@ -322,10 +322,10 @@ fn classify_call(name: &str, args: &str) -> NormalizedCall {
         };
     }
     if name == "exec_command" {
-        let cmd = extract_exec_cmd(args).unwrap_or(args);
-        let is_mutating = is_mutating_shell_cmd(cmd);
-        let is_poll = !is_mutating && is_polling_shell_cmd(cmd);
-        let normalized_args = normalize_shell_cmd(cmd);
+        let cmd = extract_exec_cmd(args);
+        let is_mutating = is_mutating_shell_cmd(&cmd);
+        let is_poll = !is_mutating && is_polling_shell_cmd(&cmd);
+        let normalized_args = normalize_shell_cmd(&cmd);
         return NormalizedCall {
             name: name.to_string(),
             normalized_args,
@@ -352,20 +352,15 @@ fn is_empty_write_stdin_args(args: &str) -> bool {
     }
 }
 
-fn extract_exec_cmd(args: &str) -> Option<&str> {
-    // Fast JSON string extraction for `"cmd"` via serde_json.
-    // We return owned String via normalize_shell_cmd caller when needed;
-    // keep a small wrapper so callers work on &str when raw args aren't JSON.
-    let _ = args;
-    None
-}
-
-fn normalize_shell_cmd(raw_args: &str) -> String {
-    let cmd_owned = serde_json::from_str::<serde_json::Value>(raw_args)
+fn extract_exec_cmd(raw_args: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(raw_args)
         .ok()
         .and_then(|v| v.get("cmd").and_then(|c| c.as_str()).map(str::to_string))
-        .unwrap_or_else(|| raw_args.to_string());
-    let collapsed = cmd_owned.split_whitespace().collect::<Vec<_>>().join(" ");
+        .unwrap_or_else(|| raw_args.to_string())
+}
+
+fn normalize_shell_cmd(cmd: &str) -> String {
+    let collapsed = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
     strip_leading_sleep(&collapsed).to_string()
 }
 
@@ -386,26 +381,27 @@ fn strip_leading_sleep(cmd: &str) -> &str {
     }
 }
 
-fn is_polling_shell_cmd(raw_args: &str) -> bool {
-    let cmd = serde_json::from_str::<serde_json::Value>(raw_args)
-        .ok()
-        .and_then(|v| v.get("cmd").and_then(|c| c.as_str()).map(str::to_string))
-        .unwrap_or_else(|| raw_args.to_string());
+fn is_polling_shell_cmd(cmd: &str) -> bool {
     let lower = cmd.to_ascii_lowercase();
-    let has_sleep = lower.contains("sleep ")
+    let trimmed = lower.trim();
+    let is_bare_sleep = trimmed.starts_with("sleep ")
+        && trimmed.strip_prefix("sleep ").is_some_and(|rest| {
+            let rest = rest.trim();
+            !rest.is_empty()
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.' || c == 's')
+        });
+    let is_sleep_poll = lower.contains("sleep ")
         && (lower.contains("gh pr view")
             || lower.contains("summon status")
             || lower.contains("status.json")
             || lower.contains("openrabbit")
             || lower.contains("gh api"));
-    has_sleep || lower.trim_start().starts_with("sleep ")
+    is_sleep_poll || is_bare_sleep
 }
 
-fn is_mutating_shell_cmd(raw_args: &str) -> bool {
-    let cmd = serde_json::from_str::<serde_json::Value>(raw_args)
-        .ok()
-        .and_then(|v| v.get("cmd").and_then(|c| c.as_str()).map(str::to_string))
-        .unwrap_or_else(|| raw_args.to_string());
+fn is_mutating_shell_cmd(cmd: &str) -> bool {
     let lower = cmd.to_ascii_lowercase();
     [
         "git commit",

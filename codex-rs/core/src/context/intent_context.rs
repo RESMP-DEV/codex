@@ -382,8 +382,8 @@ fn scan_operator_asks(
         // A stored ask can be completed after the message that carried it was
         // compacted away. The plan is the only remaining evidence of that, so
         // prune it here rather than letting the first stored slot pin it. The
-        // first prompt seen in history is kept by the final pass below; a
-        // completed stored root is not the same thing.
+        // final pass below keeps index 0 unconditionally, so completed stored
+        // roots must be dropped before entering `collected`.
         if is_covered_by_completed_step(&ask, plan) {
             continue;
         }

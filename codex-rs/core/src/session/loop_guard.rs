@@ -19,6 +19,7 @@ use std::hash::Hasher;
 
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
+use codex_protocol::models::LocalShellAction;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::models::input_text;
 
@@ -87,9 +88,22 @@ struct CompletedToolCall {
     output_hash: u64,
 }
 
+/// The kind of call a call id belongs to.
+///
+/// Call ids are scoped by output kind, not globally, so an id on its own does
+/// not identify a call: the same id can name a function call and a custom
+/// tool call in one turn, and a map keyed by the id alone resolves both of
+/// them to the same call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CallKind {
+    Function,
+    Custom,
+    LocalShell,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct TurnLoopGuard {
-    pending: HashMap<String, NormalizedCall>,
+    pending: HashMap<(CallKind, String), NormalizedCall>,
     last_completed: Option<CompletedToolCall>,
     identical_repeats: usize,
     poll_streak: usize,
@@ -125,7 +139,12 @@ impl TurnLoopGuard {
                     ..
                 } => {
                     saw_step_item = true;
-                    match self.observe_call(Some(call_id.as_str()), name, arguments) {
+                    match self.observe_call(
+                        CallKind::Function,
+                        Some(call_id.as_str()),
+                        name,
+                        arguments,
+                    ) {
                         Some(LoopGuardAction::Stop(msg)) => {
                             return Some(LoopGuardAction::Stop(msg));
                         }
@@ -142,7 +161,44 @@ impl TurnLoopGuard {
                     ..
                 } => {
                     saw_step_item = true;
-                    match self.observe_call(Some(call_id.as_str()), name, input) {
+                    match self.observe_call(CallKind::Custom, Some(call_id.as_str()), name, input) {
+                        Some(LoopGuardAction::Stop(msg)) => {
+                            return Some(LoopGuardAction::Stop(msg));
+                        }
+                        Some(LoopGuardAction::Steer(msg)) => {
+                            steer_candidate.get_or_insert(msg);
+                        }
+                        None => {}
+                    }
+                }
+                ResponseItem::LocalShellCall {
+                    call_id,
+                    action,
+                    ..
+                } => {
+                    saw_step_item = true;
+                    // A local-shell call is real work between the polling
+                    // steps, so it breaks the poll streak, and a repeated
+                    // local-shell command is a repetition the guard has to
+                    // see. Its result arrives through the function output
+                    // namespace, so the call is tracked under its own kind.
+                    let (command, working_directory) = match action {
+                        LocalShellAction::Exec(exec) => {
+                            (exec.command.join(" "), exec.working_directory.clone())
+                        }
+                    };
+                    let identity = match working_directory {
+                        Some(directory) if !directory.trim().is_empty() => {
+                            format!("{command} @ {}", directory.trim())
+                        }
+                        _ => command,
+                    };
+                    match self.observe_call(
+                        CallKind::LocalShell,
+                        call_id.as_deref(),
+                        "local_shell",
+                        &identity,
+                    ) {
                         Some(LoopGuardAction::Stop(msg)) => {
                             return Some(LoopGuardAction::Stop(msg));
                         }
@@ -156,7 +212,7 @@ impl TurnLoopGuard {
                     call_id: Some(call_id),
                     output,
                     ..
-                } => match self.observe_output(call_id, &output.body) {
+                } => match self.observe_output(CallKind::Function, call_id, &output.body) {
                     Some(LoopGuardAction::Stop(msg)) => return Some(LoopGuardAction::Stop(msg)),
                     Some(LoopGuardAction::Steer(msg)) => {
                         steer_candidate.get_or_insert(msg);
@@ -165,7 +221,7 @@ impl TurnLoopGuard {
                 },
                 ResponseItem::CustomToolCallOutput {
                     call_id, output, ..
-                } => match self.observe_output(call_id.as_str(), &output.body) {
+                } => match self.observe_output(CallKind::Custom, call_id.as_str(), &output.body) {
                     Some(LoopGuardAction::Stop(msg)) => return Some(LoopGuardAction::Stop(msg)),
                     Some(LoopGuardAction::Steer(msg)) => {
                         steer_candidate.get_or_insert(msg);
@@ -228,6 +284,7 @@ impl TurnLoopGuard {
 
     fn observe_call(
         &mut self,
+        kind: CallKind,
         call_id: Option<&str>,
         name: &str,
         args: &str,
@@ -245,7 +302,7 @@ impl TurnLoopGuard {
             // result decides whether the poll made progress: a poll that
             // returns payload restarts the streak instead of ending the turn.
             if let Some(call_id) = call_id {
-                self.pending.insert(call_id.to_string(), normalized.clone());
+                self.pending.insert((kind, call_id.to_string()), normalized.clone());
             }
             self.poll_streak = self.poll_streak.saturating_add(1);
             if self.poll_streak >= STEER_POLL_STEPS && !self.steered_for_polls {
@@ -271,17 +328,26 @@ impl TurnLoopGuard {
         }
 
         if let Some(call_id) = call_id {
-            self.pending.insert(call_id.to_string(), normalized);
+            self.pending.insert((kind, call_id.to_string()), normalized);
         }
         None
     }
 
     fn observe_output(
         &mut self,
+        kind: CallKind,
         call_id: &str,
         output: &FunctionCallOutputBody,
     ) -> Option<LoopGuardAction> {
-        let Some(call) = self.pending.remove(call_id) else {
+        let mut call = self.pending.remove(&(kind, call_id.to_string()));
+        if call.is_none() && kind == CallKind::Function {
+            // A local-shell call reports its result through the function
+            // output namespace, so the result is found under that kind too.
+            call = self
+                .pending
+                .remove(&(CallKind::LocalShell, call_id.to_string()));
+        }
+        let Some(call) = call else {
             return None;
         };
         if call.name == "write_stdin" && call.is_poll {

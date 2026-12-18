@@ -964,6 +964,7 @@ async fn pruning_does_not_evict_live_process_while_exited_process_is_finalizing(
                 } else {
                     now
                 },
+                exited_at: None,
             },
         );
     }

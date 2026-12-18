@@ -114,6 +114,7 @@ pub(crate) struct TurnLoopGuard {
     steered_for_identical: bool,
     steered_for_polls: bool,
     steering_delivered: bool,
+    last_poll_hash: Option<u64>,
 }
 
 impl TurnLoopGuard {
@@ -350,12 +351,17 @@ impl TurnLoopGuard {
         let Some(call) = call else {
             return None;
         };
-        if call.name == "write_stdin" && call.is_poll {
-            // An empty poll that returns payload is progress: a command that
-            // is still producing output is not an empty polling loop, so the
-            // streak restarts instead of reaching the stop threshold. An empty
-            // poll contributes no completed result to compare.
-            if poll_output_has_payload(output) {
+        if call.is_poll {
+            // The same poll result again is not progress: a poll over a
+            // finished session returns the same exit text every time, so the
+            // streak keeps counting and the spiral is still caught.
+            let output_hash = hash_normalized_output(output);
+            let repeated = self.last_poll_hash == Some(output_hash);
+            self.last_poll_hash = Some(output_hash);
+            if !repeated && poll_output_has_payload(output) {
+                // A poll that returns payload is progress: a command that is
+                // still producing output is not an empty polling loop, so the
+                // streak restarts instead of reaching the stop threshold.
                 self.poll_streak = 0;
                 self.steered_for_polls = false;
                 self.steering_delivered = false;
@@ -374,29 +380,13 @@ impl TurnLoopGuard {
                     self.poll_streak
                 )));
             }
-            return None;
-        }
-        if call.is_poll {
-            // A poll that returns payload made progress, so the streak
-            // restarts. The identical-result detection below still runs: a
-            // repeated poll command is the repetition this guard is for.
-            if poll_output_has_payload(output) {
-                self.poll_streak = 0;
-                self.steered_for_polls = false;
-                self.steering_delivered = false;
-            } else if self.poll_streak >= STOP_POLL_STEPS {
-                if !self.steering_delivered {
-                    self.steered_for_polls = true;
-                    return Some(LoopGuardAction::Steer(format!(
-                        "Polling spiral detected: {} consecutive sleep/status/write_stdin poll steps without progress. Stop the polling loop, wait for the pending result with a blocking or event-driven wait, and advance to the next unfinished step.",
-                        self.poll_streak
-                    )));
-                }
-                return Some(LoopGuardAction::Stop(format!(
-                    "Stopped an intra-turn polling spiral: {} consecutive sleep/status/write_stdin poll steps without progress.",
-                    self.poll_streak
-                )));
+            if call.name == "write_stdin" {
+                // An empty poll contributes no completed result to compare.
+                return None;
             }
+            // A poll command that returns payload still runs the identical
+            // result detection below: a repeated poll command is the
+            // repetition this guard is for.
         }
         if call.is_mutating {
             return None;

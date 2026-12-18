@@ -20,6 +20,13 @@ pub(crate) async fn command_sessions_state(
     manager: &UnifiedExecProcessManager,
 ) -> CommandSessionsState {
     let mut store = manager.process_store.lock().await;
+    // The staleness window is measured from the exit, so the moment the exit
+    // is first seen is stamped on the entry.
+    for entry in store.processes.values_mut() {
+        if entry.exited_at.is_none() && entry.process.has_exited() {
+            entry.exited_at = Some(Instant::now());
+        }
+    }
     let retired = retire_stale_exited_sessions(&mut store, Instant::now());
     if retired > 0 {
         tracing::debug!(
@@ -50,7 +57,9 @@ fn retire_stale_exited_sessions(store: &mut ProcessStore, now: Instant) -> usize
         store.processes.iter().map(|(id, entry)| {
             (
                 *id,
-                entry.last_used,
+                // The window runs from the exit, so a command that ran for a
+                // long time and then exited stays collectable.
+                entry.exited_at.unwrap_or(entry.last_used),
                 entry.process.has_exited(),
                 entry.initial_exec_command_active.load(Ordering::Acquire),
                 entry.process.interaction_lock().try_lock_owned().is_err(),
@@ -58,18 +67,33 @@ fn retire_stale_exited_sessions(store: &mut ProcessStore, now: Instant) -> usize
         }),
         now,
     );
-    let retired = stale_ids.len();
+    let mut retired = 0;
     for process_id in stale_ids {
+        let Some(process) = store
+            .processes
+            .get(&process_id)
+            .map(|entry| entry.process.clone())
+        else {
+            continue;
+        };
+        // The interaction lock is held through the removal: a poll that
+        // arrives between the selection and the removal has to find the
+        // entry still there, not an entry that is retired under it.
+        let Ok(_guard) = process.interaction_lock().try_lock_owned() else {
+            // A poll is using the session, so it is retired on a later pass.
+            continue;
+        };
         if let Some(entry) = store.processes.remove(&process_id) {
             // The process has already exited; this releases any inherited
             // descriptors and output producers still held by the entry.
             entry.process.terminate();
+            retired += 1;
         }
     }
     retired
 }
 
-/// Selects exited, fully published, unlocked entries whose last poll is older
+/// Selects exited, fully published, unlocked entries whose exit is older
 /// than the TTL. Kept separate from the store walk so the policy is unit
 /// testable without constructing a live PTY.
 fn stale_exited_session_ids(
@@ -78,11 +102,11 @@ fn stale_exited_session_ids(
 ) -> Vec<i32> {
     entries
         .into_iter()
-        .filter(|(_, last_used, exited, initial_active, in_use)| {
+        .filter(|(_, exited_at, exited, initial_active, in_use)| {
             *exited
                 && !*initial_active
                 && !*in_use
-                && now.saturating_duration_since(*last_used) >= EXITED_SESSION_TTL
+                && now.saturating_duration_since(*exited_at) >= EXITED_SESSION_TTL
         })
         .map(|(process_id, ..)| process_id)
         .collect()

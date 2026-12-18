@@ -1368,6 +1368,7 @@ impl UnifiedExecProcessManager {
             network_approval,
             session: Arc::downgrade(&context.session),
             last_used: started_at,
+            exited_at: None,
         };
         let stopped = store.is_none();
         let pruned_entry = store.and_then(|mut store| {

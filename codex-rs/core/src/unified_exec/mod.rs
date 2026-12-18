@@ -229,6 +229,12 @@ struct ProcessEntry {
     network_approval: Option<DeferredNetworkApproval>,
     session: Weak<Session>,
     last_used: tokio::time::Instant,
+    /// When the process was first seen to have exited.
+    ///
+    /// The staleness window is measured from the exit, not from the last
+    /// use: a command that ran for a long time and then exited has to stay
+    /// collectable for the window, and its last use can be older than that.
+    exited_at: Option<tokio::time::Instant>,
 }
 
 type SharedPluginMetricsSidecar = Arc<std::sync::Mutex<Option<PluginMetricsSidecar>>>;

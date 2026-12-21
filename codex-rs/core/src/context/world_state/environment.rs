@@ -18,6 +18,10 @@ use crate::shell::ShellType;
 use codex_environment_id::ModelEnvironmentId;
 use codex_environment_id::RegisteredEnvironmentId;
 use codex_features::Feature;
+use codex_git_utils::collect_git_info;
+use codex_git_utils::get_git_repo_root;
+use codex_git_utils::get_has_changes_in_repo;
+use codex_git_utils::repository_identity;
 use codex_protocol::AgentPath;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ContentItem;
@@ -58,6 +62,34 @@ pub(crate) enum EnvironmentContextMode {
     Roster,
 }
 
+/// Repository identity for the session's primary environment.
+///
+/// This is grounding, not policy: it tells the model which checkout it is in,
+/// which branch and commit are checked out, whether this is a linked worktree,
+/// and whether the worktree is dirty. It prevents cross-repo confusion without
+/// relying on the model to run discovery commands first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RepoIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    primary_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relative_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dirty: Option<bool>,
+}
+
 /// Environment values visible to the model.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EnvironmentsState {
@@ -74,6 +106,7 @@ pub(crate) struct EnvironmentsState {
     // TODO(anp): Render one filesystem context per selected environment in the shared layout.
     filesystem: Option<FileSystemContext>,
     subagents: Option<String>,
+    repo_identity: Option<RepoIdentity>,
 }
 
 impl EnvironmentsState {
@@ -138,6 +171,17 @@ impl EnvironmentsState {
             }
             None => environments.registered_ids().zip(states).collect(),
         };
+        let primary_cwd = legacy_environment
+            .map(|environment| environment.cwd().to_path_buf())
+            .or_else(|| {
+                environments
+                    .single_local_environment_cwd()
+                    .map(|cwd| cwd.to_path_buf())
+            });
+        let repo_identity = match primary_cwd {
+            Some(cwd) => repo_identity_for_cwd(&cwd).await,
+            None => None,
+        };
         Ok(Self {
             environments: states,
             per_environment,
@@ -162,6 +206,7 @@ impl EnvironmentsState {
                 )
             }),
             subagents: None,
+            repo_identity,
         })
     }
 
@@ -218,6 +263,7 @@ impl EnvironmentsState {
             network: self.rendered_network(),
             filesystem: self.filesystem.as_ref().map(FileSystemContext::render),
             subagents: self.subagents.clone(),
+            repo_identity: self.repo_identity.clone(),
         }
     }
 
@@ -253,6 +299,7 @@ impl EnvironmentsState {
             timezone: self.timezone.clone(),
             network: self.rendered_network(),
             filesystem: self.filesystem.clone(),
+            repo_identity: self.repo_identity.clone(),
         }
     }
 }
@@ -355,7 +402,8 @@ impl WorldStateSection for EnvironmentsState {
             || current.current_date_is_utc != previous.current_date_is_utc
             || current.timezone != previous.timezone
             || current.network != previous.network
-            || current.filesystem != previous.filesystem;
+            || current.filesystem != previous.filesystem
+            || current.repo_identity != previous.repo_identity;
         let legacy_single = !self.per_environment
             && is_legacy_single(&self.environments)
             && updates
@@ -381,6 +429,7 @@ impl WorldStateSection for EnvironmentsState {
                 timezone: self.timezone.clone(),
                 network: current.network.clone(),
                 filesystem: self.filesystem.clone(),
+                repo_identity: current.repo_identity.clone(),
             }))
         });
         (Some(current), fragment.into_iter().collect())
@@ -443,6 +492,7 @@ struct InlineEnvironments {
     timezone: Option<String>,
     network: Option<String>,
     filesystem: Option<FileSystemContext>,
+    repo_identity: Option<RepoIdentity>,
 }
 
 impl RenderedEnvironments {
@@ -464,6 +514,7 @@ impl InlineEnvironments {
             && self.timezone.is_none()
             && self.network.is_none()
             && self.filesystem.is_none()
+            && self.repo_identity.is_none()
     }
 }
 
@@ -557,6 +608,31 @@ impl InlineEnvironments {
             }
             rendered.push_str("  </environments>\n");
         }
+        if let Some(repo) = &self.repo_identity {
+            rendered.push_str("  <repo_identity>\n");
+            push_repo_field(&mut rendered, "name", repo.name.as_deref());
+            push_repo_field(&mut rendered, "root", repo.root.as_deref());
+            push_repo_field(&mut rendered, "primary_root", repo.primary_root.as_deref());
+            push_repo_field(&mut rendered, "relative_cwd", repo.relative_cwd.as_deref());
+            if let Some(worktree) = repo.worktree {
+                push_repo_field(
+                    &mut rendered,
+                    "worktree",
+                    Some(if worktree { "true" } else { "false" }),
+                );
+            }
+            push_repo_field(&mut rendered, "branch", repo.branch.as_deref());
+            push_repo_field(&mut rendered, "commit", repo.commit.as_deref());
+            push_repo_field(&mut rendered, "remote", repo.remote.as_deref());
+            if let Some(dirty) = repo.dirty {
+                push_repo_field(
+                    &mut rendered,
+                    "dirty",
+                    Some(if dirty { "true" } else { "false" }),
+                );
+            }
+            rendered.push_str("  </repo_identity>\n");
+        }
         if self.shell_version_removed {
             rendered.push_str("  <shell_version status=\"unavailable\" />\n");
         } else {
@@ -586,6 +662,19 @@ impl InlineEnvironments {
         }
         rendered
     }
+}
+
+fn push_repo_field(rendered: &mut String, name: &str, value: Option<&str>) {
+    let Some(value) = value else {
+        return;
+    };
+    rendered.push_str("    <");
+    rendered.push_str(name);
+    rendered.push('>');
+    push_xml_escaped_text(rendered, value);
+    rendered.push_str("</");
+    rendered.push_str(name);
+    rendered.push_str(">\n");
 }
 
 fn push_environment_values(rendered: &mut String, environment: &EnvironmentState, indent: &str) {
@@ -688,6 +777,8 @@ pub(crate) struct EnvironmentsSnapshot {
     network: Option<String>,
     filesystem: Option<String>,
     subagents: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo_identity: Option<RepoIdentity>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -768,6 +859,63 @@ async fn powershell_version(shell_path: &Path) -> Option<String> {
         .await
         .insert(shell_path.to_owned(), version.clone());
     version
+}
+
+async fn repo_identity_for_cwd(cwd: &Path) -> Option<RepoIdentity> {
+    let checkout_root = get_git_repo_root(cwd)?;
+    let checkout_root = checkout_root
+        .canonicalize()
+        .unwrap_or_else(|_| checkout_root.clone());
+    let identity = repository_identity(cwd);
+    let info = collect_git_info(cwd).await;
+    let dirty = get_has_changes_in_repo(cwd, &checkout_root).await;
+    let primary_root = identity
+        .as_ref()
+        .map(|identity| identity.primary_root.to_path_buf())
+        .unwrap_or_else(|| checkout_root.clone());
+    let name = primary_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .or_else(|| {
+            checkout_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+        });
+    let relative_cwd = identity
+        .as_ref()
+        .map(|identity| identity.relative_cwd.to_string_lossy().into_owned())
+        .or_else(|| {
+            cwd.strip_prefix(&checkout_root)
+                .ok()
+                .map(|relative| relative.to_string_lossy().into_owned())
+        })
+        .map(|relative| {
+            if relative.is_empty() {
+                ".".to_string()
+            } else {
+                relative
+            }
+        });
+    let worktree = identity
+        .as_ref()
+        .map(|identity| identity.primary_root.as_path() != checkout_root.as_path());
+    Some(RepoIdentity {
+        name,
+        root: Some(checkout_root.to_string_lossy().into_owned()),
+        primary_root: Some(primary_root.to_string_lossy().into_owned()),
+        relative_cwd,
+        worktree,
+        branch: info.as_ref().and_then(|info| info.branch.clone()),
+        commit: info
+            .as_ref()
+            .and_then(|info| info.commit_hash.as_ref().map(|sha| sha.0.clone())),
+        remote: info
+            .as_ref()
+            .and_then(|info| info.repository_url.as_ref().map(ToString::to_string)),
+        dirty,
+    })
 }
 
 /// Project every selection in order, so either set of IDs can be paired with the result.

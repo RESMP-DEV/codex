@@ -871,10 +871,10 @@ async fn repo_identity_for_cwd(cwd: &Path) -> Option<RepoIdentity> {
     let dirty = get_has_changes_in_repo(cwd, &checkout_root).await;
     let primary_root = identity
         .as_ref()
-        .map(|identity| identity.primary_root.to_path_buf())
-        .unwrap_or_else(|| checkout_root.clone());
+        .map(|identity| identity.primary_root.to_path_buf());
     let name = primary_root
-        .file_name()
+        .as_deref()
+        .and_then(|root| root.file_name())
         .and_then(|name| name.to_str())
         .map(str::to_string)
         .or_else(|| {
@@ -898,15 +898,18 @@ async fn repo_identity_for_cwd(cwd: &Path) -> Option<RepoIdentity> {
                 relative
             }
         });
-    let worktree = identity
-        .as_ref()
-        .map(|identity| identity.primary_root.as_path() != checkout_root.as_path());
+    // A linked worktree has a `.git` file pointing at the shared Git directory.
+    // Detect that even when full identity validation is unavailable, so the
+    // model is never told that a linked worktree is the primary checkout.
+    let worktree = checkout_root.join(".git").is_file();
     Some(RepoIdentity {
         name,
         root: Some(checkout_root.to_string_lossy().into_owned()),
-        primary_root: Some(primary_root.to_string_lossy().into_owned()),
+        primary_root: primary_root
+            .as_ref()
+            .map(|root| root.to_string_lossy().into_owned()),
         relative_cwd,
-        worktree,
+        worktree: Some(worktree),
         branch: info.as_ref().and_then(|info| info.branch.clone()),
         commit: info
             .as_ref()

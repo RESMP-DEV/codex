@@ -790,18 +790,21 @@ fn repo_identity_renders_in_environment_context() {
 async fn repo_identity_reports_branch_root_and_dirty_state() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cwd = dir.path();
-    let git = |args: &[&str]| {
-        let status = std::process::Command::new("git")
+    async fn git(cwd: &std::path::Path, args: &[&str]) {
+        let status = tokio::process::Command::new("git")
             .args(args)
             .current_dir(cwd)
             .status()
+            .await
             .expect("run git");
         assert!(status.success(), "git {args:?} failed");
-    };
-    git(&["init", "-q"]);
-    git(&["config", "user.email", "test@example.com"]);
-    git(&["config", "user.name", "Test"]);
-    std::fs::write(cwd.join("README.md"), "test\n").expect("write file");
+    }
+    git(cwd, &["init", "-q"]).await;
+    git(cwd, &["config", "user.email", "test@example.com"]).await;
+    git(cwd, &["config", "user.name", "Test"]).await;
+    tokio::fs::write(cwd.join("README.md"), "test\n")
+        .await
+        .expect("write file");
 
     // No commit: this test is hermetic and must not create a commit outside the
     // session repository. The untracked file is enough to prove dirty detection.
@@ -814,10 +817,27 @@ async fn repo_identity_reports_branch_root_and_dirty_state() {
     );
     assert_eq!(
         identity.root,
-        Some(cwd.canonicalize().unwrap().to_string_lossy().into_owned())
+        Some(
+            tokio::fs::canonicalize(cwd)
+                .await
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        )
     );
     assert_eq!(identity.worktree, Some(false));
     assert_eq!(identity.dirty, Some(true));
     assert_eq!(identity.branch, None);
     assert_eq!(identity.commit, None);
+}
+
+#[tokio::test]
+async fn repo_identity_marks_linked_worktree_without_claiming_it_is_primary() {
+    let cwd = std::env::current_dir().expect("current dir");
+    let identity = repo_identity_for_cwd(&cwd).await.expect("repo identity");
+    let root = std::path::PathBuf::from(identity.root.as_deref().expect("root"));
+    assert_eq!(identity.worktree, Some(root.join(".git").is_file()));
+    if root.join(".git").is_file() {
+        assert!(identity.primary_root.is_some());
+    }
 }

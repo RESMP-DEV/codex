@@ -78,6 +78,7 @@ fn environment_state(
         network,
         filesystem: None,
         subagents,
+        repo_identity: None,
     }
 }
 

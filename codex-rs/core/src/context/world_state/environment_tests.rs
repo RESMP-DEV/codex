@@ -748,3 +748,108 @@ fn failure_context_limits_total_detail_bytes_at_utf8_boundaries() {
         })
     );
 }
+
+#[test]
+fn repo_identity_renders_in_environment_context() {
+    let repo = RepoIdentity {
+        name: Some("codex".to_string()),
+        root: Some("/Users/kearm/codex".to_string()),
+        primary_root: Some("/Users/kearm/codex".to_string()),
+        relative_cwd: Some("codex-rs/core".to_string()),
+        worktree: Some(false),
+        branch: Some("main".to_string()),
+        commit: Some("0123456789abcdef".to_string()),
+        remote: Some("https://github.com/RESMP-DEV/codex.git".to_string()),
+        dirty: Some(true),
+    };
+    let inline = InlineEnvironments {
+        updates: BTreeMap::new(),
+        legacy_single: false,
+        legacy_labels: false,
+        shell_version: None,
+        shell_version_removed: false,
+        current_date: None,
+        current_date_removed: false,
+        current_date_is_utc: false,
+        timezone: None,
+        network: None,
+        filesystem: None,
+        repo_identity: Some(repo),
+        repo_identity_removed: false,
+    };
+    let rendered = inline.render();
+    assert!(rendered.contains("<repo_identity>"));
+    assert!(rendered.contains("<name>codex</name>"));
+    assert!(rendered.contains("<root>/Users/kearm/codex</root>"));
+    assert!(rendered.contains("<relative_cwd>codex-rs/core</relative_cwd>"));
+    assert!(rendered.contains("<worktree>false</worktree>"));
+    assert!(rendered.contains("<branch>main</branch>"));
+    assert!(rendered.contains("<dirty>true</dirty>"));
+}
+
+#[tokio::test]
+async fn repo_identity_reports_branch_root_and_dirty_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path();
+    async fn git(cwd: &std::path::Path, args: &[&str]) {
+        let status = tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .status()
+            .await
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+    git(cwd, &["init", "-q"]).await;
+    git(cwd, &["config", "user.email", "test@example.com"]).await;
+    git(cwd, &["config", "user.name", "Test"]).await;
+    tokio::fs::write(cwd.join("README.md"), "test\n")
+        .await
+        .expect("write file");
+
+    // No commit: this test is hermetic and must not create a commit outside the
+    // session repository. The untracked file is enough to prove dirty detection.
+    let identity = repo_identity_for_cwd(cwd).await.expect("repo identity");
+    assert_eq!(
+        identity.name,
+        cwd.file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+    );
+    assert_eq!(
+        identity.root,
+        Some(
+            tokio::fs::canonicalize(cwd)
+                .await
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+    assert_eq!(identity.worktree, Some(false));
+    assert_eq!(identity.dirty, Some(true));
+    assert_eq!(identity.branch, None);
+    assert_eq!(identity.commit, None);
+}
+
+#[test]
+fn repo_identity_removal_is_explicit() {
+    let inline = InlineEnvironments {
+        updates: BTreeMap::new(),
+        legacy_single: false,
+        legacy_labels: false,
+        shell_version: None,
+        shell_version_removed: false,
+        current_date: None,
+        current_date_removed: false,
+        current_date_is_utc: false,
+        timezone: None,
+        network: None,
+        filesystem: None,
+        repo_identity: None,
+        repo_identity_removed: true,
+    };
+    let rendered = inline.render();
+    assert!(rendered.contains("<repo_identity status=\"unavailable\" />"));
+    assert!(!rendered.contains("<repo_identity>"));
+}

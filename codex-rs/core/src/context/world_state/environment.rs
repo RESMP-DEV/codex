@@ -171,12 +171,13 @@ impl EnvironmentsState {
             }
             None => environments.registered_ids().zip(states).collect(),
         };
-        let primary_cwd = legacy_environment
-            .map(|environment| environment.cwd().to_path_buf())
+        let primary_cwd = environments
+            .single_local_environment_cwd()
+            .map(|cwd| cwd.to_path_buf())
             .or_else(|| {
-                environments
-                    .single_local_environment_cwd()
-                    .map(|cwd| cwd.to_path_buf())
+                legacy_environment
+                    .filter(|environment| !environment.environment().is_remote())
+                    .map(|environment| environment.cwd().to_path_buf())
             });
         let repo_identity = match primary_cwd {
             Some(cwd) => repo_identity_for_cwd(&cwd).await,
@@ -300,6 +301,7 @@ impl EnvironmentsState {
             network: self.rendered_network(),
             filesystem: self.filesystem.clone(),
             repo_identity: self.repo_identity.clone(),
+            repo_identity_removed: false,
         }
     }
 }
@@ -430,6 +432,8 @@ impl WorldStateSection for EnvironmentsState {
                 network: current.network.clone(),
                 filesystem: self.filesystem.clone(),
                 repo_identity: current.repo_identity.clone(),
+                repo_identity_removed: self.repo_identity.is_none()
+                    && previous.repo_identity.is_some(),
             }))
         });
         (Some(current), fragment.into_iter().collect())
@@ -493,6 +497,7 @@ struct InlineEnvironments {
     network: Option<String>,
     filesystem: Option<FileSystemContext>,
     repo_identity: Option<RepoIdentity>,
+    repo_identity_removed: bool,
 }
 
 impl RenderedEnvironments {
@@ -515,6 +520,7 @@ impl InlineEnvironments {
             && self.network.is_none()
             && self.filesystem.is_none()
             && self.repo_identity.is_none()
+            && !self.repo_identity_removed
     }
 }
 
@@ -632,6 +638,8 @@ impl InlineEnvironments {
                 );
             }
             rendered.push_str("  </repo_identity>\n");
+        } else if self.repo_identity_removed {
+            rendered.push_str("  <repo_identity status=\"unavailable\" />\n");
         }
         if self.shell_version_removed {
             rendered.push_str("  <shell_version status=\"unavailable\" />\n");
@@ -898,10 +906,12 @@ async fn repo_identity_for_cwd(cwd: &Path) -> Option<RepoIdentity> {
                 relative
             }
         });
-    // A linked worktree has a `.git` file pointing at the shared Git directory.
-    // Detect that even when full identity validation is unavailable, so the
-    // model is never told that a linked worktree is the primary checkout.
-    let worktree = checkout_root.join(".git").is_file();
+    // Identity validation is the authoritative signal. A `.git` file is not
+    // enough: submodules and separate-git-dir layouts also use one, so leave
+    // the worktree flag unknown when identity cannot be validated.
+    let worktree = identity
+        .as_ref()
+        .map(|identity| identity.primary_root.as_path() != checkout_root.as_path());
     Some(RepoIdentity {
         name,
         root: Some(checkout_root.to_string_lossy().into_owned()),
@@ -909,7 +919,7 @@ async fn repo_identity_for_cwd(cwd: &Path) -> Option<RepoIdentity> {
             .as_ref()
             .map(|root| root.to_string_lossy().into_owned()),
         relative_cwd,
-        worktree: Some(worktree),
+        worktree,
         branch: info.as_ref().and_then(|info| info.branch.clone()),
         commit: info
             .as_ref()

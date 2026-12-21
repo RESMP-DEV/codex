@@ -775,6 +775,7 @@ fn repo_identity_renders_in_environment_context() {
         network: None,
         filesystem: None,
         repo_identity: Some(repo),
+        repo_identity_removed: false,
     };
     let rendered = inline.render();
     assert!(rendered.contains("<repo_identity>"));
@@ -831,13 +832,24 @@ async fn repo_identity_reports_branch_root_and_dirty_state() {
     assert_eq!(identity.commit, None);
 }
 
-#[tokio::test]
-async fn repo_identity_marks_linked_worktree_without_claiming_it_is_primary() {
-    let cwd = std::env::current_dir().expect("current dir");
-    let identity = repo_identity_for_cwd(&cwd).await.expect("repo identity");
-    let root = std::path::PathBuf::from(identity.root.as_deref().expect("root"));
-    assert_eq!(identity.worktree, Some(root.join(".git").is_file()));
-    if root.join(".git").is_file() {
-        assert!(identity.primary_root.is_some());
-    }
+#[test]
+fn repo_identity_removal_is_explicit() {
+    let inline = InlineEnvironments {
+        updates: BTreeMap::new(),
+        legacy_single: false,
+        legacy_labels: false,
+        shell_version: None,
+        shell_version_removed: false,
+        current_date: None,
+        current_date_removed: false,
+        current_date_is_utc: false,
+        timezone: None,
+        network: None,
+        filesystem: None,
+        repo_identity: None,
+        repo_identity_removed: true,
+    };
+    let rendered = inline.render();
+    assert!(rendered.contains("<repo_identity status=\"unavailable\" />"));
+    assert!(!rendered.contains("<repo_identity>"));
 }

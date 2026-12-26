@@ -1,0 +1,18 @@
+{
+  "explanation": "Resolved session-audit via ah, ran the scan against today's Codex rollouts, cross-checked raw JSONL rolls for abort/error causes, and classified all failure modes with session IDs.",
+  "steps": [
+    {
+      "step": "Resolve session-audit tooling via ah catalog (ah search/brief/tool)",
+      "status": "completed"
+    },
+    {
+      "step": "Run session-audit scan or inspect failing Codex rollouts in ~/.codex/sessions/2026/12/17/",
+      "status": "completed"
+    },
+    {
+      "step": "Classify failure modes and collect session IDs, report findings",
+      "status": "completed"
+    }
+  ],
+  "updated_at": "2026-12-17T20:05:16.972628+00:00"
+}

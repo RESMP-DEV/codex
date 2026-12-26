@@ -1,0 +1,10 @@
+{
+  "asks": [
+    {
+      "text": "Inspect intent_context.rs and find all bugs related to INTENT_REMINDER, operator_intent_anchor truncation/filtering, standing_constraints, and intent_cursor."
+    }
+  ],
+  "retired": [],
+  "retired_constraints": [],
+  "updated_at": "2026-12-17T19:59:02.518642+00:00"
+}

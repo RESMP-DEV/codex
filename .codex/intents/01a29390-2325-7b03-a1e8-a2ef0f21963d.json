@@ -1,0 +1,10 @@
+{
+  "asks": [
+    {
+      "text": "<task>Determine the latest released Claude Code version and the latest upstream openai/codex release state as of 2026-12-20, and decide what needs updating.</task> <instructions> - Find the latest Claude Code CLI version (npm package @anthropic-ai/claude-code) and its release notes/changelog; note anything about system prompt or context-injection changes, memory/hooks features, or harness behavior relevant to emulation. Compare against the locally installed version via claude --version. - Find the latest openai/codex upstream tag or release (GitHub releases, Cargo/npm) and compare with origin/main tip ad29dc197a and our last sync resmp/main 70ff06b758 (PR #38). Note whether origin/main is ahead of the latest tag. - Determine whether a sync or update is needed and what it buys, including upstream 942b33d1cd 'Let models select which additional context keys to inject eagerly (#69573)'. - Use exq search, exq fetch, and exq jsearch for live web retrieval; cite URLs and dates for every external claim. Do not install or update anything; report only. </instructions> <return_format> Markdown: 1) latest Claude Code version, local version, delta, notable prompt or harness changes with citations; 2) latest Codex release or tag versus fork base, delta, notable context-injection commits; 3) explicit update recommendation with evidence; 4) list of artifacts to update (local install, fork sync, prompt snapshot). END OF REPORT </return_format> END OF BRIEF"
+    }
+  ],
+  "retired": [],
+  "retired_constraints": [],
+  "updated_at": "2026-12-20T13:07:06.686592+00:00"
+}

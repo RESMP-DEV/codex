@@ -1,0 +1,22 @@
+{
+  "explanation": "Scoped read-only audit of intent_context.rs and its call sites for the four named areas.",
+  "steps": [
+    {
+      "step": "Locate intent_context.rs and related symbol definitions/usages",
+      "status": "in_progress"
+    },
+    {
+      "step": "Trace INTENT_REMINDER and operator_intent_anchor construction/truncation/filtering",
+      "status": "pending"
+    },
+    {
+      "step": "Trace standing_constraints and intent_cursor handling",
+      "status": "pending"
+    },
+    {
+      "step": "Cross-check tests and call sites; compile bug list with evidence",
+      "status": "pending"
+    }
+  ],
+  "updated_at": "2026-12-17T19:59:13.243177+00:00"
+}

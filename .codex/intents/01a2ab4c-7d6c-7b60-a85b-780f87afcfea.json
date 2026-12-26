@@ -1,0 +1,10 @@
+{
+  "asks": [
+    {
+      "text": "Read-only slice: Sync and prompt rendering pipeline. Locate and inspect agent-instructions-sync, codex-prompt, and codex-prompt-audit (resolve via which, readlink -f, ah tool). Identify which repository owns each script/binary, read their implementation, and document: exact input files, exact output targets, what validation/parity/lint checks they perform, exit codes, whether tests exist for them, and how they are run (manual vs hook vs launchd vs justfile). Run read-only check modes if safe (e.g. agent-instructions-sync without --sync, codex-prompt check --target agy) and report exact outputs and exit codes. Return exact file paths and line numbers."
+    }
+  ],
+  "retired": [],
+  "retired_constraints": [],
+  "updated_at": "2026-12-25T03:44:06.586218+00:00"
+}

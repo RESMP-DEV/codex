@@ -1,0 +1,10 @@
+{
+  "asks": [
+    {
+      "text": "<task>Audit safe upstream reconciliation and local cleanup candidates for the Codex fork.</task> <context>cwd /Users/kearm/codex. resmp/main=70ff06b758, origin/main=ad29dc197a; fork is 219 ahead/148 behind. Another session owns work-gate item wf-a39b80a4f4ef with dirty paths codex-rs/config/src/config_toml.rs, codex-rs/core/src/config/mod.rs, codex-rs/core/src/context/contextual_user_message.rs, codex-rs/core/src/context/mod.rs, codex-rs/core/src/session/mod.rs. Read-only audit; do not touch those paths or any worktree.</context> <instructions> - Verify which upstream commits since the last sync are safe to cherry-pick onto resmp/main. Known: 1a9bbd441d, bd3c57cf5c, cb5b4d837b apply cleanly; 751c474bc9 and 942b33d1cd conflict. Confirm and look for other prompt/context/session commits in the missing upstream set. - For each safe commit, summarize what it changes, dependencies, and risk; identify any hidden conflict or behavioral regression. - Inventory local cleanup candidates: stale worktrees, merged branches, untracked generated files, build reports, .codex runtime data. Use git worktree list, git branch --merged, git status --porcelain, git clean -ndX (dry run only), fd for large generated files. Do not delete anything. - Propose a minimal reconciliation PR: exact cherry-pick order, files touched, build/test commands, and what to leave alone. </instructions> <return_format>Markdown: 1) upstream commit table with cherry-pick status and risk; 2) cleanup inventory with ownership; 3) minimal PR plan with exact commands; 4) blockers. Cite commands and paths. No edits.</return_format> Do not modify files or worktrees."
+    }
+  ],
+  "retired": [],
+  "retired_constraints": [],
+  "updated_at": "2026-12-21T04:05:26.807774+00:00"
+}

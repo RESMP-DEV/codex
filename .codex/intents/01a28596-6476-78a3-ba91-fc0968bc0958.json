@@ -1,0 +1,10 @@
+{
+  "asks": [
+    {
+      "text": "Check how the live codex binary is built, packaged, and installed on this machine (scripts, justfile, package/app-server-daemon)."
+    }
+  ],
+  "retired": [],
+  "retired_constraints": [],
+  "updated_at": "2026-12-17T19:59:15.595192+00:00"
+}

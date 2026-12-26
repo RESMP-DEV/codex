@@ -1,0 +1,33 @@
+{
+  "steps": [
+    {
+      "step": "Establish drift numbers with exact commands",
+      "status": "completed"
+    },
+    {
+      "step": "Enumerate fork-only commits and classify prompt-injection-related vs unrelated",
+      "status": "completed"
+    },
+    {
+      "step": "Inspect fork diffs on prompt/context surfaces with file:line evidence",
+      "status": "completed"
+    },
+    {
+      "step": "Inspect uncommitted worktree changes (read-only) and what they inject",
+      "status": "completed"
+    },
+    {
+      "step": "Identify upstream commits in origin/main that overlap/supersede fork patches",
+      "status": "completed"
+    },
+    {
+      "step": "Check whether fork alters model-facing system prompt text itself",
+      "status": "completed"
+    },
+    {
+      "step": "Write Markdown report with keep/replace/drop recommendations",
+      "status": "completed"
+    }
+  ],
+  "updated_at": "2026-12-20T13:12:20.215961+00:00"
+}

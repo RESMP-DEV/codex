@@ -1,0 +1,10 @@
+{
+  "asks": [
+    {
+      "text": "<task>Research DeepSeek-V4.1-Flash-1214 and uncensored Qwen4-35B-A3B serving facts for wiring into a Codex-compatible chat provider.</task> <instructions> - Model card: deepseek-ai/DeepSeek-V4.1-Flash-1214 on Hugging Face. Note what changed in the 1214 checkpoint versus the previous release, context window, tool or function calling support and template, recommended sampling (temperature, top_p, max tokens), reasoning mode, serving stack guidance (vLLM or SGLang versions), and license. - Uncensored Qwen4: Qwen/Qwen4-35B-A3B plus uncensored variants OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA and AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF. Note LoRA rank and merge path, context window, tool calling, sampling, and serving caveats for MXFP4/GPTQ/GGUF versus FP8. - Verify whether local checkpoints already exist with ls /Users/kearm/models and fd; do not download anything and do not run any model. - Also find how OpenAI-compatible servers expose tool calling for these models (chat template names, tool_call parsing flags) with citations. - Use exq search, exq fetch, and local ls/fd only; every external claim needs a URL and access date. </instructions> <return_format> Markdown with one section per model: facts, serving recommendations that are base_url-agnostic, sampling and tool-calling flags, context window, uncensored caveats, and whether a local checkpoint exists (exact path). END OF REPORT </return_format> END OF BRIEF"
+    }
+  ],
+  "retired": [],
+  "retired_constraints": [],
+  "updated_at": "2026-12-20T13:07:13.060735+00:00"
+}

@@ -1,0 +1,10 @@
+{
+  "asks": [
+    {
+      "text": "Check how operator_intent_anchor, codex_plan_context, codex_open_work, command_sessions are injected, why command_sessions exited poll repeated, and if any loop or redundancy detector exists."
+    }
+  ],
+  "retired": [],
+  "retired_constraints": [],
+  "updated_at": "2026-12-18T06:20:56.639311+00:00"
+}

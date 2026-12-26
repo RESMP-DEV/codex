@@ -1,0 +1,30 @@
+{
+  "explanation": "Full read-only audit complete: merge-tree verified all 165 missing commits, cleanup inventory captured via worktree-triage scan, git clean dry-runs, and fd/du sizing. No files or worktrees were modified.",
+  "steps": [
+    {
+      "step": "Resolve machine tools (ah catalog) for git/repo audit needs",
+      "status": "completed"
+    },
+    {
+      "step": "Verify repo state: resmp/main vs origin/main, merge-base, ahead/behind counts",
+      "status": "completed"
+    },
+    {
+      "step": "Enumerate missing upstream commits, identify prompt/context/session candidates",
+      "status": "completed"
+    },
+    {
+      "step": "Read-only cherry-pick verification for known commits and additional candidates",
+      "status": "completed"
+    },
+    {
+      "step": "Inventory cleanup candidates: worktrees, merged branches, status, clean -ndX, large files",
+      "status": "completed"
+    },
+    {
+      "step": "Assemble minimal reconciliation PR plan with exact commands and blockers",
+      "status": "completed"
+    }
+  ],
+  "updated_at": "2026-12-21T04:16:11.661535+00:00"
+}

@@ -763,6 +763,9 @@ pub struct Config {
     /// Developer instructions override injected as a separate message.
     pub developer_instructions: Option<String>,
 
+    /// Standing constraints injected as a separate message outside compaction.
+    pub standing_constraints: Option<String>,
+
     /// Guardian-specific policy config override from requirements.toml or config.toml.
     /// This is inserted into the fixed guardian prompt template under the
     /// `# Policy Configuration` section rather than replacing the whole
@@ -4558,6 +4561,10 @@ impl Config {
             .as_ref()
             .map(|_| BaseInstructionsProvenance::Custom);
         let developer_instructions = developer_instructions.or(cfg.developer_instructions);
+        let standing_constraints = cfg
+            .standing_constraints
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
         let include_permissions_instructions = cfg.include_permissions_instructions.unwrap_or(true);
         let include_apps_instructions = cfg.include_apps_instructions.unwrap_or(true);
         let include_collaboration_mode_instructions =
@@ -4932,6 +4939,7 @@ impl Config {
             base_instructions_provenance,
             personality,
             developer_instructions,
+            standing_constraints,
             compact_prompt,
             include_permissions_instructions,
             include_apps_instructions,

@@ -1,0 +1,10 @@
+{
+  "asks": [
+    {
+      "text": "Search for serial tool calls support, parallel_tool_calls, multi_agent_version in codex-rs, config.toml, and request builders. Exact file paths and line numbers required."
+    }
+  ],
+  "retired": [],
+  "retired_constraints": [],
+  "updated_at": "2026-12-18T06:20:32.139188+00:00"
+}

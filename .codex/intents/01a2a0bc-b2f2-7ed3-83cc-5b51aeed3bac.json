@@ -1,0 +1,10 @@
+{
+  "asks": [
+    {
+      "text": "<operator_quote>We recently changed what was injected into the context specifically for Codex. Go ahead and take a look at the Codex repo and our recent changes on it to see how we can do it for Antigravity as well. I forgot that it doesn't propagate over and how we can sync it in the future.</operator_quote><task>Investigate all recent RESMP-specific context-injection changes in /Users/kearm/codex (read-only), including uncommitted dirty diff, local branches/worktrees, and commits on resmp/main vs main.</task><instructions>Run git status, git branch -a, git worktree list, git diff --stat, and inspect git diff (focusing on standing_constraints.rs, contextual_user_message.rs, context/mod.rs, session/mod.rs, config/mod.rs, config_toml.rs and any other modified files). Also run git log --oneline -n 40 resmp/main and inspect commits touching standing_constraints, contextual_user_message, context injection, AGENTS.md, developer/system instructions, or prompt drift. If indexed, run sindexer search /Users/kearm/codex \"standing_constraints contextual_user_message\" --limit 5. Do not read any SKILL.md files. Return exact commit hashes, dates, messages, file paths, line numbers, key diff summaries, and exact command outputs with exit codes.</instructions>"
+    }
+  ],
+  "retired": [],
+  "retired_constraints": [],
+  "updated_at": "2026-12-23T02:30:50.936393+00:00"
+}

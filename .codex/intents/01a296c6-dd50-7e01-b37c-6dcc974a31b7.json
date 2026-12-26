@@ -1,0 +1,10 @@
+{
+  "asks": [
+    {
+      "text": "<task>Inventory local cleanup candidates across the Codex checkout and the fp4-agent-dominance repo without deleting anything.</task> <context>cwd /Users/kearm/codex; also inspect /Users/kearm/fp4-agent-dominance read-only. Other sessions own dirty paths and work-gate item wf-a39b80a4f4ef. Do not touch, move, or delete anything.</context> <instructions> - List git worktrees, branches, merged branches, stale .worktrees, untracked files, generated build/report artifacts, and large files in both repos. - Classify each candidate as safe-to-clean, owned-by-other-session, or needs-decision, with exact paths and evidence (git status, worktree list, file mtimes/sizes). - Identify upstream reconciliation leftovers: old backport-test worktrees, stale branches, generated prompt-audit artifacts. - Check for RTN/GPTQ artifacts in fp4-agent-dominance and whether they are tracked, untracked, or in build/reports. - Propose a cleanup sequence that preserves dirty work and receipts; no deletions. </instructions> <return_format>Markdown: 1) Codex checkout inventory; 2) fp4 repo inventory; 3) cleanup classification table; 4) exact safe commands for later. Cite paths and commands. No edits.</return_format> Do not delete, move, or modify anything."
+    }
+  ],
+  "retired": [],
+  "retired_constraints": [],
+  "updated_at": "2026-12-21T04:05:44.937494+00:00"
+}

@@ -36,6 +36,8 @@ use crate::context::ModelSwitchInstructions;
 use crate::context::MultiAgentRoleInstructions;
 use crate::context::NetworkRuleSaved;
 use crate::context::RecommendedPluginsInstructions;
+use crate::context::StandingConstraints;
+use crate::context::extract_from_history;
 use crate::context::world_state::Placement;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSnapshot;
@@ -5458,6 +5460,10 @@ impl Session {
             let mut state = self.state.lock().await;
             let complete_replacement =
                 matches!(&installation, CompactedHistoryInstallation::Complete(..));
+            let preserves_history = !matches!(
+                &installation,
+                CompactedHistoryInstallation::AudioBudget { .. }
+            );
             let replacement = match installation {
                 CompactedHistoryInstallation::AudioBudget {
                     snapshot,
@@ -5547,6 +5553,26 @@ impl Session {
                         })
                         .cloned(),
                 );
+            }
+            if preserves_history {
+                let extracted_constraints = extract_from_history(state.history.annotated_items());
+                if !extracted_constraints.is_empty() {
+                    let bullets = extracted_constraints
+                        .iter()
+                        .map(|constraint| format!("- {constraint}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let mut envelope = ResponseItemEnvelope::new(ContextualUserFragment::into(
+                        StandingConstraints::new(format!(
+                            "User-issued constraints carried across compaction:\n{bullets}"
+                        )),
+                    ));
+                    envelope
+                        .metadata
+                        .get_or_insert_default()
+                        .retain_across_windows = Some(true);
+                    items.push(envelope);
+                }
             }
             state.history.checkpoint_sampling(&mut items);
             let replacement_history = items.clone();
@@ -5750,6 +5776,16 @@ impl Session {
         {
             developer_sections
                 .push(DeveloperInstructions::new(developer_instructions).render_fragment());
+        }
+        if let Some(configured) = turn_context
+            .config
+            .standing_constraints
+            .as_deref()
+            .map(str::trim)
+            .filter(|standing_constraints| !standing_constraints.is_empty())
+        {
+            developer_sections
+                .push(StandingConstraints::new(configured.to_string()).render_fragment());
         }
         let step_candidates = step_context.extension_data.get::<ToolSuggestCandidates>();
         // Prompt-only recommendations have no install handler to capture candidates for the step.

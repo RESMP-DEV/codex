@@ -1,0 +1,10 @@
+{
+  "asks": [
+    {
+      "text": "Find exact file and line for Local epoch compaction evicted tokens and compacted locally, check how replacement_history grows, rho computation, and eviction logic."
+    }
+  ],
+  "retired": [],
+  "retired_constraints": [],
+  "updated_at": "2026-12-18T06:20:43.298606+00:00"
+}

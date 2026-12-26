@@ -1,0 +1,26 @@
+{
+  "explanation": "All requested Git history, dirty diff, branch/worktree, targeted implementation, commit, and indexed-search evidence was collected read-only.",
+  "steps": [
+    {
+      "step": "Capture repository/branch/worktree/dirty-diff state",
+      "status": "completed"
+    },
+    {
+      "step": "Inspect targeted uncommitted context-injection diffs",
+      "status": "completed"
+    },
+    {
+      "step": "Inspect resmp/main history and relevant commits",
+      "status": "completed"
+    },
+    {
+      "step": "Run indexed search if available",
+      "status": "completed"
+    },
+    {
+      "step": "Report evidence with hashes, paths, line numbers, outputs, exit codes",
+      "status": "completed"
+    }
+  ],
+  "updated_at": "2026-12-23T02:32:35.940111+00:00"
+}
